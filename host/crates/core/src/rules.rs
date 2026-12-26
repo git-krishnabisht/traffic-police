@@ -693,10 +693,10 @@ name = "stub"
     }
 
     #[test]
-    fn the_readme_example_is_valid() {
+    fn the_guides_example_is_valid() {
         // a Windows checkout may have CRLF line endings
-        let readme = include_str!("../../../../README.md").replace("\r\n", "\n");
-        let section = &readme[readme.find("\n## Rules\n").expect("the README's Rules section")..];
+        let guide = include_str!("../../../../docs/guide/rules.md").replace("\r\n", "\n");
+        let section = &guide[guide.find("\n## The file\n").expect("the guide's section on the file")..];
         let start = section.find("```toml\n").expect("its example") + "```toml\n".len();
         let end = start + section[start..].find("```").expect("the example's end");
         let f = parse(&section[start..end], Path::new("."));

@@ -32,7 +32,7 @@
 //! images = true               # false draws images with half-blocks (as --no-images)
 //! fps = 60                    # frames drawn a second at most (10-240); a still screen draws none
 //!
-//! [colors]                    # any color, as #rrggbb, for both palettes (the names: README, Config)
+//! [colors]                    # any color, as #rrggbb, for both palettes (the names: docs/guide/config.md)
 //! accent = "#61afef"
 //! [colors.dark]               # only with the dark palette (and [colors.light] with the light one)
 //! selection = "#2a4a7f"

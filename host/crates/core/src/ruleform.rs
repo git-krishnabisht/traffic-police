@@ -862,7 +862,7 @@ id = "force-paid"
         };
         for text in [
             FILE.to_string(),
-            example(include_str!("../../../../README.md"), "\n## Rules\n"),
+            example(include_str!("../../../../docs/guide/rules.md"), "\n## The file\n"),
             example(include_str!("../../../../docs/PROTOCOL.md"), "### 8.1 File format"),
         ] {
             let n = rules::parse(&text, Path::new(".")).entries.len();
