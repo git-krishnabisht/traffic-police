@@ -26,11 +26,12 @@ pub(crate) async fn push_file(s: &mut TcpStream, data: &[u8], remote_path: &str,
 }
 
 async fn send_cmd(s: &mut TcpStream, id: &[u8; 4], payload: &[u8]) -> Result<()> {
-    s.write_all(id).await?;
-    s.write_all(&(payload.len() as u32).to_le_bytes()).await?;
-    if !payload.is_empty() {
-        s.write_all(payload).await?;
-    }
+    // in one write: without Nagle's algorithm every write is a packet of its own
+    let mut cmd = Vec::with_capacity(8 + payload.len());
+    cmd.extend_from_slice(id);
+    cmd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    cmd.extend_from_slice(payload);
+    s.write_all(&cmd).await?;
     Ok(())
 }
 

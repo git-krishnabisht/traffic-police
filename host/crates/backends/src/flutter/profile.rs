@@ -19,6 +19,8 @@ use traffic_police_proto::msg::{
     self, Addr, CaptureConfig, ClientInfo, Conn, DeviceMsg, ErrorInfo, Headers, ReqBodyInfo, ThreadInfo,
 };
 
+use crate::clock::Timeline;
+
 /// What one entry has sent so far.
 #[derive(Debug, Default)]
 struct Entry {
@@ -174,8 +176,8 @@ impl<'de> Visitor<'de> for BodySeed {
 
 /// Turns profile entries into frames.
 pub struct Translator {
-    /// Device CLOCK_BOOTTIME ns minus wall-clock ns: the profile's times are wall-clock µs.
-    offset_ns: i128,
+    /// The profile's times are the device's wall clock, in µs.
+    pub clock: Timeline,
     capture: CaptureConfig,
     /// The Dart version, for each transaction's `client`.
     dart: Option<String>,
@@ -231,9 +233,9 @@ fn error_info(text: &str) -> ErrorInfo {
 }
 
 impl Translator {
-    pub fn new(offset_ns: i128, capture: CaptureConfig, dart: Option<String>) -> Translator {
+    pub fn new(clock: Timeline, capture: CaptureConfig, dart: Option<String>) -> Translator {
         Translator {
-            offset_ns,
+            clock,
             capture,
             dart,
             seq: 0,
@@ -246,7 +248,7 @@ impl Translator {
 
     /// The device time of a profile time (µs since the epoch).
     pub fn ts(&self, us: i64) -> u64 {
-        (i128::from(us) * 1000 + self.offset_ns).clamp(0, i128::from(msg::MAX_DEVICE_TS)) as u64
+        self.clock.of(i128::from(us) * 1000)
     }
 
     pub fn isolate(&mut self, id: &str, name: &str, number: i64) {
@@ -565,6 +567,7 @@ impl Translator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::DeviceClock;
     use serde_json::json;
     use traffic_police_proto::msg::parse_device;
 
@@ -593,10 +596,15 @@ mod tests {
             .collect()
     }
 
+    /// The clocks of a device that booted at `wall`, a moment ago.
+    fn clock(wall: i128) -> Timeline {
+        Timeline::new(&DeviceClock { offset: wall, wall })
+    }
+
     /// A GET as dart:io reports it over three polls: sent, answered, done.
     #[test]
     fn a_dart_io_get_becomes_one_transaction() {
-        let mut t = Translator::new(-1_790_000_000_000_000_000, CaptureConfig::default(), Some("3.13.5".into()));
+        let mut t = Translator::new(clock(1_790_000_000_000_000_000), CaptureConfig::default(), Some("3.13.5".into()));
         t.isolate("isolates/1", "main", 1);
         let base = json!({ "type": "@HttpProfileRequest", "id": "-42", "isolateId": "isolates/1", "method": "GET",
             "uri": "https://api.example.com/v1/orders?id=4b67", "startTime": 1_790_000_000_950_000i64,
@@ -664,7 +672,7 @@ mod tests {
 
     #[test]
     fn errors_fail_and_an_upgrade_is_done() {
-        let mut t = Translator::new(0, CaptureConfig::default(), None);
+        let mut t = Translator::new(clock(0), CaptureConfig::default(), None);
         let failed = json!({ "id": "7", "isolateId": "isolates/1", "method": "GET", "uri": "https://nope.invalid/",
             "startTime": 1000, "endTime": 2000,
             "request": { "error": "SocketException: Failed host lookup: 'nope.invalid'" } });
@@ -688,7 +696,7 @@ mod tests {
     #[test]
     fn bodies_over_the_cap_are_cut_and_counted() {
         let cfg = CaptureConfig { body_cap: 100_000, ..CaptureConfig::default() };
-        let mut t = Translator::new(0, cfg, None);
+        let mut t = Translator::new(clock(0), cfg, None);
         let body: Vec<u8> = (0..150_000u32).map(|i| (i % 7) as u8).collect();
         let e = json!({ "id": "9", "isolateId": "isolates/1", "method": "POST", "uri": "http://10.0.2.2:8080/up",
             "startTime": 1, "endTime": 2, "request": { "headers": {}, "contentLength": 150000 },
@@ -715,7 +723,7 @@ mod tests {
     #[test]
     fn bodies_are_read_as_bytes_up_to_the_cap() {
         let cfg = CaptureConfig { body_cap: 1 << 20, capture_request_bodies: false, ..CaptureConfig::default() };
-        let t = Translator::new(0, cfg, None);
+        let t = Translator::new(clock(0), cfg, None);
         let body: Vec<u8> = (0..3 << 20).map(|i: u32| (i % 251) as u8).collect();
         let entry = json!({ "id": "9", "isolateId": "isolates/1", "method": "POST", "uri": "http://10.0.2.2:8080/up",
             "requestBody": [1, 2, 3], "responseBody": body, "response": { "statusCode": 200 } });

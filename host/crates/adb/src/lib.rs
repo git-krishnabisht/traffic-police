@@ -5,6 +5,7 @@
 
 pub mod apps;
 pub mod devices;
+mod jdwp;
 pub mod logcat;
 pub mod pb;
 pub mod sockets;
@@ -18,6 +19,7 @@ use tokio::sync::watch;
 
 pub use apps::AppProcess;
 pub use devices::{Device, TransportId};
+pub use jdwp::StaticString;
 pub use sockets::{PREFIX, RuntimeSocket, package_part, socket_name};
 
 /// How long [`Adb::probe_abstract`] waits for a socket to speak or close.
@@ -37,6 +39,10 @@ pub enum AdbError {
     /// A file the device's shell may not read, with what the shell said.
     #[error("{0}")]
     Unreadable(String),
+    /// A shell command's stream ended before its exit code: the device went away, or its adbd
+    /// dropped it. What the command did, and whether its output is whole, is not known.
+    #[error("the device cut a command off before it ended")]
+    Cut,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -52,7 +58,7 @@ pub type DeviceList = Option<std::result::Result<Vec<Device>, String>>;
 pub struct ShellOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    /// Exit code (128 + signal); 255 if the stream ended without one (device gone).
+    /// Exit code (128 + signal).
     pub exit: u8,
 }
 
@@ -277,15 +283,16 @@ impl Adb {
         Ok(s)
     }
 
-    /// Runs `command` under `sh -c` with the shell protocol, for its output and exit code.
+    /// Runs `command` under `sh -c` with the shell protocol, for its output and exit code
+    /// ([`AdbError::Cut`] when the stream ends without one).
+    ///
+    /// The command's stdin stays open with nothing in it, so a command must not read it. Until
+    /// 0.5.2 it was closed at once, and Android 8's adbd, which passes that on to a command that
+    /// has ended by then, dropped the exit code and often the output of 1 command in 200 (API 26,
+    /// 2026-12-26; none of 14,000 since). One such command was enough to end an attach.
     pub async fn shell(&self, id: TransportId, command: &str) -> Result<ShellOutput> {
         let mut s = self.open_service(id, &format!("shell,v2,raw:{command}")).await?;
-        self.timed(command, async {
-            // close stdin: nothing to send
-            s.write_all(&[4, 0, 0, 0, 0]).await?;
-            read_shell_packets(&mut s).await
-        })
-        .await
+        self.timed(command, read_shell_packets(&mut s)).await
     }
 
     /// `adb forward tcp:0 <remote>`: returns the local port the server bound on 127.0.0.1.
@@ -433,10 +440,11 @@ impl Adb {
         self.open_service(id, &format!("exec:{command}")).await
     }
 
-    /// The uid an installed app's processes run as (`pm list packages -U`, Android 8 and
-    /// newer), which marks all of its lines in the log; `None` when the package is not installed.
+    /// The uid an installed app's processes run as (Android 8 and newer), which marks all of its
+    /// lines in the log; `None` when the package is not installed. `cmd package` asks the running
+    /// package manager, where Android 8's `pm` starts a runtime of its own first.
     pub async fn package_uid(&self, id: TransportId, package: &str) -> Result<Option<u32>> {
-        let out = self.shell(id, &format!("pm list packages -U {}", quote(package))).await?;
+        let out = self.shell(id, &format!("cmd package list packages -U {}", quote(package))).await?;
         Ok(parse_package_uid(&out.stdout_text(), package))
     }
 
@@ -471,8 +479,7 @@ impl Adb {
     }
 }
 
-/// Where to find the adb binary to start a server: the SDK first, then PATH.
-/// The adb binary: the SDK's platform-tools, then `PATH`.
+/// The adb binary to start a server with: the SDK's platform-tools, then `PATH`.
 pub fn find_adb_binary() -> Option<std::path::PathBuf> {
     let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
     let mut candidates = Vec::new();
@@ -494,7 +501,7 @@ pub fn find_adb_binary() -> Option<std::path::PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// The uid on the line of exactly `package` in `pm list packages -U` output (it lists every
+/// The uid on the line of exactly `package` in `cmd package list packages -U` output (it lists every
 /// package whose name contains the text, e.g. an overlay `<package>.auto_generated_rro_…`).
 fn parse_package_uid(text: &str, package: &str) -> Option<u32> {
     text.lines().find_map(|l| {
@@ -584,28 +591,39 @@ pub(crate) async fn read_exact(s: &mut TcpStream, buf: &mut [u8]) -> Result<()> 
     }
 }
 
+/// No packet of the shell protocol is longer (adb's own limit is 1 MiB).
+const MAX_PACKET: usize = 16 << 20;
+
 /// Shell protocol v2: `[u8 id][u32 LE length][payload]`; 1 stdout, 2 stderr, 3 exit.
 async fn read_shell_packets(s: &mut TcpStream) -> Result<ShellOutput> {
-    let mut out = ShellOutput { stdout: Vec::new(), stderr: Vec::new(), exit: 255 };
+    let mut out = ShellOutput { stdout: Vec::new(), stderr: Vec::new(), exit: 0 };
+    let mut payload = Vec::new();
     loop {
         let mut head = [0u8; 5];
-        match s.read_exact(&mut head).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(out),
-            Err(e) => return Err(e.into()),
-        }
+        read_or_cut(s, &mut head).await?;
         let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
-        let mut payload = vec![0u8; len];
-        read_exact(s, &mut payload).await?;
+        if len > MAX_PACKET {
+            return Err(AdbError::Protocol(format!("a shell packet of {len} bytes")));
+        }
+        payload.resize(len, 0);
+        read_or_cut(s, &mut payload).await?;
         match head[0] {
             1 => out.stdout.extend_from_slice(&payload),
             2 => out.stderr.extend_from_slice(&payload),
             3 => {
-                out.exit = payload.first().copied().unwrap_or(255);
+                out.exit = payload.first().copied().ok_or(AdbError::Cut)?;
                 return Ok(out);
             }
             _ => {}
         }
+    }
+}
+
+async fn read_or_cut(s: &mut TcpStream, buf: &mut [u8]) -> Result<()> {
+    match s.read_exact(buf).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(AdbError::Cut),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -626,12 +644,14 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
 
-    /// A scripted adb server: for each connection, expects requests and sends canned replies.
-    async fn fake_server(script: Vec<Vec<(&'static str, Vec<u8>)>>) -> Adb {
+    /// A scripted adb server: for each connection, expects requests, sends canned replies and ends
+    /// the stream. A test awaits the handle last, for what the server found wrong.
+    async fn fake_server(script: Vec<Vec<(&'static str, Vec<u8>)>>) -> (Adb, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             for conn in script {
                 let (mut s, _) = listener.accept().await.unwrap();
                 for (expect, reply) in conn {
@@ -643,19 +663,21 @@ mod tests {
                     assert_eq!(String::from_utf8(req).unwrap(), expect);
                     s.write_all(&reply).await.unwrap();
                 }
-                // Read until the client hangs up (a shell sends its stdin close after the
-                // service opens): closing with unread bytes resets the connection on Windows,
-                // and the client would lose the reply.
+                let _ = s.shutdown().await;
+                // Read until the client hangs up: closing with unread bytes resets the
+                // connection on Windows, and the client would lose the reply. It has nothing more
+                // to say: a shell command's stdin is left alone (see `Adb::shell`).
                 let mut rest = Vec::new();
                 let _ = s.read_to_end(&mut rest).await;
+                assert!(rest.is_empty(), "sent after the last request: {rest:?}");
             }
         });
-        Adb::at("127.0.0.1", port).with_timeout(Duration::from_secs(2))
+        (Adb::at("127.0.0.1", port).with_timeout(Duration::from_secs(2)), server)
     }
 
     #[tokio::test]
     async fn version_features_and_forward() {
-        let adb = fake_server(vec![
+        let (adb, server) = fake_server(vec![
             vec![("host:version", b"OKAY00040029".to_vec())],
             vec![("host:host-features", b"OKAY001fshell_v2,track_app,app_info,cmd".to_vec())],
             vec![(
@@ -670,23 +692,46 @@ mod tests {
         assert_eq!(adb.forward(14, "localabstract:traffic-police_app_77").await.unwrap(), 53603);
         let e = adb.forward(14, "localabstract:x").await.unwrap_err();
         assert!(e.to_string().contains("device not found"), "{e}");
+        server.await.unwrap();
+    }
+
+    /// One connection of [`fake_server`]: the device runs `echo hello`, and this is its stream.
+    fn echo_hello(stream: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+        vec![("host:transport-id:9", b"OKAY".to_vec()), ("shell,v2,raw:echo hello", [b"OKAY", stream].concat())]
     }
 
     #[tokio::test]
     async fn shell_v2_collects_output_and_exit_code() {
-        let mut shell = b"OKAY".to_vec();
-        shell.extend_from_slice(&[1, 6, 0, 0, 0]);
-        shell.extend_from_slice(b"hello\n");
-        shell.extend_from_slice(&[2, 3, 0, 0, 0]);
-        shell.extend_from_slice(b"err");
-        shell.extend_from_slice(&[3, 1, 0, 0, 0, 7]);
-        let adb =
-            fake_server(vec![vec![("host:transport-id:9", b"OKAY".to_vec()), ("shell,v2,raw:echo hello", shell)]])
-                .await;
+        let stream = b"\x01\x06\0\0\0hello\n\x02\x03\0\0\0err\x03\x01\0\0\0\x07";
+        let (adb, server) = fake_server(vec![echo_hello(stream)]).await;
         let out = adb.shell(9, "echo hello").await.unwrap();
         assert_eq!(out.stdout, b"hello\n");
         assert_eq!(out.stderr, b"err");
         assert_eq!(out.exit, 7);
+        server.await.unwrap();
+    }
+
+    /// What the command printed so far may be a part of it, so it is an error, not a result with
+    /// some exit code: that read as "run-as refused" and as "the app has no sockets".
+    #[tokio::test]
+    async fn a_command_without_its_exit_code_is_cut() {
+        // before any output, after it, and in the middle of a packet
+        let streams: [&[u8]; 4] = [b"", b"\x01\x06\0\0\0hello\n", b"\x01\x06\0\0\0hel", b"\x01\x06\0"];
+        let (adb, server) = fake_server(streams.iter().map(|s| echo_hello(s)).collect()).await;
+        for stream in streams {
+            let e = adb.shell(9, "echo hello").await.unwrap_err();
+            assert!(matches!(e, AdbError::Cut), "{stream:?}: {e}");
+        }
+        server.await.unwrap();
+    }
+
+    /// A length no adbd sends is a broken stream, not a buffer of that size.
+    #[tokio::test]
+    async fn a_shell_packet_of_4_gigabytes_is_refused() {
+        let (adb, server) = fake_server(vec![echo_hello(b"\x01\xff\xff\xff\xffhello")]).await;
+        let e = adb.shell(9, "echo hello").await.unwrap_err();
+        assert!(matches!(&e, AdbError::Protocol(m) if m.contains("4294967295 bytes")), "{e}");
+        server.await.unwrap();
     }
 
     #[tokio::test]

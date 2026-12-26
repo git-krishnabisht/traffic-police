@@ -2,6 +2,7 @@
 //! attach mode), all producing the same [`traffic_police_core::SessionEvent`] batches.
 
 pub mod attach;
+mod clock;
 pub mod demo;
 pub mod device;
 pub mod flutter;

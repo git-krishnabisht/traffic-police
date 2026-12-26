@@ -294,7 +294,8 @@ fn main() -> anyhow::Result<()> {
             headless::export_har(&args.har, input, filter).await
         }),
         Some(Command::Doctor { ref target }) => {
-            let attach = target.mode.or(cli.target.mode) == Some(Mode::Attach);
+            let mode = target.mode.or(cli.target.mode);
+            let attach = mode == Some(Mode::Attach);
             let t = doctor::Target {
                 project: cli.project.clone(),
                 serial: target.serial.clone().or_else(|| cli.target.serial.clone()),
@@ -306,6 +307,7 @@ fn main() -> anyhow::Result<()> {
                 process: target.process.clone().or_else(|| cli.target.process.clone()),
                 pid: target.pid.or(cli.target.pid),
                 attach,
+                flutter: mode == Some(Mode::Flutter),
                 agent: attach.then(|| load_agent_kit(target.agent_dir.as_deref().or(cli.target.agent_dir.as_deref()))),
             };
             let adb = settings.adb();

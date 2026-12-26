@@ -57,16 +57,16 @@ fn next(state: &mut u64) -> u64 {
     state.wrapping_mul(0x2545_F491_4F6C_DD1D)
 }
 
-/// Opens `ws://host:port/path`. A response other than 101 ends in an error, except a redirect.
-pub async fn connect(host: &str, port: u16, path: &str) -> io::Result<Connected> {
-    let mut stream = TcpStream::connect((host, port)).await?;
+/// Opens `ws://<authority><path>` over a connection that reaches it. A response other than 101
+/// ends in an error, except a redirect.
+pub async fn connect(mut stream: TcpStream, authority: &str, path: &str) -> io::Result<Connected> {
     let _ = stream.set_nodelay(true);
     let mut state = seed();
     let key_bytes: Vec<u8> = (0..2).flat_map(|_| next(&mut state).to_le_bytes()).collect();
     let key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
-    // the VM service checks Host: loopback names pass (and the forwarded port is any port)
+    // the VM service checks Host: loopback names pass
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).await?;
     let mut buf = BytesMut::with_capacity(16 * 1024);

@@ -30,9 +30,11 @@ const CACHE_DIR: &str = "code_cache/traffic-police";
 const STARTUP_DIR: &str = "code_cache/startup_agents";
 const AGENT_CONF: &str = "agent.conf";
 
-/// How long an agent that was sent may take to open its socket before the app's log is read.
+/// How long an agent that was sent may take to open its socket before the app's log is read, and
+/// read again.
 pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a process that loads the agent itself at start may take before a runtime attach.
+/// How long a process that loads the agent itself at start may take before its log is read: is the
+/// agent there, or does it need a runtime attach?
 const START_GRACE: Duration = Duration::from_secs(5);
 /// After `am start --attach-agent`, how long a new process counts as the one it started.
 const LAUNCH_WINDOW: Duration = Duration::from_secs(10);
@@ -152,27 +154,27 @@ fn primary_cpu_abi(dumpsys: &str) -> Option<&str> {
 
 /// The ABI the process runs with, which the agent's must match (ART loads no agent through a
 /// native bridge): the ISA from `track-app` (Android 12+), else the package's `primaryCpuAbi`,
-/// else the device's first ABI. It may be one no agent is built for (x86).
-pub async fn process_abi(adb: &Adb, device: &Device, package: &str, isa: Option<&str>) -> String {
+/// else the device's first ABI. It may be one no agent is built for (x86). An error is adb's: a
+/// guess in its place could send a 32-bit app the 64-bit agent.
+pub async fn process_abi(adb: &Adb, device: &Device, package: &str, isa: Option<&str>) -> Result<String, AdbError> {
     if let Some(isa) = isa {
-        return isa_to_abi(isa).to_string();
+        return Ok(isa_to_abi(isa).to_string());
     }
     let q = quote(package);
-    if let Ok(out) = adb.shell(device.transport_id, &format!("dumpsys package {q} | grep primaryCpuAbi")).await
-        && let Some(abi) = primary_cpu_abi(&out.stdout_text())
-    {
-        return abi.to_string();
+    let out = adb.shell(device.transport_id, &format!("dumpsys package {q} | grep primaryCpuAbi")).await?;
+    if let Some(abi) = primary_cpu_abi(&out.stdout_text()) {
+        return Ok(abi.to_string());
     }
-    match adb.shell(device.transport_id, "getprop ro.product.cpu.abi").await {
-        Ok(out) if !out.stdout_text().trim().is_empty() => out.stdout_text().trim().to_string(),
-        _ => ABIS[0].to_string(),
-    }
+    let first = adb.shell(device.transport_id, "getprop ro.product.cpu.abi").await?.stdout_text();
+    Ok(if first.trim().is_empty() { ABIS[0].to_string() } else { first.trim().to_string() })
 }
 
 /// The device's API level.
-pub async fn api_level(adb: &Adb, device: &Device) -> anyhow::Result<u32> {
-    let out = adb.shell(device.transport_id, "getprop ro.build.version.sdk").await.context("reading the API level")?;
-    out.stdout_text().trim().parse().context("parsing the API level")
+async fn api_level(adb: &Adb, device: &Device) -> Result<u32, Problem> {
+    let text = adb.shell(device.transport_id, "getprop ro.build.version.sdk").await?.stdout_text();
+    text.trim()
+        .parse()
+        .map_err(|_| Problem::Passing(format!("the device's API level did not read ({:?})", text.trim())))
 }
 
 /// Whether a process belongs to the package: by the package list (Android 15+ adbd), else by its
@@ -214,18 +216,21 @@ pub struct Installed {
 
 impl Installed {
     /// `path=options` for `attach-agent` and `--attach-agent`: the options name the directory
-    /// with the dex files and the package (§4.7.2).
-    pub fn agent_arg(&self, package: &str) -> String {
+    /// with the dex files and the package (§4.7.2). With `launch` the app is only starting, and
+    /// the agent may hold it until it captures (§4.7.4); one that runs already is never held.
+    pub fn agent_arg(&self, package: &str, launch: bool) -> String {
         let dir = format!("{}/{CACHE_DIR}", self.data_dir);
-        format!("{dir}/{AGENT_LIB}=dir={dir};package={package}")
+        let launch = if launch { ";launch=1" } else { "" };
+        format!("{dir}/{AGENT_LIB}=dir={dir};package={package}{launch}")
     }
 }
 
 /// A distinct staging directory per install, so two traffic-police sessions never push over
-/// each other's files.
+/// each other's files. It is right in the shell's own directory: a directory of ours between them
+/// would stay, and one made under `adb root` kept every session after it out (until 0.5.2).
 fn staging_dir() -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    format!("{STAGING}/{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+    format!("{STAGING}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 /// The shell script `run-as` runs in the app's data directory. A file that is already there with
@@ -375,7 +380,7 @@ pub async fn attach_agent(
     installed: &Installed,
     package: &str,
 ) -> Result<(), Problem> {
-    let cmd = format!("cmd activity attach-agent {pid} {}", quote(&installed.agent_arg(package)));
+    let cmd = format!("cmd activity attach-agent {pid} {}", quote(&installed.agent_arg(package, false)));
     tracing::info!(pid, package, "attach-agent");
     let out = adb.shell(device.transport_id, &cmd).await?;
     let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), out.stdout_text()).trim().to_string();
@@ -453,6 +458,17 @@ pub async fn start_app(
     Ok(())
 }
 
+/// What the agent logs once it is in the process and goes on to start (agent.cpp).
+const AGENT_LOADED: &str = "agent attached; initialization continues";
+
+/// The agent's warnings that are no reason for a missing socket: the copy that loaded first is in
+/// charge, and may still be starting; and one that is slow lets the app go on.
+const STILL_STARTING: [&str; 3] = [
+    "already attached in this process; this copy stays inactive",
+    "attached again; the agent that loaded first stays in charge",
+    "capture is not ready after",
+];
+
 /// Log lines that explain an agent that did not start: its own warnings and errors, ART's
 /// agent messages, the framework's, and the first exception printed after the agent loaded
 /// (the cause its own lines name only by stage).
@@ -464,7 +480,7 @@ fn agent_trouble(log: &str) -> Vec<String> {
         .filter(|l| {
             let (level, rest) = l.split_at(l.find('/').unwrap_or(0));
             let ours = rest.starts_with("/TrafficPoliceAgent") || rest.starts_with("/TrafficPolice:");
-            (ours && matches!(level, "W" | "E" | "F"))
+            (ours && matches!(level, "W" | "E" | "F") && !STILL_STARTING.iter().any(|s| l.contains(s)))
                 || l.contains("Agent attach failed")
                 || l.contains("Unable to dlopen")
                 || l.contains("dlopen failed")
@@ -518,6 +534,12 @@ pub async fn diagnose(adb: &Adb, device: &Device, pid: u32) -> Option<String> {
     summary(agent_trouble(&out.stdout_text()))
 }
 
+/// Whether the agent loaded in `pid` at its start, from what it logs then.
+async fn agent_loaded(adb: &Adb, device: &Device, pid: u32) -> Result<bool, AdbError> {
+    let cmd = format!("logcat -d -v tag -s TrafficPoliceAgent --pid={pid}");
+    Ok(adb.shell(device.transport_id, &cmd).await?.stdout_text().contains(AGENT_LOADED))
+}
+
 /// Why a process died, from its log; `None` when it did not crash (it was stopped, or closed).
 async fn crashed(adb: &Adb, device: &Device, pid: u32) -> Option<String> {
     let out =
@@ -543,11 +565,15 @@ impl From<Problem> for Step {
     }
 }
 
-/// The agent was sent to this pid; its socket has not appeared yet.
+/// The agent was sent to this pid, or loaded with it; its socket has not appeared yet.
 struct Sent {
     pid: u32,
+    /// Since when: for one that loaded with the app, since the process was first seen.
     at: Instant,
-    diagnosed: bool,
+    /// It loaded as the app started, by itself.
+    with_app: bool,
+    /// When the app's log was last read for what is wrong.
+    looked: Option<Instant>,
 }
 
 /// Our agent in `code_cache/startup_agents` (API 30+): every start of the app loads it before
@@ -597,13 +623,15 @@ impl Attacher {
         }
     }
 
-    /// A new device (or the same one after a reconnect, with a new transport id).
-    async fn on_device(&mut self, adb: &Adb, device: &Device) {
+    /// A new device (or the same one after a reconnect, with a new transport id). Its API level
+    /// decides how `--launch` works, so without it (adb hiccuped) nothing else is done yet.
+    async fn on_device(&mut self, adb: &Adb, device: &Device) -> Result<(), Problem> {
         if self.device != Some(device.transport_id) {
+            self.api = api_level(adb, device).await?;
             self.device = Some(device.transport_id);
-            self.api = api_level(adb, device).await.unwrap_or(0);
             self.sent = None;
         }
+        Ok(())
     }
 
     /// The pids running now: a startup agent or a launch that comes next reaches none of them.
@@ -621,7 +649,9 @@ impl Attacher {
         if self.prepared {
             return None;
         }
-        self.on_device(adb, device).await;
+        if let Err(p) = self.on_device(adb, device).await {
+            return Some(p.into());
+        }
         let package = target.package.as_str();
         if let Err(p) = check_run_as(adb, device, package).await {
             return Some(p.into());
@@ -631,7 +661,10 @@ impl Attacher {
         let mut installed = None;
         if startup || with_flag {
             self.note_running(adb, device).await;
-            let abi = process_abi(adb, device, package, None).await;
+            let abi = match process_abi(adb, device, package, None).await {
+                Ok(abi) => abi,
+                Err(e) => return Some(Problem::from(e).into()),
+            };
             match install(adb, device, package, &abi, &self.kit, startup).await {
                 Ok(i) => installed = Some(i),
                 Err(p) => return Some(p.into()),
@@ -650,7 +683,7 @@ impl Attacher {
             if !startup && !with_flag {
                 self.note_running(adb, device).await;
             }
-            let agent = installed.as_ref().filter(|_| with_flag).map(|i| i.agent_arg(package));
+            let agent = installed.as_ref().filter(|_| with_flag).map(|i| i.agent_arg(package, true));
             if let Err(p) = start_app(adb, device, package, true, agent.as_deref(), &launch.extras).await {
                 if matches!(p, Problem::Passing(_)) {
                     self.launch = Some(launch);
@@ -676,7 +709,9 @@ impl Attacher {
     /// The target has no socket yet: find its process, and attach the agent once per pid.
     /// `restarted`: the watched process exited (`--follow`).
     pub async fn step(&mut self, adb: &Adb, device: &Device, target: &DeviceTarget, restarted: bool) -> Step {
-        self.on_device(adb, device).await;
+        if let Err(p) = self.on_device(adb, device).await {
+            return p.into();
+        }
         let package = target.package.as_str();
         let name = target.process.as_deref().unwrap_or(package);
         // just sent: the main loop's socket scan is what matters now
@@ -716,36 +751,55 @@ impl Attacher {
             return Step::Wait(crate::device::frozen_text(name, pid), POLL);
         }
         if let Some(sent) = self.sent.as_mut().filter(|s| s.pid == pid) {
-            if !sent.diagnosed {
-                sent.diagnosed = true;
+            // and again now and then: one that is slow to start can still fail
+            if sent.looked.is_none_or(|t| t.elapsed() >= SOCKET_TIMEOUT) {
+                sent.looked = Some(Instant::now());
                 if let Some(why) = diagnose(adb, device, pid).await {
                     return Step::Fail(format!(
                         "the agent did not start in {name} (pid {pid}): {why}. An agent stays in a process until it exits: restart the app before trying again"
                     ));
                 }
             }
+            let (how, busy) = match sent.with_app {
+                true => ("loaded with", "the app is slow to start"),
+                false => ("was sent to", "the app's main thread may be busy"),
+            };
             return Step::Wait(
                 format!(
-                    "the agent was sent to {name} (pid {pid}) {} s ago but has not opened its socket; the app's main thread may be busy (adb logcat --pid={pid} may say why)",
+                    "the agent {how} {name} (pid {pid}) {} s ago but has not opened its socket; {busy} (adb logcat --pid={pid} may say why)",
                     sent.at.elapsed().as_secs()
                 ),
                 POLL,
             );
         }
-        if loads_itself && first_seen.elapsed() < START_GRACE {
-            return Step::Wait(format!("{name} (pid {pid}) is starting with the agent…"), FAST);
-        }
         if loads_itself {
-            tracing::warn!(pid, "the agent did not load at start; attaching it at run time");
+            let starting = Step::Wait(format!("{name} (pid {pid}) is starting with the agent…"), FAST);
+            if first_seen.elapsed() < START_GRACE {
+                return starting;
+            }
+            // An agent that is there but slow is waited for. Until 0.5.2 a second one was sent: it
+            // stayed inactive, its warning about that was read as the reason why no socket came,
+            // and the session failed just before the first one's opened (CI's API 36 emulator).
+            match agent_loaded(adb, device, pid).await {
+                Ok(true) => {
+                    self.sent = Some(Sent { pid, at: first_seen, with_app: true, looked: None });
+                    return starting;
+                }
+                Ok(false) => tracing::warn!(pid, "the agent did not load at start; attaching it at run time"),
+                Err(e) => return Problem::from(e).into(),
+            }
         }
-        let abi = process_abi(adb, device, package, proc.architecture.as_deref()).await;
+        let abi = match process_abi(adb, device, package, proc.architecture.as_deref()).await {
+            Ok(abi) => abi,
+            Err(e) => return Problem::from(e).into(),
+        };
         let installed = match install(adb, device, package, &abi, &self.kit, false).await {
             Ok(i) => i,
             Err(p) => return p.into(),
         };
         match attach_agent(adb, device, pid, &installed, package).await {
             Ok(()) => {
-                self.sent = Some(Sent { pid, at: Instant::now(), diagnosed: false });
+                self.sent = Some(Sent { pid, at: Instant::now(), with_app: false, looked: None });
                 Step::Wait(format!("agent sent to {name} (pid {pid}); waiting for its socket…"), FAST)
             }
             Err(Problem::Passing(text)) => Step::Wait(text, FAST),
@@ -854,9 +908,11 @@ mod tests {
     fn the_agent_argument_names_the_directory_and_package() {
         let i = Installed { data_dir: "/data/user/0/com.app".into(), abi: "arm64-v8a".into() };
         assert_eq!(
-            i.agent_arg("com.app"),
+            i.agent_arg("com.app", false),
             "/data/user/0/com.app/code_cache/traffic-police/libtrafficpolice_agent.so=dir=/data/user/0/com.app/code_cache/traffic-police;package=com.app"
         );
+        // the agent holds only an app that is starting
+        assert!(i.agent_arg("com.app", true).ends_with(";package=com.app;launch=1"));
     }
 
     #[test]
@@ -873,11 +929,19 @@ mod tests {
         );
     }
 
+    /// `/data/local/tmp` is the shell's, and root can write to it too.
+    #[test]
+    fn staging_needs_no_directory_an_earlier_session_made() {
+        let (a, b) = (staging_dir(), staging_dir());
+        assert_ne!(a, b);
+        assert_eq!(std::path::Path::new(&a).parent(), Some(std::path::Path::new("/data/local/tmp")));
+    }
+
     /// The install script as the device's shell (mksh) runs it; checked for the parts that
     /// matter, and run for real by `sh` in `install_script_runs` on Unix.
     #[test]
     fn install_script_replaces_by_renaming() {
-        let s = install_script("/data/local/tmp/traffic-police/1-0", None);
+        let s = install_script("/data/local/tmp/traffic-police-1-0", None);
         assert!(s.starts_with("umask 077; pwd; "), "{s}");
         assert!(s.contains("mv -f \"$2.$$\" \"$2\""), "{s}");
         assert!(!s.contains("startup_agents"), "{s}");
@@ -955,6 +1019,16 @@ D/Something: unrelated agent talk
         );
         // nothing from the agent: nothing to say (the app may just be busy)
         assert!(agent_trouble("W/System.err: java.lang.IllegalStateException: boom\n").is_empty());
+        // nor from one that is slow, though a second copy came: the first is still starting
+        let slow = "\
+I/TrafficPoliceAgent: agent attached; initialization continues on a private thread
+W/TrafficPoliceAgent: capture is not ready after 5 s; the app starts, and its first requests may be missed
+W/TrafficPoliceAgent: already attached in this process; this copy stays inactive
+W/TrafficPoliceAgent: attached again; the agent that loaded first stays in charge until the app restarts
+";
+        assert!(agent_trouble(slow).is_empty(), "{:?}", agent_trouble(slow));
+        let other = "W/TrafficPoliceAgent: agent 0.2.1 is already attached in this process; this 0.3.0 copy stays inactive (restart the app to use it)\n";
+        assert_eq!(agent_trouble(other).len(), 1, "another version's stays in charge until a restart");
         assert_eq!(summary(Vec::new()), None);
         let crash = "\
 E/AndroidRuntime: FATAL EXCEPTION: main
