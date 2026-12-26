@@ -2826,7 +2826,7 @@ dependencies = [
  "traffic-police-fakeadb",
  "traffic-police-proto",
  "tui-input",
- "unicode-width",
+ "unicode-segmentation",
 ]
 
 [[package]]

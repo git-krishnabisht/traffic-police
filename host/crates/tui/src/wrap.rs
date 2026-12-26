@@ -5,10 +5,13 @@
 //! (its breaks are kept per width: `BodyView::rows`).
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use traffic_police_core::decode::doc::shown_line;
+
+use crate::cells::{clusters, cols};
 
 /// One row of a wrapped line: bytes `start..end` of its text, which begin at display column
 /// `col` of the line and are drawn after `lead` columns of indent.
@@ -29,13 +32,14 @@ pub struct Text<'a> {
 }
 
 impl Text<'_> {
-    /// A drawn line as text and styles.
+    /// A line to draw as text and styles; its text as a screen can show it ([`shown_line`]: a
+    /// header's value or an exception's message can hold anything).
     pub fn from_line(line: &Line<'_>) -> Text<'static> {
         let mut text = String::new();
         let mut runs = Vec::with_capacity(line.spans.len());
         for s in &line.spans {
             let start = text.len();
-            text.push_str(&s.content);
+            text.push_str(&shown_line(&s.content));
             runs.push((start, text.len(), line.style.patch(s.style)));
         }
         Text { text: Cow::Owned(text), runs, base: line.style }
@@ -80,8 +84,7 @@ impl Text<'_> {
         let mut col = 0;
         let mut start = None;
         let mut end = self.text.len();
-        for (b, ch) in self.text.char_indices() {
-            let w = ch.width().unwrap_or(0);
+        for (b, _, w) in clusters(&self.text) {
             if start.is_none() && col >= skip {
                 start = Some((b, col));
             }
@@ -132,7 +135,7 @@ pub fn layout(text: &str, width: usize, indent: usize, items: bool) -> Vec<Part>
         let spaces_end = past_spaces(text, end);
         let word = &text[start..end];
         let is_dot = word == "·";
-        let word_w = word.width();
+        let word_w = cols(word);
         if items && after_dot && !is_dot && has_text {
             let (item_w, head_w, several) = item_widths(text, start);
             let moves = item_w <= line_room || (several && cur_w + head_w > room(&parts) && head_w <= line_room);
@@ -148,9 +151,19 @@ pub fn layout(text: &str, width: usize, indent: usize, items: bool) -> Vec<Part>
         // where this row could break inside the word: (byte, column, the row's width before it)
         let mut inside: Option<(usize, usize, usize)> = None;
         let mut prev = None;
-        for (off, ch) in word.char_indices() {
+        let mut chars = word;
+        if !word.is_empty() && cur_w + word_w <= room(&parts) {
+            // the word fits: no need to look inside it
+            cur = cur.or(Some((start, col)));
+            cur_w += word_w;
+            col += word_w;
+            cur_end = end;
+            has_text = true;
+            chars = "";
+        }
+        for (off, cluster, cw) in clusters(chars) {
             let b = start + off;
-            let cw = ch.width().unwrap_or(0);
+            let ch = cluster.chars().next().unwrap_or(' ');
             if off > 0
                 && cur.is_some()
                 && (matches!(prev, Some('/' | '.' | '-' | '_' | '?' | '&' | '=' | ':' | ',' | ';'))
@@ -176,7 +189,7 @@ pub fn layout(text: &str, width: usize, indent: usize, items: bool) -> Vec<Part>
             }
             cur_w += cw;
             col += cw;
-            cur_end = b + ch.len_utf8();
+            cur_end = b + cluster.len();
             has_text = true;
         }
         // spaces stay while they fit, and at the start of the line; none start a later row
@@ -229,7 +242,7 @@ fn item_widths(text: &str, start: usize) -> (usize, usize, bool) {
         i = past_spaces(text, end);
     }
     let to = to.unwrap_or(last_end);
-    (text[start..to].width(), text[start..head_end].width(), words > 1)
+    (cols(&text[start..to]), cols(&text[start..head_end]), words > 1)
 }
 
 /// A drawn line wrapped to `width` (see [`layout`]; items stay together).
@@ -271,6 +284,28 @@ impl Lines<'_> {
             below += h;
         }
         Top::default()
+    }
+
+    /// The part of the lines on screen from `top` on, from 0 to 1, for a scroll bar. A line
+    /// counts as one, however many rows it takes: to count the rows of a whole log or body, all
+    /// of it would have to be laid out.
+    pub fn shown(&mut self, top: Top) -> Range<f64> {
+        if self.len == 0 {
+            return 0.0..1.0;
+        }
+        let len = self.len as f64;
+        let at = |line: usize, part: usize, rows: usize| (line as f64 + part as f64 / rows as f64) / len;
+        let from = at(top.line, top.part, self.rows_of(top.line));
+        // rows left to fill, counted from the top line's first
+        let mut left = self.view + top.part;
+        for line in top.line..self.len {
+            let rows = self.rows_of(line);
+            if rows > left {
+                return from..at(line, left, rows);
+            }
+            left -= rows;
+        }
+        from..1.0
     }
 
     /// `top` within the lines as they are now (they may have changed, or the width).
@@ -603,6 +638,25 @@ mod tests {
         assert_eq!(l.at(Top { line: 1, part: 1 }, 2), Some(Top { line: 2, part: 0 }));
         assert_eq!(l.at(Top { line: 3, part: 2 }, 3), Some(Top { line: 4, part: 0 }));
         assert_eq!(l.at(Top { line: 4, part: 0 }, 1), None);
+    }
+
+    #[test]
+    fn a_scroll_bar_knows_what_shows() {
+        let heights = [1, 3, 1, 5];
+        let mut f = |i: usize| heights[i];
+        let mut l = lines(&heights, 4, &mut f);
+        // the first two lines fill the box
+        assert_eq!(l.shown(Top::default()), 0.0..0.5);
+        // from the second line's second row: two of its rows, the third line, a fifth of the last
+        assert_eq!(l.shown(Top { line: 1, part: 1 }), (1.0 + 1.0 / 3.0) / 4.0..3.2 / 4.0);
+        // at the end, exactly 1
+        let end = l.last_top();
+        assert_eq!(l.shown(end).end, 1.0);
+        // one line wider than the box: its rows
+        let one = [10];
+        let mut f = |_: usize| one[0];
+        assert_eq!(lines(&one, 4, &mut f).shown(Top { line: 0, part: 2 }), 0.2..0.6);
+        assert_eq!(lines(&[], 4, &mut |_| 1).shown(Top::default()), 0.0..1.0);
     }
 
     #[test]

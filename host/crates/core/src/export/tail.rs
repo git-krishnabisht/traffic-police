@@ -4,6 +4,7 @@ use base64::Engine;
 use serde_json::{Value, json};
 
 use crate::decode::decode_body;
+use crate::decode::doc::shown_line;
 use crate::fmt::{self, NS_PER_MS, Ts, iso8601};
 use crate::model::{BodyMeta, Headers, Transaction, TxnIdx, TxnState, header};
 use crate::store::SessionStore;
@@ -191,7 +192,8 @@ fn websocket(store: &SessionStore, t: &Transaction, bodies: bool) -> Value {
 }
 
 /// One line for people: `07:10:01.123  200  GET      305 ms    225 B  https://…`, with the
-/// failure or the end of the source after the URL.
+/// failure or the end of the source after the URL. It goes to a terminal, so without the control
+/// characters a URL or a message can hold ([`shown_line`]).
 pub fn text_line(store: &SessionStore, i: TxnIdx, now: Ts) -> String {
     let t = store.txn(i);
     let at = match store.wall_ms(t.start) {
@@ -218,7 +220,7 @@ pub fn text_line(store: &SessionStore, i: TxnIdx, now: Ts) -> String {
         let ids: Vec<&str> = t.rules.iter().flat_map(|h| h.rules.iter().map(|r| r.id.as_str())).collect();
         line.push_str(&format!("  ✎ {}", ids.join(",")));
     }
-    line
+    shown_line(&line).into_owned()
 }
 
 #[cfg(test)]
@@ -366,5 +368,18 @@ mod tests {
         let text = text_line(&s, 0, s.latest());
         // the time of day depends on the local offset; the rest does not
         assert_eq!(&text[12..], "  404  GET        305 ms       7 B  https://api.example.com/status?id=7", "{text}");
+    }
+
+    /// A line a terminal prints: what a server or the app put in a message does not act on it.
+    #[test]
+    fn a_text_line_has_no_control_characters() {
+        let fail = json!({
+            "t": "fail", "seq": 2, "ts": 1_150_000_000u64, "txn": 1, "phase": "connect",
+            "error": { "class": "java.io.IOException", "message": "no\nroute \u{1b}]0;title\u{7}" },
+        });
+        let s = store(vec![req(), fail], b"");
+        let text = text_line(&s, 0, s.latest());
+        assert!(text.ends_with("✕ IOException: no route \u{fffd}]0;title\u{fffd}"), "{text:?}");
+        assert!(!text.contains(char::is_control), "{text:?}");
     }
 }

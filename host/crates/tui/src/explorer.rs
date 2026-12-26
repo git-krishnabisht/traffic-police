@@ -6,16 +6,15 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use traffic_police_core::fmt;
 use traffic_police_core::model::{BodyDir, TxnIdx};
 
 use crate::actions::Action;
 use crate::app::{App, Focus, Target};
-use crate::detail::draw_line;
+use crate::cells::{cols, draw_line, truncate};
 use crate::wrap;
-use unicode_width::UnicodeWidthStr;
 
 /// Which body the box shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -204,11 +203,11 @@ impl App {
     }
 
     /// The mouse wheel over the explorer: the view moves three rows, the cursor stays on it.
-    pub fn explorer_scroll(&mut self, down: bool) {
+    pub fn explorer_scroll(&mut self, by: isize) {
         let Some((txn, dir)) = self.explorer_sync() else { return };
         let (top, cursor) = (self.explorer_top(), self.explorer.cursor);
         let (top, cursor) = self.with_explorer_lines(txn, dir, |l| {
-            let (top, _) = l.scroll(top, if down { 3 } else { -3 });
+            let (top, _) = l.scroll(top, by);
             (top, l.keep_cursor(top, cursor))
         });
         self.set_explorer_top(top);
@@ -232,8 +231,8 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
     let Some((txn, dir)) = app.explorer_sync() else { return };
     let t = app.theme.clone();
     let focused = app.focus == Focus::Preview;
-    let inner = crate::ui::panel(buf, r, focused, &t);
-    let room = r;
+    let content = crate::ui::panel(buf, r, focused, &t);
+    app.hits.add(r, Target::Pane(Focus::Preview));
     let (name, qualifier) = {
         let tx = app.view_store().txn(txn);
         let qualifier = match dir {
@@ -243,24 +242,13 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
         };
         (tx.url.name(), qualifier)
     };
-    let title_style =
-        if focused { t.accent().add_modifier(Modifier::BOLD) } else { t.title().add_modifier(Modifier::BOLD) };
     // the request's name, then the two bodies as tabs (as the detail tabs are drawn); the tabs
     // keep their room, and the name gets what is left
     let tabs = |qualified: bool| -> Vec<Vec<Span<'static>>> {
         BodyTab::ALL
             .into_iter()
             .map(|tab| {
-                let style = if app.explorer.tab == tab {
-                    if focused {
-                        t.accent().add_modifier(Modifier::BOLD)
-                    } else {
-                        t.text().add_modifier(Modifier::BOLD)
-                    }
-                } else {
-                    t.dim()
-                };
-                let mut label = vec![Span::styled(tab.title(), style)];
+                let mut label = vec![Span::styled(tab.title(), t.tab(app.explorer.tab == tab, focused))];
                 if qualified && app.explorer.tab == tab && tab == BodyTab::Response && !qualifier.is_empty() {
                     label.push(Span::styled(qualifier, t.dim()));
                 }
@@ -269,9 +257,9 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
             .collect()
     };
     let width = |labels: &[Vec<Span<'static>>]| -> usize {
-        labels.iter().map(|l| l.iter().map(|s| s.content.width()).sum::<usize>() + 3).sum()
+        labels.iter().map(|l| l.iter().map(|s| cols(&s.content)).sum::<usize>() + 3).sum()
     };
-    let room_w = usize::from(room.width).saturating_sub(4);
+    let room_w = usize::from(r.width).saturating_sub(4);
     let mut tab_labels = tabs(true);
     if width(&tab_labels) + 10 > room_w {
         tab_labels = tabs(false);
@@ -279,11 +267,10 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
     let name_w = room_w.saturating_sub(width(&tab_labels) + 3).min(28);
     let mut labels = Vec::new();
     if name_w >= 6 {
-        labels.push(vec![Span::styled(crate::ui::truncate(&name, name_w), title_style)]);
+        labels.push(vec![Span::styled(truncate(&name, name_w), t.heading(focused))]);
     }
     let named = !labels.is_empty();
     labels.extend(tab_labels);
-    let content = Rect { x: inner.x + 1, width: inner.width.saturating_sub(1), ..inner };
     app.explorer.height = content.height as usize;
     app.explorer.width = content.width as usize;
     let message = |app: &App| -> Option<String> {
@@ -310,43 +297,41 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
         })
     };
     let note = message(app);
-    // the tabs are mouse targets; what the body is goes to the right, when there is room
-    let title = |app: &mut App, buf: &mut Buffer, labels: Vec<Vec<Span<'static>>>, info: Option<String>| {
-        let at = crate::ui::border_labels(buf, room, r.y, false, labels);
+    // the tabs are mouse targets; what the body is goes to the right, as much of it as fits
+    let title = |app: &mut App, buf: &mut Buffer, labels: Vec<Vec<Span<'static>>>, info: &[String]| {
+        let at = crate::ui::border_labels(buf, r, r.y, false, labels);
         for (rect, tab) in at.iter().skip(usize::from(named)).zip(BodyTab::ALL) {
             app.hits.add(*rect, Target::ExplorerTab(tab));
         }
-        if let Some(info) = info {
-            let from = at.last().map_or(room.x, |l| l.x + l.width);
-            let rest = Rect { x: from, width: (room.x + room.width).saturating_sub(from), ..room };
-            crate::ui::border_labels(buf, rest, r.y, true, vec![vec![Span::styled(info, t.faint())]]);
-        }
+        let notes = (0..info.len()).map(|from| vec![Span::styled(info[from..].join(" · "), t.dim())]);
+        crate::ui::border_note(buf, r, r.y, &at, notes);
     };
     let Some(view) = app.body_view(txn, dir) else {
-        title(app, buf, labels, None);
+        title(app, buf, labels, &[]);
         let l = Line::styled(note.unwrap_or_default(), t.dim());
-        draw_line(buf, content.x, content.y, content.width, &l, 0, Style::default());
+        draw_line(buf, content.x, content.y, content.width, &l, Style::default());
         return;
     };
     let len = view.len(true);
-    let mut info = format!("{} · {}", view.decoded.kind.label(), fmt::bytes(view.decoded.bytes.len() as u64));
+    let mut info = vec![view.decoded.kind.label().to_string(), fmt::bytes(view.decoded.bytes.len() as u64)];
     // the last line says what is not shown
     let partial = view.partial;
     if let Some(img) = view.image().and_then(|i| i.image.clone()) {
-        title(app, buf, labels, Some(info));
-        let area = Rect { x: content.x, y: content.y, width: content.width, height: content.height };
-        app.images.render(&img, area, buf);
+        title(app, buf, labels, &info);
+        app.images.render(&img, content, buf, app.overlay.is_dialog());
         return;
     }
     let cursor = app.explorer.cursor.min(len.saturating_sub(1));
     app.explorer.cursor = cursor;
     // the view within the lines as they are now, with the cursor's line on it
     let top = app.explorer_top();
-    let top = app.with_explorer_lines(txn, dir, |l| {
+    let (top, shown) = app.with_explorer_lines(txn, dir, |l| {
         let top = l.clamp(top);
-        if cursor >= top.line && l.row_of(top, cursor) < l.view { top } else { l.show(top, cursor, 0) }
+        let top = if cursor >= top.line && l.row_of(top, cursor) < l.view { top } else { l.show(top, cursor, 0) };
+        (top, l.shown(top))
     });
     app.set_explorer_top(top);
+    crate::ui::scroll_bar(buf, r, &t, focused, shown);
     let (width, height, wrapping) = (usize::from(content.width), usize::from(content.height), app.prefs.wrap);
     let Some(view) = app.body_view(txn, dir) else { return };
     // the rows on screen: each line's rows from the top on
@@ -366,24 +351,19 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
         let selected = focused && i == cursor;
         let base = if selected { t.selected() } else { Style::default() };
         if selected {
-            crate::ui::fill(buf, Rect { x: inner.x, y, width: inner.width, height: 1 }, t.selected());
+            crate::ui::row_ground(buf, content, y, t.selected());
         }
-        draw_line(buf, content.x, y, content.width, l, 0, base);
-        app.hits.add(Rect { x: inner.x, y, width: inner.width, height: 1 }, Target::ExplorerLine(i));
+        draw_line(buf, content.x, y, content.width, l, base);
+        app.hits.add(crate::ui::whole_row(content, y), Target::ExplorerLine(i));
     }
     if len > content.height as usize {
-        info.push_str(&format!(" · {}/{len}", cursor + 1));
+        info.push(format!("{}/{len}", cursor + 1));
     }
-    title(app, buf, labels, Some(info));
-    if focused {
-        let (left, right) = (app.keymap.key_label(Action::Left), app.keymap.key_label(Action::Right));
-        let mut hints = vec![vec![Span::styled(format!("{left} {right} the bodies · Enter fold or value"), t.faint())]];
-        // a body shown in part: how to have all of it (a hint of its own, dropped when there is
-        // no room)
-        let save = app.keymap.key_label(Action::Save);
-        if partial && !save.is_empty() {
-            hints.push(vec![Span::styled(format!("{save} saves all of it"), t.faint())]);
-        }
-        crate::ui::border_labels(buf, r, r.y + r.height.saturating_sub(1), true, hints);
+    title(app, buf, labels, &info);
+    // a body shown in part: how to have all of it (its keys are in the footer)
+    let save = app.keymap.key_label(Action::Save);
+    if partial && !save.is_empty() {
+        let hint = vec![Span::styled(format!("{save} saves all of it"), t.dim())];
+        crate::ui::border_note(buf, r, r.y + r.height.saturating_sub(1), &[], [hint]);
     }
 }

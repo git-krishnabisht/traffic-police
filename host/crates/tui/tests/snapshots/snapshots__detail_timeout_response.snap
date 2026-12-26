@@ -16,15 +16,15 @@ expression: "detail(40.0, MEDIUM, path_ends(\"/recommendations\"), \"l\")"
 │              00:10.000            00:15.000             00:20.000            00:25.000            00:30.000            00:35.000         │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Requests 60 ─ Connection ─ Thread ─ Rules ─ Logdawg ─────────────────────╮ ╭─ recommendations?product… ─ Response body ─ Request body ──╮
-│ Name                  Size  Type      Status         Time   Timeline      │ │ no response · SocketTimeoutException: timeout              │
-│ token                364 B  json      200          513 ms                ▐│ │                                                            │
-│ sessions             290 B  json      200          2.11 s                ▐│ │                                                            │
-│ notifications        306 B  json      200          1.77 s                ▐│ │                                                            │
-│ events                17 B  json      200          1.38 s                ▐│ │                                                            │
-│ user_1024.png       4.9 KB  png       200          494 ms                ▐│ │                                                            │
-│ notifications        306 B  json      200          1.33 s                ▐│ │                                                            │
-│ products?catego…    1.0 KB  json      200          431 ms                ▐│ │                                                            │
-│ config                 0 B            302           61 ms                ▐│ ╰────────────────────────────────────────────────────────────╯
+│ Name                  Size  Type      Status         Time   Timeline      ┃ │ no response · SocketTimeoutException: timeout              │
+│ token                364 B  json      200          513 ms                 ┃ │                                                            │
+│ sessions             290 B  json      200          2.11 s                 ┃ │                                                            │
+│ notifications        306 B  json      200          1.77 s                 ┃ │                                                            │
+│ events                17 B  json      200          1.38 s                 ┃ │                                                            │
+│ user_1024.png       4.9 KB  png       200          494 ms                 ┃ │                                                            │
+│ notifications        306 B  json      200          1.33 s                 ┃ │                                                            │
+│ products?catego…    1.0 KB  json      200          431 ms                 ┃ │                                                            │
+│ config                 0 B            302           61 ms                 ┃ ╰────────────────────────────────────────────────────────────╯
 │ ↪ config.json        103 B  json      200          315 ms                 │ ╭─ Overview ─ Response ─ Request ─ Call Stack ─ Logs ────────╮
 │ items                149 B  json      200          2.79 s                 │ │ No response: java.net.SocketTimeoutException: timeout      │
 │ metrics                6 B  protobuf  200          338 ms                 │ │                                                            │
@@ -41,4 +41,4 @@ expression: "detail(40.0, MEDIUM, path_ends(\"/recommendations\"), \"l\")"
 │ status?orderId=…     146 B  json      200          329 ms   ▏             │ │                                                            │
 │ recommendations…                      failed       10.0 s   ████▍         │ │                                                            │
 ╰───────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────────╯
- ←→ tabs   ↑↓ move   / search   nN next/previous   y copy   w save   Enter fold   p parsed/source   ? help       ⚠ studio inspector present
+ ←→ tabs   ↑↓ move   Enter fold/decode   / search   y copy   w save   p parsed/source   | jq   ? help            ⚠ studio inspector present

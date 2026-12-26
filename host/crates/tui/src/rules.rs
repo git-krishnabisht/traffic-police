@@ -4,13 +4,14 @@
 //! it in the form (`ruleform.rs`), E opens the file in `$EDITOR`, and K and J move it; `r` makes a
 //! new rule in the form, matching the selected request when there is one.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::mpsc;
 use traffic_police_core::backend::BackendCommand;
 use traffic_police_core::rules::{self, FILE, RulesFile};
 
+use crate::actions::Action;
 use crate::app::App;
 
 /// How often the file is looked at, and how long it must stay unchanged before it is read.
@@ -57,6 +58,14 @@ pub async fn watch(path: PathBuf, tx: mpsc::UnboundedSender<RulesFile>) {
     }
 }
 
+/// Why a rule that was in the list is not in the file any more.
+pub(crate) fn gone(now: &RulesFile) -> String {
+    match now.problems.first() {
+        Some(p) => format!("rules.toml: {p}"),
+        None => "the rule is no longer in rules.toml".into(),
+    }
+}
+
 impl App {
     /// The rules file's path, when the project has a `.traffic-police` directory.
     pub fn rules_path(&self) -> Option<PathBuf> {
@@ -91,28 +100,38 @@ impl App {
             return;
         };
         let Some(e) = f.entries.get(self.rules_cursor).cloned() else { return };
-        let Some(text) = rules::with_enabled(f, &e.id, !e.enabled) else { return };
         let path = f.path.clone();
-        match std::fs::write(&path, text) {
-            Ok(()) => {
-                self.rules_reloaded(rules::load(&path));
-                self.flash(format!("rule {} {}", e.id, if e.enabled { "off" } else { "on" }));
-            }
-            Err(err) => self.flash(format!("cannot write {}: {err}", path.display())),
-        }
+        let changed =
+            self.change_rules(&path, |now| rules::with_enabled(now, &e.id, !e.enabled).ok_or_else(|| gone(now)));
+        self.flash(match changed {
+            Ok(()) => format!("rule {} {}", e.id, if e.enabled { "off" } else { "on" }),
+            Err(why) => why,
+        });
+    }
+
+    /// Changes the rules file as it is on the disk now, and takes the rules in it.
+    pub(crate) fn change_rules(
+        &mut self,
+        path: &Path,
+        edit: impl FnOnce(&RulesFile) -> Result<String, String>,
+    ) -> Result<(), String> {
+        rules::change(path, edit)?;
+        self.rules_reloaded(rules::load(path));
+        Ok(())
     }
 
     /// `E` in the Rules view (and in the form): the file in `$EDITOR`, at the selected rule.
     pub fn edit_rules(&mut self) {
         let Some(path) = self.rules_path() else {
-            self.flash("no .traffic-police directory here; r on a request creates one with a rule");
+            let new = self.keymap.note(Action::NewRule, "on a request creates one with a rule");
+            self.flash(format!("no .traffic-police directory here{new}"));
             return;
         };
         let line = self.rules_file.as_ref().and_then(|f| f.entries.get(self.rules_cursor)).map_or(1, |e| e.line);
         if !path.exists() {
             let header = "# Rules for this app (docs/PROTOCOL.md §8); saved changes apply at once.\nversion = 1\n";
-            if let Err(e) = std::fs::write(&path, header) {
-                self.flash(format!("cannot create {}: {e}", path.display()));
+            if let Err(why) = rules::change(&path, |_| Ok(header.into())) {
+                self.flash(why);
                 return;
             }
         }

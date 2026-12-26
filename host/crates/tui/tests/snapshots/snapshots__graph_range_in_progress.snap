@@ -31,14 +31,14 @@ expression: "frame(40.0, MEDIUM, \"vhhhhh\")"
 │ events                                                   17 B  json      200          1.39 s                              ▐█▍            │
 │ notifications                                           306 B  json      200          1.54 s                                🮉█▌          │
 │ events                                                   17 B  json      200          1.46 s                                  ▕█▉        │
-│ notifications                                           306 B  json      200          1.63 s                                   🮋█▍      ▐│
-│ sessions                                                290 B  json      200          1.74 s                                    🮉█▊     ▐│
-│ notifications                                           306 B  json      200          1.70 s                                     ▕██▎   ▐│
-│ products?category=headphones&page=1                    1.0 KB  json      200          272 ms                                       ▍    ▐│
-│ events                                                   17 B  json      200          1.47 s                                       🮋█▏  ▐│
-│ items                                                                    ···          3.09 s                                       🮇████▐│
-│ notifications                                           306 B  json      200          1.31 s                                        🮈█▍ ▐│
-│ notifications                                                            ···          500 ms                                           🮉▐│
-│ events                                                                   ···          359 ms                                           ▐ │
+│ notifications                                           306 B  json      200          1.63 s                                   🮋█▍       ┃
+│ sessions                                                290 B  json      200          1.74 s                                    🮉█▊      ┃
+│ notifications                                           306 B  json      200          1.70 s                                     ▕██▎    ┃
+│ products?category=headphones&page=1                    1.0 KB  json      200          272 ms                                       ▍     ┃
+│ events                                                   17 B  json      200          1.47 s                                       🮋█▏   ┃
+│ items                                                                    ···          3.09 s                                       🮇████ ┃
+│ notifications                                           306 B  json      200          1.31 s                                        🮈█▍  ┃
+│ notifications                                                            ···          500 ms                                           🮉 ┃
+│ events                                                                   ···          359 ms                                           ▐ ┃
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- ←→ move   +- zoom   v range   T source   L live   Esc back   ? help               range: move with ←/→, v or Enter to apply, Esc to cancel
+ ←→ move   +- zoom   v range   T source   L live   Esc back   ? help       a range from here · ←→ move its end · v applies it · Esc cancels

@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use ratatui::text::{Line, Span};
@@ -14,6 +15,7 @@ use traffic_police_core::decode::{self, BodyKind, Decoded, StyledLine, Tok, doc,
 use traffic_police_core::fmt;
 use traffic_police_core::model::{Headers, header};
 
+use crate::cells::clusters;
 use crate::theme::Theme;
 use crate::wrap::{self, Part, Text};
 
@@ -69,6 +71,9 @@ pub struct BodyView {
     pub folded: HashSet<u32>,
     visible: Vec<u32>,
     pub jq: Option<JqView>,
+    /// The number of its lines as they are: another one, of all views, once they change (a view
+    /// built again, a fold, a jq result), so that what was found in them is looked for again.
+    pub rev: u64,
     /// Where long lines break, by line: the width, and the rows.
     breaks: HashMap<LineKey, (usize, Arc<Vec<Part>>)>,
 }
@@ -433,6 +438,7 @@ impl BodyView {
             folded: HashSet::new(),
             visible: Vec::new(),
             jq: None,
+            rev: 0,
             breaks: HashMap::new(),
         };
         v.refold();
@@ -443,6 +449,13 @@ impl BodyView {
         if let Content::Json(doc) = &self.parsed {
             self.visible = doc.visible_lines(&self.folded);
         }
+        self.changed();
+    }
+
+    /// Its lines are others now ([`BodyView::rev`]).
+    fn changed(&mut self) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.rev = NEXT.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Approximate heap memory this view holds (for the cache budget).
@@ -780,11 +793,13 @@ impl BodyView {
         };
         self.jq = Some(JqView { filter, lines });
         self.breaks.clear();
+        self.changed();
     }
 
     pub fn clear_jq(&mut self) {
         self.jq = None;
         self.breaks.clear();
+        self.changed();
     }
 
     /// One-line description: kind, sizes, encoding.
@@ -838,20 +853,20 @@ pub fn styled_window(l: &StyledLine, theme: &Theme, win: Window) -> (Line<'stati
         if col >= end {
             return (Line::from(spans), false);
         }
-        let mut s = String::new();
-        for ch in text.chars() {
-            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        let (mut from, mut to) = (None, 0);
+        for (at, cluster, w) in clusters(text) {
             if col + w > end {
                 col = end;
                 break;
             }
             if col >= win.skip {
-                s.push(ch);
+                from = from.or(Some(at));
+                to = at + cluster.len();
             }
             col += w;
         }
-        if !s.is_empty() {
-            spans.push(Span::styled(s, theme.tok(tok)));
+        if let Some(from) = from {
+            spans.push(Span::styled(text[from..to].to_string(), theme.tok(tok)));
         }
     }
     let whole = col < end;

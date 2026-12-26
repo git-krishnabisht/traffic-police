@@ -16,10 +16,10 @@ expression: "press(&mut app, SMALL, \"\")"
 ╭─ Requests 0 ─ Connection ─ Thread ─ Rules ─ Logdawg ─────────────────────────────────────────────╮
 │ Name                               Size  Type      Status         Time   Timeline                │
 │                                                                                                  │
-│  the capture runtime in com.example.app speaks protocol 2; this traffic-police supports 1. The   │
-│  host is older: update traffic-police.                                                           │
+│ the capture runtime in com.example.app speaks protocol 2; this traffic-police supports 1. The    │
+│ host is older: update traffic-police.                                                            │
 │                                                                                                  │
-│  No requests yet. Traffic appears here as the app makes calls.                                   │
+│ No requests yet. Traffic appears here as the app makes calls.                                    │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

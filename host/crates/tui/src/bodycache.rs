@@ -26,6 +26,7 @@ pub fn builds_inline(raw: &[u8], headers: Option<&Headers>) -> bool {
     let encodings = headers.map(encoding::encodings).unwrap_or_default();
     encodings.is_empty() || !matches!(encoding::decode(raw, &encodings, INLINE_LIMIT), Err(DecodeError::TooLarge(_)))
 }
+
 /// Memory budget for cached views (ARCHITECTURE.md §5.9).
 pub const BUDGET: usize = 128 << 20;
 

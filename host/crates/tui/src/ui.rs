@@ -1,5 +1,7 @@
 //! Drawing: layout and every widget except the detail tabs (ARCHITECTURE.md §5.8).
 
+use std::collections::HashMap;
+use std::ops::Range;
 use std::time::Instant;
 
 use ratatui::Frame;
@@ -8,23 +10,23 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Axis, Chart, Dataset, GraphType, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Axis, Block, BorderType, Chart, Dataset, GraphType, Paragraph, Widget, Wrap};
 use traffic_police_core::backend::ConnectionStatus;
 use traffic_police_core::event::MarkerKind;
-use traffic_police_core::filter::ParseError;
 use traffic_police_core::fmt::{self, NS_PER_MS, NS_PER_SEC, Ts};
 use traffic_police_core::model::{Transaction, TxnIdx};
 use traffic_police_core::phases::Segments;
-use traffic_police_core::rows::{Column, Row};
+use traffic_police_core::rows::{Column, Row, RowModel, Sort};
 use traffic_police_core::store::{GraphSource, SessionStore};
-use unicode_width::UnicodeWidthStr;
+use traffic_police_proto::msg::{Rule, RulesAck};
 
 use crate::actions::Action;
 use crate::app::{App, Bar, Focus, Overlay, Tab, Target, View};
-use crate::detail::{self, draw_line};
+use crate::cells::{cols, draw_line, pad, right, truncate, truncate_middle, truncate_start};
 use crate::graph::{self, GraphLayout, GraphStyle, Grow};
+use crate::input;
 use crate::theme::Theme;
-use tui_input::Input;
+use crate::{detail, dialog};
 
 pub const MIN_WIDTH: u16 = 100;
 pub const MIN_HEIGHT: u16 = 30;
@@ -59,26 +61,26 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_graph(app, network, buf);
     }
     draw_main(app, main, buf);
-    draw_footer(app, footer, buf);
+    // where a field that is typed into (the rule form's) has the terminal's cursor
+    let typing = app.cursor_position.take();
     match app.overlay {
-        Overlay::Help => draw_help(app, area, buf),
-        Overlay::Columns { cursor } => draw_columns_menu(app, area, buf, cursor),
-        Overlay::ConfirmClear => draw_confirm(app, area, buf),
-        Overlay::ConfirmDiscard => draw_confirm_discard(app, area, buf),
-        Overlay::Jq => draw_jq(f, app, footer),
-        Overlay::Filter => draw_filter(f, app, footer),
-        Overlay::Search => draw_search(f, app, footer),
-        Overlay::Menu => draw_menu(app, area, f.buffer_mut()),
-        Overlay::Prompt => draw_prompt(f, app, footer),
-        Overlay::Diff => crate::diffview::draw(app, area, f.buffer_mut()),
-        Overlay::Decoded => crate::values::draw(app, area, f.buffer_mut()),
-        Overlay::Palette => crate::palette::draw(f, app, area),
-        Overlay::LogFilter => draw_log_filter(f, app, footer),
-        Overlay::ConfirmClearLogs => draw_confirm_logs(app, area, f.buffer_mut()),
         Overlay::None => {}
+        Overlay::Filter | Overlay::LogFilter | Overlay::Search | Overlay::Jq | Overlay::Prompt => {
+            return draw_input_bar(f, app, footer);
+        }
+        Overlay::Help => dialog::draw_help(app, area, buf),
+        Overlay::Columns { cursor } => dialog::draw_columns(app, area, buf, cursor),
+        Overlay::ConfirmClear | Overlay::ConfirmDiscard | Overlay::ConfirmClearLogs => {
+            dialog::draw_question(app, area, buf)
+        }
+        Overlay::Menu => dialog::draw_menu(app, area, buf),
+        Overlay::Diff => crate::diffview::draw(app, area, buf),
+        Overlay::Decoded => crate::values::draw(app, area, buf),
+        Overlay::Palette => crate::palette::draw(f, app, area),
     }
-    // a field being typed into (the rule form) shows the terminal's cursor
-    if let Some((x, y)) = app.cursor_position.take()
+    // after the box over the screen: its keys are here, and they depend on what shows of it
+    draw_footer(app, footer, f.buffer_mut());
+    if let Some((x, y)) = typing
         && app.overlay == Overlay::None
     {
         f.set_cursor_position((x, y));
@@ -99,18 +101,17 @@ fn gap_cols(app: &App) -> u16 {
 }
 
 /// A box (`[ui] borders`: rounded unless set), its border highlighted when the panel has focus.
-/// Returns the inside.
+/// Returns where its text goes: inside the border, with a column of air on both sides.
 pub(crate) fn panel(buf: &mut Buffer, r: Rect, focused: bool, t: &Theme) -> Rect {
-    let style = t.border(focused);
-    ratatui::widgets::Block::bordered().border_type(t.borders).border_style(style).render(r, buf);
-    Rect { x: r.x + 1, y: r.y + 1, width: r.width.saturating_sub(2), height: r.height.saturating_sub(2) }
+    Block::bordered().border_type(t.borders).border_style(t.border(focused)).render(r, buf);
+    Rect { x: r.x + 2, y: r.y + 1, width: r.width.saturating_sub(4), height: r.height.saturating_sub(2) }
 }
 
 /// Labels on a panel's border: left-aligned after the corner (`╭─ label ─`), or right-aligned
 /// before the other corner. Each label gets a space on both sides; labels that do not fit are
 /// dropped. Returns where each label went, for mouse targets.
 pub(crate) fn border_labels(buf: &mut Buffer, r: Rect, y: u16, right: bool, labels: Vec<Vec<Span<'_>>>) -> Vec<Rect> {
-    let widths: Vec<u16> = labels.iter().map(|l| l.iter().map(|s| s.content.width() as u16).sum::<u16>() + 2).collect();
+    let widths: Vec<u16> = labels.iter().map(|l| l.iter().map(|s| cols(&s.content) as u16).sum::<u16>() + 2).collect();
     let room = r.width.saturating_sub(4);
     let mut used = 0u16;
     let mut n = 0;
@@ -135,6 +136,56 @@ pub(crate) fn border_labels(buf: &mut Buffer, r: Rect, y: u16, right: bool, labe
     out
 }
 
+/// A note at the right end of a border, past the labels on its left: the first of `notes` (from
+/// the longest to the shortest) that fits. Returns where it went.
+pub(crate) fn border_note(
+    buf: &mut Buffer,
+    r: Rect,
+    y: u16,
+    left: &[Rect],
+    notes: impl IntoIterator<Item = Vec<Span<'static>>>,
+) -> Option<Rect> {
+    let from = left.last().map_or(r.x, |l| l.x + l.width);
+    let room = Rect { x: from, width: (r.x + r.width).saturating_sub(from), ..r };
+    notes
+        .into_iter()
+        .filter(|n| !n.is_empty())
+        .find_map(|n| border_labels(buf, room, y, true, vec![n]).first().copied())
+}
+
+/// Where a scrolled box is: the part of its right border beside what shows is drawn heavier.
+/// `shown` is that part of the whole, from 0 to 1; nothing is drawn when all of it shows. It is
+/// at the bottom only when the end shows.
+pub(crate) fn scroll_bar(buf: &mut Buffer, r: Rect, t: &Theme, focused: bool, shown: Range<f64>) {
+    let rows = r.height.saturating_sub(2);
+    if rows == 0 || r.width == 0 || (shown.start <= 0.0 && shown.end >= 1.0) {
+        return;
+    }
+    let part = (shown.end - shown.start).clamp(0.0, 1.0);
+    let size = ((part * f64::from(rows)).round() as u16).clamp(1, rows);
+    let room = rows - size;
+    let at = match shown.end >= 1.0 {
+        true => room,
+        false => ((shown.start / (1.0 - part) * f64::from(room)) as u16).min(room),
+    };
+    let thumb = if matches!(t.borders, BorderType::Double | BorderType::Thick) { "█" } else { "┃" };
+    for y in r.y + 1 + at..r.y + 1 + at + size {
+        if let Some(c) = buf.cell_mut((r.x + r.width - 1, y)) {
+            c.set_symbol(thumb).set_style(t.border(focused));
+        }
+    }
+}
+
+/// One row of a box, from border to border: `r` is where its text goes ([`panel`]).
+pub(crate) fn whole_row(r: Rect, y: u16) -> Rect {
+    Rect { x: r.x.saturating_sub(1), y, width: r.width + 2, height: 1 }
+}
+
+/// The ground of one row of a box ([`whole_row`]).
+pub(crate) fn row_ground(buf: &mut Buffer, r: Rect, y: u16, style: Style) {
+    fill(buf, whole_row(r, y), style);
+}
+
 pub(crate) fn fill(buf: &mut Buffer, r: Rect, style: Style) {
     for y in r.y..r.y + r.height {
         for x in r.x..r.x + r.width {
@@ -146,11 +197,12 @@ pub(crate) fn fill(buf: &mut Buffer, r: Rect, style: Style) {
 }
 
 pub(crate) fn text(buf: &mut Buffer, x: u16, y: u16, width: u16, spans: Vec<Span<'_>>) {
-    draw_line(buf, x, y, width, &Line::from(spans), 0, Style::default());
+    draw_line(buf, x, y, width, &Line::from(spans), Style::default());
 }
 
+/// Text at the right end of a row, a column before its edge.
 fn right_text(buf: &mut Buffer, r: Rect, y: u16, spans: Vec<Span<'_>>) {
-    let w: u16 = spans.iter().map(|s| s.content.width() as u16).sum();
+    let w: u16 = spans.iter().map(|s| cols(&s.content) as u16).sum();
     let x = (r.x + r.width).saturating_sub(w + 1).max(r.x);
     text(buf, x, y, w, spans);
 }
@@ -160,7 +212,7 @@ fn too_small(app: &App, area: Rect, buf: &mut Buffer) {
         "traffic-police needs a terminal of at least {MIN_WIDTH}×{MIN_HEIGHT} (this one is {}×{})",
         area.width, area.height
     );
-    let w = (msg.width() as u16).min(area.width);
+    let w = (cols(&msg) as u16).min(area.width);
     let x = area.x + (area.width - w) / 2;
     let y = area.y + area.height / 2;
     text(buf, x, y, w, vec![Span::styled(msg, app.theme.warn())]);
@@ -216,7 +268,7 @@ fn draw_header(app: &App, r: Rect, buf: &mut Buffer) {
             spans.push(Span::styled(format!("  ✎ {n} rule{} active", if n == 1 { "" } else { "s" }), t.marker()));
         }
     }
-    let used: usize = spans.iter().map(|s| s.content.width()).sum();
+    let used: usize = spans.iter().map(|s| cols(&s.content)).sum();
     text(buf, r.x, r.y, r.width, spans);
     // totals, as far as they fit
     let st = store.stats();
@@ -231,7 +283,7 @@ fn draw_header(app: &App, r: Rect, buf: &mut Buffer) {
     if st.dropped_events > 0 {
         totals.push(Span::styled(format!(" · {} dropped", st.dropped_events), t.warn()));
     }
-    let width_of = |v: &[Span]| v.iter().map(|s| s.content.width()).sum::<usize>();
+    let width_of = |v: &[Span]| v.iter().map(|s| cols(&s.content)).sum::<usize>();
     while !totals.is_empty() && used + width_of(&totals) + 3 > r.width as usize {
         totals.pop();
     }
@@ -240,7 +292,8 @@ fn draw_header(app: &App, r: Rect, buf: &mut Buffer) {
 
 // --- graph -------------------------------------------------------------------------------------
 
-const GUTTER: u16 = 10;
+/// The columns of the graph's scale, before the plot.
+const GUTTER: u16 = 9;
 /// The zero line between the halves of the mirror layout (the markers' `┊`, lying down).
 const ZERO_LINE: &str = "┄";
 
@@ -294,7 +347,7 @@ fn draw_axis(app: &App, r: Rect, left: Ts, right: Ts, buf: &mut Buffer) {
     while t < right {
         let x = r.x + ((t - left) as f64 / span as f64 * f64::from(r.width)) as u16;
         let label = time_label(app, t);
-        let w = label.width() as u16;
+        let w = cols(&label) as u16;
         if x >= last_end && x + w <= r.x + r.width {
             text(buf, x, r.y, w, vec![Span::styled(label, app.theme.dim())]);
             last_end = x + w + 2;
@@ -308,8 +361,9 @@ fn draw_graph(app: &mut App, panel_r: Rect, buf: &mut Buffer) {
     let focused = app.focus == Focus::Graph;
     let r = panel(buf, panel_r, focused, &t);
     let (_, right) = app.graph_window();
+    app.hits.add(panel_r, Target::Pane(Focus::Graph));
     let plot =
-        Rect { x: r.x + GUTTER, y: r.y, width: r.width.saturating_sub(GUTTER + 1), height: r.height.saturating_sub(1) };
+        Rect { x: r.x + GUTTER, y: r.y, width: r.width.saturating_sub(GUTTER), height: r.height.saturating_sub(1) };
     // without colors the solid areas would be one white mass: curves instead
     let style = if t.mono() && app.graph_style == GraphStyle::Smooth { GraphStyle::Curves } else { app.graph_style };
     // the braille styles resolve two values per cell; the others one per column
@@ -391,16 +445,16 @@ fn draw_graph(app: &mut App, panel_r: Rect, buf: &mut Buffer) {
     };
     let mut notes: Vec<Vec<Span>> = Vec::new();
     if !app.is_live() {
-        notes.push(vec![Span::styled("⏸ not following live · L", t.warn())]);
+        let follows = app.keymap.note(Action::Live, "follows");
+        notes.push(vec![Span::styled("⏸ not following live", t.warn()), Span::styled(follows, t.dim())]);
     }
     if let Some(c) = app.graph.cursor.filter(|_| focused) {
         notes.push(vec![Span::styled(format!("cursor {}", time_label(app, c)), t.accent())]);
     }
     if let Some((a, z)) = app.graph.selection {
-        notes.push(vec![Span::styled(
-            format!("range {}–{} · Esc clears", time_label(app, a), time_label(app, z)),
-            t.accent(),
-        )]);
+        let clears = app.keymap.note(Action::Back, "clears it");
+        let range = format!("range {}–{}", time_label(app, a), time_label(app, z));
+        notes.push(vec![Span::styled(range, t.accent()), Span::styled(clears, t.dim())]);
     }
     let last = |v: &[f64]| {
         let k = (v.len() / 20).max(1);
@@ -550,7 +604,7 @@ fn draw_graph(app: &mut App, panel_r: Rect, buf: &mut Buffer) {
     // y labels: the top of a scale, halfway up it, and zero. In the mirror each half's top wears
     // its series' color, and the halfway mark needs a free row on each side of it.
     let gutter = |y: u16, s: String, style: Style| {
-        let w = s.width() as u16;
+        let w = cols(&s) as u16;
         let x = r.x + GUTTER.saturating_sub(w + 1);
         (x, y, w, s, style)
     };
@@ -612,10 +666,6 @@ fn bar_cell(lo: u64, hi: u64, color: Color, background: Option<Color>) -> (&'sta
     }
 }
 
-/// Draw one request's bar in the one-row `area`, which shows the time window `(left, right)`:
-/// sending, then waiting, then receiving, in their colors. Positions are eighths of a cell. The
-/// bar's width and its phases' are measured from its start, so they do not flicker by an eighth
-/// as the bar scrolls; only a bar cut by the window's left edge measures from the edge.
 /// A Timeline of `width` cells over a window of time, measured in eighths of a cell.
 #[derive(Debug, Clone, Copy)]
 struct Scale {
@@ -651,7 +701,14 @@ impl Scale {
     }
 }
 
-pub fn draw_bar(buf: &mut Buffer, area: Rect, (left, right): (Ts, Ts), seg: Segments, theme: &Theme, highlight: bool) {
+/// Draws one request's bar in the one-row `area`, which shows the time window `(left, right)`:
+/// sending, then waiting for the server, then receiving, each in its color, to an eighth of a
+/// cell. The selected request's stands out: its wait is as bright as the text, where the others'
+/// is grey. Without colors the three are shades.
+///
+/// The bar's width and its phases' are measured from its start, so they do not flicker by an
+/// eighth as the bar scrolls; only a bar cut by the window's left edge measures from the edge.
+pub fn draw_bar(buf: &mut Buffer, area: Rect, (left, right): (Ts, Ts), seg: Segments, theme: &Theme, selected: bool) {
     let (x0, y, width) = (area.x, area.y, area.width);
     let scale = Scale::new((left, right), width);
     let Some((s, e)) = scale.extent(seg.start, seg.end) else { return };
@@ -665,39 +722,41 @@ pub fn draw_bar(buf: &mut Buffer, area: Rect, (left, right): (Ts, Ts), seg: Segm
     };
     let a = at(seg.sent).clamp(s, e);
     let b = seg.first_byte.map_or(e, &at).clamp(a, e);
-    let colors = [(s, a, theme.send()), (a, b, theme.wait()), (b, e, theme.recv())];
+    let wait = if selected { theme.text().fg.unwrap_or_default() } else { theme.wait() };
+    let phases = [(s, a, theme.send(), "▒"), (a, b, wait, "░"), (b, e, theme.recv(), "█")];
     let first_cell = (s / 8) as u16;
     let last_cell = (e.saturating_sub(1) / 8) as u16;
     for c in first_cell..=last_cell.min(width - 1) {
         let (lo, hi) = (u64::from(c) * 8, u64::from(c) * 8 + 8);
-        let parts: Vec<(u64, u64, Color)> = colors
-            .iter()
-            .filter(|&&(f, t, _)| t > lo && f < hi && t > f)
-            .map(|&(f, t, col)| (f.max(lo) - lo, t.min(hi) - lo, col))
-            .collect();
+        // the phases in this cell: which eighths of it, the color, the shade
+        let mut parts = [(0, 0, Color::Reset, " "); 3];
+        let mut n = 0;
+        for &(from, to, color, shade) in &phases {
+            if to > lo && from < hi && to > from {
+                parts[n] = (from.max(lo) - lo, to.min(hi) - lo, color, shade);
+                n += 1;
+            }
+        }
+        let parts = &parts[..n];
+        // the widest one; the earlier one when they tie
+        let Some(&(_, _, color, shade)) = parts.iter().rev().max_by_key(|p| p.1 - p.0) else { continue };
         let Some(cell) = buf.cell_mut((x0 + c, y)) else { continue };
         if theme.mono() {
-            cell.set_symbol(if highlight { "█" } else { "▆" });
+            cell.set_symbol(shade);
             continue;
         }
-        let (sym, fg, bg) = match parts.as_slice() {
-            [] => continue,
+        let (symbol, fg, bg) = match *parts {
             // two phases meeting inside a cell the bar fills: both colors, the boundary exact
-            [(0, t1, c1), (_, 8, c2)] => (LEFT_BLOCKS[(*t1 as usize).clamp(1, 8)], *c1, Some(*c2)),
-            parts => {
-                let (lo, hi) = (parts[0].0, parts[parts.len() - 1].1);
-                // the widest phase's color; the earlier one when they tie
-                let dominant =
-                    parts.iter().rev().max_by_key(|(f, t, _)| t - f).map(|&(_, _, c)| c).unwrap_or(theme.recv());
-                bar_cell(lo, hi, dominant, theme.background())
+            [(0, to, c1, _), (_, 8, c2, _)] => (LEFT_BLOCKS[(to as usize).clamp(1, 8)], c1, Some(c2)),
+            _ => {
+                // what shows beside the bar in its first and last cells
+                let ground = theme.background().map(|bg| if cell.bg == Color::Reset { bg } else { cell.bg });
+                bar_cell(parts[0].0, parts[parts.len() - 1].1, color, ground)
             }
         };
-        cell.set_symbol(sym).set_fg(fg);
+        cell.set_symbol(symbol).set_fg(fg);
         if let Some(bg) = bg {
             cell.set_bg(bg);
-        }
-        if highlight {
-            cell.modifier.insert(Modifier::BOLD);
         }
     }
 }
@@ -707,7 +766,7 @@ pub fn draw_bar(buf: &mut Buffer, area: Rect, (left, right): (Ts, Ts), seg: Segm
 fn draw_main(app: &mut App, r: Rect, buf: &mut Buffer) {
     let side_by_side = r.width >= app.prefs.side_by_side;
     // Logdawg's lines are wide: the log takes the whole width, the request's boxes wait
-    if app.detail_open && app.selected.is_some() && app.view != View::Logdawg {
+    if app.detail_shown() {
         if side_by_side {
             let (lw, gap) = ((u32::from(r.width) * u32::from(app.split_pct) / 100) as u16, gap_cols(app));
             let left = Rect { width: lw, ..r };
@@ -732,133 +791,105 @@ fn draw_views(app: &mut App, r: Rect, buf: &mut Buffer) {
     let t = app.theme.clone();
     let focused = app.focus == Focus::List;
     let inner = panel(buf, r, focused, &t);
-    let (count, sort, collapse) = {
-        let rows = app.view_rows();
-        (rows.len(), rows.sort, rows.collapse)
+    app.hits.add(r, Target::Pane(Focus::List));
+    // what the view lists and how many, then the views as tabs
+    let (what, count) = match app.view {
+        View::Connections | View::Threads => ("Requests", app.view_rows().matched()),
+        View::Rules => ("Rules", app.rule_count()),
+        View::Logdawg => ("Log", app.logdawg.lines()),
     };
-    let title_style =
-        if focused { t.accent().add_modifier(Modifier::BOLD) } else { t.title().add_modifier(Modifier::BOLD) };
-    let mut labels = if app.view == View::Logdawg {
-        vec![vec![Span::styled("Log", title_style), Span::styled(format!(" {}", app.logdawg.lines()), t.dim())]]
-    } else {
-        vec![vec![Span::styled("Requests", title_style), Span::styled(format!(" {count}"), t.dim())]]
-    };
+    let mut labels = vec![vec![Span::styled(what, t.heading(focused)), Span::styled(format!(" {count}"), t.dim())]];
     let views = [
         (View::Connections, "Connection"),
         (View::Threads, "Thread"),
         (View::Rules, "Rules"),
         (View::Logdawg, "Logdawg"),
     ];
-    for (v, name) in views {
-        let style = if app.view == v {
-            if focused { t.accent().add_modifier(Modifier::BOLD) } else { t.text().add_modifier(Modifier::BOLD) }
-        } else {
-            t.dim()
-        };
-        labels.push(vec![Span::styled(name, style)]);
-    }
+    labels.extend(views.map(|(v, name)| vec![Span::styled(name, t.tab(app.view == v, focused))]));
     let at = border_labels(buf, r, r.y, false, labels);
     for (rect, (v, _)) in at.iter().skip(1).zip(views) {
         app.hits.add(*rect, Target::ViewTab(v));
     }
-    if app.view == View::Rules
-        && let Some(form) = &app.form
-    {
-        let what = if form.is_new() { "new rule" } else { "rule" };
-        let used = at.last().map_or(r.x, |l| l.x + l.width);
+    // on the right, how the view shows what it lists
+    let mut notes: Vec<Span> = Vec::new();
+    let mut note = |text: String, style: Style| {
+        if !notes.is_empty() {
+            notes.push(Span::styled(" · ", t.dim()));
+        }
+        notes.push(Span::styled(text, style));
+    };
+    match app.view {
+        View::Connections => {
+            let rows = app.view_rows();
+            if rows.sort != Sort::default() {
+                let arrow = if rows.sort.descending { "↓" } else { "↑" };
+                note(format!("by {} {arrow}", rows.sort.column.title().to_lowercase()), t.dim());
+            }
+            if rows.collapse {
+                note("repeats collapsed".into(), t.dim());
+            }
+        }
+        View::Threads => {}
+        View::Rules => {
+            if let Some(form) = &app.form {
+                let what = if form.is_new() { "new rule" } else { "rule" };
+                note(format!("{what} {}", form.draft.id), t.accent());
+            }
+        }
+        View::Logdawg => {
+            if let Some(d) = &app.view_store().logs().info().device {
+                note(d.clone(), t.dim());
+            }
+            if app.log_paused {
+                note("⏸ paused".into(), t.warn());
+            } else if app.logdawg.follow && !app.logdawg.is_empty() {
+                note("following".into(), t.dim());
+            }
+        }
+    }
+    // without the room for all of it, its last part
+    let last = notes.last().cloned().into_iter().collect();
+    border_note(buf, r, r.y, &at, [notes, last]);
+    // on the bottom border the active filter, and how many pass it; the rule form's state
+    let passed = |n: usize, of: usize| format!("{n} of {of}");
+    let (filter, passed) = match app.view {
+        View::Connections | View::Threads => {
+            let rows = app.view_rows();
+            let f = rows.filter.as_ref().map(|f| f.source.clone());
+            let n = f.is_some().then(|| passed(rows.matched(), app.view_store().len()));
+            (f, n)
+        }
+        View::Logdawg => {
+            let range = if app.graph.selection.is_some() { " in the range" } else { "" };
+            let n = passed(app.logdawg.lines(), app.view_store().logs().len());
+            (app.logdawg.filter.as_ref().map(|f| f.source.clone()), Some(n + range))
+        }
+        View::Rules => (None, None),
+    };
+    let bottom = r.y + r.height.saturating_sub(1);
+    let notes = match (app.view, &app.form) {
+        (View::Rules, Some(form)) => crate::ruleform::notes(form, &t).into(),
+        _ => passed.map(|n| vec![Span::styled(n, t.dim())]).into_iter().collect::<Vec<_>>(),
+    };
+    let at = border_note(buf, r, bottom, &[], notes);
+    if let Some(f) = filter {
+        let room = at.map_or(r, |c| Rect { width: c.x.saturating_sub(r.x), ..r });
+        let f = truncate(&f, usize::from(room.width).saturating_sub(14));
         border_labels(
             buf,
-            Rect { x: used, width: (r.x + r.width).saturating_sub(used), ..r },
-            r.y,
-            true,
-            vec![vec![Span::styled(format!("{what} {}", form.draft.id), t.accent())]],
+            room,
+            bottom,
+            false,
+            vec![vec![Span::styled("filter ", t.dim()), Span::styled(f, t.accent())]],
         );
     }
-    if app.view == View::Connections {
-        let mut info = Vec::new();
-        if sort != Default::default() {
-            let what = sort.column.title().to_lowercase();
-            info.push(Span::styled(format!("by {what}{}", if sort.descending { " ↓" } else { " ↑" }), t.dim()));
-        }
-        if collapse {
-            info.push(Span::styled(
-                if info.is_empty() { "repeats collapsed" } else { " · repeats collapsed" },
-                t.dim(),
-            ));
-        }
-        let used = at.last().map_or(r.x, |l| l.x + l.width);
-        if !info.is_empty() {
-            border_labels(
-                buf,
-                Rect { x: used, width: (r.x + r.width).saturating_sub(used), ..r },
-                r.y,
-                true,
-                vec![info],
-            );
-        }
-    }
-    // bottom border: the active filter, and how many requests pass it
-    if app.view == View::Connections
-        && let Some(f) = app.view_rows().filter.as_ref().map(|f| f.source.clone())
-    {
-        let bottom = r.y + r.height.saturating_sub(1);
-        let (matched, total) = (app.view_rows().matched(), app.view_store().len());
-        let at =
-            border_labels(buf, r, bottom, true, vec![vec![Span::styled(format!("{matched} of {total}"), t.dim())]]);
-        let room = at.first().map_or(r, |c| Rect { width: c.x.saturating_sub(r.x), ..r });
-        let label = vec![
-            Span::styled("filter ", t.dim()),
-            Span::styled(truncate(&f, (room.width as usize).saturating_sub(14)), t.accent()),
-        ];
-        border_labels(buf, room, bottom, false, vec![label]);
-    }
-    // Logdawg: on the right where the log comes from; at the bottom its filter, and how many
-    // of the lines pass it
-    if app.view == View::Logdawg {
-        let logs = app.view_store().logs();
-        let mut right = Vec::new();
-        if let Some(d) = &logs.info().device {
-            right.push(Span::styled(d.clone(), t.dim()));
-        }
-        if app.log_paused {
-            right.push(Span::styled(if right.is_empty() { "⏸ paused" } else { " · ⏸ paused" }, t.warn()));
-        } else if app.logdawg.follow && !app.logdawg.is_empty() {
-            right.push(Span::styled(if right.is_empty() { "following" } else { " · following" }, t.dim()));
-        }
-        let used = at.last().map_or(r.x, |l| l.x + l.width);
-        if !right.is_empty() {
-            border_labels(
-                buf,
-                Rect { x: used, width: (r.x + r.width).saturating_sub(used), ..r },
-                r.y,
-                true,
-                vec![right],
-            );
-        }
-        let bottom = r.y + r.height.saturating_sub(1);
-        let (matched, total) = (app.logdawg.lines(), logs.len());
-        let count = match app.graph.selection {
-            Some(_) => format!("{matched} of {total} in the range"),
-            None => format!("{matched} of {total}"),
-        };
-        let at = border_labels(buf, r, bottom, true, vec![vec![Span::styled(count, t.dim())]]);
-        if let Some(f) = app.logdawg.filter.as_ref().map(|f| f.source.clone()) {
-            let room = at.first().map_or(r, |c| Rect { width: c.x.saturating_sub(r.x), ..r });
-            let label = vec![
-                Span::styled("filter ", t.dim()),
-                Span::styled(truncate(&f, (room.width as usize).saturating_sub(14)), t.accent()),
-            ];
-            border_labels(buf, room, bottom, false, vec![label]);
-        }
-    }
-    // a column of air between the border and the text
-    let inner = Rect { x: inner.x + 1, width: inner.width.saturating_sub(1), ..inner };
-    match app.view {
+    let shown = match app.view {
         View::Connections => draw_connections(app, inner, buf),
         View::Threads => draw_threads(app, inner, buf),
         View::Rules => draw_rules(app, inner, buf),
         View::Logdawg => crate::logdawg::draw(app, inner, buf),
-    }
+    };
+    scroll_bar(buf, r, &t, focused, shown);
 }
 
 fn col_width(c: Column) -> u16 {
@@ -870,30 +901,12 @@ fn col_width(c: Column) -> u16 {
         Column::Method => 7,
         Column::Host => 22,
         Column::Path => 26,
-        Column::Thread => 26,
+        Column::Thread => 28,
         Column::Start => 10,
         Column::Protocol => 9,
         Column::Client => 16,
         Column::Name | Column::Timeline => 0,
     }
-}
-
-pub(crate) fn truncate(s: &str, w: usize) -> String {
-    if s.width() <= w {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in s.chars() {
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + cw + 1 > w {
-            break;
-        }
-        out.push(ch);
-        used += cw;
-    }
-    out.push('…');
-    out
 }
 
 fn cell_text(app: &App, t: &Transaction, c: Column, now: Ts) -> (String, Style) {
@@ -927,13 +940,15 @@ fn right_aligned(c: Column) -> bool {
     matches!(c, Column::Size | Column::ReqSize | Column::Time)
 }
 
-/// Where each list column goes: `(column, x, width)`, clipped to the pane. The last cell is
-/// kept for the scroll indicator. The Timeline column is dropped when the pane is too narrow for
-/// it; Name keeps at least 12 cells and the rightmost columns are cut first.
+/// Where each list column goes: `(column, x, width)`, clipped to the pane. The Timeline column is
+/// dropped when the pane is too narrow for it; Name keeps at least 12 cells and the rightmost
+/// columns are cut first. In a wide pane the Timeline gets what Name has no use for.
 fn list_layout(columns: &[Column], r: Rect) -> Vec<(Column, u16, u16)> {
     const MIN_NAME: u16 = 12;
+    /// Beside a Timeline: more leaves names so far from their sizes that the eye loses the row.
+    const MAX_NAME: u16 = 60;
     const MIN_TIMELINE: u16 = 10;
-    let avail = r.width.saturating_sub(1);
+    let avail = r.width;
     let gaps = |cs: &[Column]| cs.windows(2).map(|w| gap_between(w[0], w[1])).sum::<u16>();
     let fixed = |cs: &[Column]| cs.iter().map(|&c| col_width(c)).sum::<u16>() + gaps(cs);
     let mut cols = columns.to_vec();
@@ -943,6 +958,9 @@ fn list_layout(columns: &[Column], r: Rect) -> Vec<(Column, u16, u16)> {
         cols.retain(|&c| c != Column::Timeline);
         flexible = avail.saturating_sub(fixed(&cols));
         timeline_w = 0;
+    }
+    if timeline_w > 0 {
+        timeline_w = timeline_w.max(flexible.saturating_sub(MAX_NAME));
     }
     let name_w = (flexible - timeline_w).max(MIN_NAME);
     let end = r.x + avail;
@@ -1042,163 +1060,158 @@ fn first_open(next: &mut [usize], mut k: usize) -> usize {
     k
 }
 
-fn draw_connections(app: &mut App, r: Rect, buf: &mut Buffer) {
+/// The Connection View; returns the part of its list that shows, for the scroll bar.
+fn draw_connections(app: &mut App, r: Rect, buf: &mut Buffer) -> Range<f64> {
     let t = app.theme.clone();
-    let now = app.now();
-    let (left, right) = app.list_window();
-    let rows_len = app.view_rows().len();
-
     let layout = list_layout(&app.columns, r);
     // header
+    let sort = app.view_rows().sort;
     for &(c, x, w) in &layout {
-        let sort = app.view_rows().sort;
-        let arrow = if sort.column == c && (sort != Default::default() || c == Column::Timeline) {
-            if sort.descending { " ↓" } else { " ↑" }
-        } else {
-            ""
+        let arrow = match sort.descending {
+            _ if sort.column != c || sort == Sort::default() => "",
+            true => " ↓",
+            false => " ↑",
         };
-        let title = if c == Column::Timeline && sort == Default::default() {
-            format!("{}{}", c.title(), "")
-        } else {
-            format!("{}{arrow}", c.title())
-        };
-        let s = if right_aligned(c) { format!("{title:>w$}", w = w as usize) } else { truncate(&title, w as usize) };
-        text(buf, x, r.y, w, vec![Span::styled(s, t.dim().add_modifier(Modifier::BOLD))]);
+        let title = truncate(&format!("{}{arrow}", c.title()), w as usize);
+        let title = if right_aligned(c) { right(&title, w as usize) } else { title };
+        text(buf, x, r.y, w, vec![Span::styled(title, t.dim().add_modifier(Modifier::BOLD))]);
         app.hits.add(Rect { x, y: r.y, width: w, height: 1 }, Target::ListHeader(c));
     }
     let body = Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r };
-    if app.list_height != body.height as usize {
-        app.list_height = body.height as usize;
-        app.clamp_list_offset();
+    let len = app.view_rows().len();
+    let top = app.list.fit(app.list_cursor, len, body.height as usize);
+    if len == 0 {
+        let area = Rect { y: body.y + 1, height: body.height.saturating_sub(1), ..body };
+        Paragraph::new(why_empty(app)).wrap(Wrap { trim: false }).render(area, buf);
+        return 0.0..1.0;
     }
-    app.hits.add(body, Target::List);
-    if rows_len == 0 {
-        // the connection's full story (the header may cut it short), then the usual hint
-        let mut lines = Vec::new();
-        match &app.connection {
-            Some(ConnectionStatus::Failed(m)) => lines.push(Line::styled(m.clone(), t.error())),
-            Some(ConnectionStatus::Waiting(m) | ConnectionStatus::Detached(m)) => {
-                lines.push(Line::styled(m.clone(), t.warn()))
-            }
-            _ => {}
-        }
-        if !lines.is_empty() {
-            lines.push(Line::default());
-        }
-        lines.push(Line::styled("No requests yet. Traffic appears here as the app makes calls.", t.dim()));
-        let area = Rect {
-            x: body.x + 1,
-            y: body.y + 1,
-            width: body.width.saturating_sub(2),
-            height: body.height.saturating_sub(1),
-        };
-        Paragraph::new(lines).wrap(Wrap { trim: false }).render(area, buf);
-        return;
+    let rows = top..len.min(top + body.height as usize);
+    for (y, i) in (body.y..).zip(rows.clone()) {
+        app.hits.add(whole_row(r, y), Target::ListRow(i));
     }
-    let focused = app.focus == Focus::List;
-    let offset = app.list_offset.min(rows_len.saturating_sub(1));
-    let visible: Vec<(usize, Row)> = app
-        .view_rows()
-        .rows()
-        .iter()
-        .enumerate()
-        .skip(offset)
-        .take(body.height as usize)
-        .map(|(i, r)| (i, r.clone()))
-        .collect();
-    for (row_i, (i, row)) in visible.into_iter().enumerate() {
-        let y = body.y + row_i as u16;
+    let app = &*app;
+    let store = app.view_store();
+    let (now, window, focused) = (app.now(), app.list_window(), app.focus == Focus::List);
+    for (y, i) in (body.y..).zip(rows) {
+        let row = &app.view_rows().rows()[i];
         let selected = i == app.list_cursor;
-        let row_style = if selected {
-            if focused { t.selected() } else { t.selected().add_modifier(Modifier::DIM) }
-        } else {
-            Style::default()
-        };
+        let ground = if selected { t.selected_row(focused) } else { Style::default() };
         if selected {
-            fill(buf, Rect { x: r.x, y, width: r.width, height: 1 }, row_style);
+            row_ground(buf, r, y, ground);
         }
-        app.hits.add(Rect { x: r.x, y, width: r.width, height: 1 }, Target::ListRow(i));
-        let store = app.view_store();
-        let (txn, members, prefix): (TxnIdx, Vec<TxnIdx>, String) = match &row {
-            Row::Txn(ix) => (*ix, vec![*ix], String::new()),
-            Row::Member(ix) => (*ix, vec![*ix], "  └ ".into()),
-            Row::Group { members, expanded } => (
-                *members.last().expect("non-empty"),
-                members.clone(),
-                if *expanded { "▾ ".into() } else { "▸ ".into() },
-            ),
+        let one = [row.txn()];
+        let (members, prefix, count): (&[TxnIdx], &str, String) = match row {
+            Row::Txn(_) => (&one, "", String::new()),
+            Row::Member(_) => (&one, "  └ ", String::new()),
+            Row::Group { members, expanded } => {
+                (members, if *expanded { "▾ " } else { "▸ " }, format!(" ×{}", members.len()))
+            }
         };
-        let tx = store.txn(txn);
+        let tx = store.txn(one[0]);
         for &(c, x, w) in &layout {
             if c == Column::Timeline {
-                for m in bar_members(store, &members, (left, right), w, now) {
-                    let mt = store.txn(m);
-                    draw_bar(buf, Rect::new(x, y, w, 1), (left, right), mt.segments(now), &t, selected);
+                for m in bar_members(store, members, window, w, now) {
+                    draw_bar(buf, Rect::new(x, y, w, 1), window, store.txn(m).segments(now), &t, selected);
                 }
                 continue;
             }
-            let (mut s, style) = cell_text(app, tx, c, now);
+            let (s, style) = cell_text(app, tx, c, now);
             let mut spans = Vec::new();
             if c == Column::Name {
-                let mut marks = prefix.clone();
-                if tx.pinned {
-                    marks.push_str("★ ");
-                }
-                if app.diff_mark == Some(tx.key) {
-                    marks.push_str("◆ ");
-                }
-                if tx.rule_modified() {
-                    marks.push_str("✎ ");
-                }
-                if tx.hop > 0 {
-                    marks.push_str("↪ ");
-                }
-                if tx.lossy || tx.resp_body.gap {
-                    marks.push_str("! ");
-                }
-                let count = match &row {
-                    Row::Group { members, .. } => format!(" ×{}", members.len()),
-                    _ => String::new(),
-                };
-                let mw = marks.width();
-                spans.push(Span::styled(marks, t.marker().patch(row_style)));
-                s = truncate(&s, (w as usize).saturating_sub(mw + count.width()));
-                spans.push(Span::styled(s, style.patch(row_style)));
-                spans.push(Span::styled(count, t.accent().patch(row_style)));
+                let mut marks = prefix.to_string();
+                let has = [
+                    (tx.pinned, "★ "),
+                    (app.diff_mark == Some(tx.key), "◆ "),
+                    (tx.rule_modified(), "✎ "),
+                    (tx.hop > 0, "↪ "),
+                    (tx.lossy || tx.resp_body.gap, "! "),
+                ];
+                marks.extend(has.iter().filter(|(on, _)| *on).map(|(_, mark)| *mark));
+                let name = truncate(&s, (w as usize).saturating_sub(cols(&marks) + cols(&count)));
+                spans.push(Span::styled(marks, t.marker().patch(ground)));
+                spans.push(Span::styled(name, style.patch(ground)));
+                spans.push(Span::styled(count.clone(), t.accent().patch(ground)));
             } else {
-                let s = if right_aligned(c) {
-                    format!("{:>w$}", truncate(&s, w as usize), w = w as usize)
-                } else {
-                    truncate(&s, w as usize)
-                };
-                spans.push(Span::styled(s, style.patch(row_style)));
+                let cut = if c == Column::Thread { truncate_middle } else { truncate };
+                let s = cut(&s, w as usize);
+                let s = if right_aligned(c) { right(&s, w as usize) } else { s };
+                spans.push(Span::styled(s, style.patch(ground)));
             }
             text(buf, x, y, w, spans);
         }
     }
-    // scroll indicator
-    if rows_len > body.height as usize {
-        let h = body.height as usize;
-        let pos = offset * h / rows_len;
-        let len = (h * h / rows_len).max(1);
-        for k in 0..len.min(h) {
-            if let Some(c) = buf.cell_mut((r.x + r.width - 1, body.y + (pos + k).min(h - 1) as u16)) {
-                c.set_symbol("▐").set_style(t.faint());
-            }
-        }
-    }
+    app.list.shown()
 }
 
-/// Lanes with at least one bar in the window: `(lane index, sub-rows)`, and the bars in visual
-/// order (lane by lane, then by start time).
-fn layout_lanes(store: &SessionStore, left: Ts, right: Ts, now: Ts) -> (Vec<(usize, usize)>, Vec<Bar>) {
+/// What the list says when it is empty: the connection's story while there is one (the header may
+/// cut it short), then what the requests wait for, or what hides them.
+fn why_empty(app: &App) -> Vec<Line<'static>> {
+    let t = &app.theme;
+    let mut lines = Vec::new();
+    match &app.connection {
+        Some(ConnectionStatus::Failed(m)) => lines.push(Line::styled(m.clone(), t.error())),
+        Some(ConnectionStatus::Waiting(m) | ConnectionStatus::Detached(m)) => {
+            lines.push(Line::styled(m.clone(), t.warn()))
+        }
+        _ => {}
+    }
+    if !lines.is_empty() {
+        lines.push(Line::default());
+    }
+    let n = app.view_store().len();
+    if n == 0 {
+        lines.push(Line::styled("No requests yet. Traffic appears here as the app makes calls.", t.dim()));
+        return lines;
+    }
+    let in_time = ("ran in the selected time", "did not run in the selected time");
+    lines.push(Line::styled(all_hidden(app, n, "request", app.view_rows().filter.is_some(), in_time), t.dim()));
+    lines
+}
+
+/// Why none of a list's `n` rows (each a `what`) shows: the filter hides them, the selected time
+/// or both, and the keys that change that. `in_time`: what none of them did, and what the only
+/// one did not.
+pub(crate) fn all_hidden(app: &App, n: usize, what: &str, filtered: bool, in_time: (&str, &str)) -> String {
+    let none = |(many, one): (&str, &str)| match n {
+        1 => format!("The only {what} {one}."),
+        _ => format!("None of the {n} {what}s {many}."),
+    };
+    let (find, back) = (Action::Find, (Action::Back, "clears the range"));
+    let (hidden, ways) = match (filtered, app.graph.selection.is_some()) {
+        (true, false) => {
+            (none(("passes the filter", "does not pass the filter")), app.keymap.ways(&[(find, "changes it")]))
+        }
+        (true, true) => (
+            none(("in the selected time passes the filter", "does not pass the filter in the selected time")),
+            app.keymap.ways(&[(find, "changes the filter"), back]),
+        ),
+        (false, _) => (none(in_time), app.keymap.ways(&[back])),
+    };
+    hidden + &ways
+}
+
+/// A lane of the Thread View: `rows` rows from `row` on, as many as its requests overlap.
+struct Lane {
+    index: usize,
+    row: usize,
+    rows: usize,
+    /// Its thread's requests that pass the filter, also those out of the time shown.
+    requests: usize,
+}
+
+/// The lanes with at least one bar in the window, and the bars in visual order (lane by lane,
+/// then by start time), of the requests that pass the filter.
+fn layout_lanes(store: &SessionStore, filtered: &RowModel, (left, right): (Ts, Ts), now: Ts) -> (Vec<Lane>, Vec<Bar>) {
     let mut bars: Vec<Bar> = Vec::new();
-    let mut lane_rows: Vec<(usize, usize)> = Vec::new();
-    for (li, lane) in store.lanes().iter().enumerate() {
-        // greedy packing: a bar goes on the first sub-row that is free at its start
+    let mut lanes: Vec<Lane> = Vec::new();
+    let mut row = 0;
+    for (index, lane) in store.lanes().iter().enumerate() {
+        // greedy packing: a bar goes on the first row that is free at its start
         let mut ends: Vec<Ts> = Vec::new();
         let first = bars.len();
-        for &ix in &lane.txns {
+        let mut requests = 0;
+        for &ix in lane.txns.iter().filter(|&&ix| filtered.passes(ix)) {
+            requests += 1;
             let tx = store.txn(ix);
             let end = tx.end.unwrap_or(now);
             if end < left || tx.start >= right {
@@ -1212,372 +1225,387 @@ fn layout_lanes(store: &SessionStore, left: Ts, right: Ts, now: Ts) -> (Vec<(usi
                 }
             };
             ends[sub] = end;
-            bars.push(Bar { lane: li, sub, txn: ix });
+            bars.push(Bar { lane: index, row: row + sub, txn: ix });
         }
         if bars.len() > first {
-            bars[first..].sort_by_key(|b| (store.txn(b.txn).start, b.sub));
-            lane_rows.push((li, ends.len()));
+            bars[first..].sort_by_key(|b| (store.txn(b.txn).start, b.row));
+            lanes.push(Lane { index, row, rows: ends.len(), requests });
+            row += ends.len();
         }
     }
-    (lane_rows, bars)
+    (lanes, bars)
 }
 
-fn draw_threads(app: &mut App, r: Rect, buf: &mut Buffer) {
+/// The Thread View: a lane for each thread, its requests' bars in it. Returns the part of the
+/// lanes that shows.
+fn draw_threads(app: &mut App, r: Rect, buf: &mut Buffer) -> Range<f64> {
     let t = app.theme.clone();
-    let now = app.now();
-    let (left, right) = app.list_window();
-    let label_w = (r.width * 28 / 100).clamp(18, 34);
-    let lane_area = Rect { x: r.x + label_w + 1, width: r.width.saturating_sub(label_w + 2), ..r };
-    draw_axis(app, Rect { y: r.y, height: 1, ..lane_area }, left, right, buf);
-    let (lane_rows, bars) = layout_lanes(app.view_store(), left, right, now);
-    if let Some(sel) = app.selected
-        && let Some(i) = bars.iter().position(|b| b.txn == sel)
-    {
-        app.bar_cursor = i;
-    }
-    app.bar_cursor = app.bar_cursor.min(bars.len().saturating_sub(1));
-    if bars.is_empty() {
-        text(
-            buf,
-            r.x + 1,
-            r.y + 2,
-            r.width.saturating_sub(2),
-            vec![Span::styled("No requests in the visible time window.", t.dim())],
-        );
-        app.bars = bars;
-        return;
-    }
-    let focused = app.focus == Focus::List;
-    let cursor = app.bar_cursor;
-    let selected_lane = bars.get(cursor).map(|b| b.lane);
-    // first visual row of each lane
-    let mut lane_y: Vec<(usize, usize)> = Vec::with_capacity(lane_rows.len());
-    let mut acc = 0usize;
-    for &(l, subs) in &lane_rows {
-        lane_y.push((l, acc));
-        acc += subs;
-    }
-    let y_of = |lane: usize| lane_y.iter().find(|(l, _)| *l == lane).map_or(0, |&(_, y)| y);
-    // scroll so the selected bar's row is visible
-    let body_y = r.y + 1;
-    let body_h = r.height.saturating_sub(1) as usize;
-    let sel_row = bars.get(cursor).map_or(0, |b| y_of(b.lane) + b.sub);
-    let scroll = sel_row.saturating_sub(body_h.saturating_sub(2));
-    let store = app.view_store();
-    let mut hits: Vec<(Rect, Target)> = Vec::new();
-    for &(l, subs) in &lane_rows {
-        let ly = y_of(l);
-        if ly + subs <= scroll || ly >= scroll + body_h {
-            continue;
-        }
-        let lane = &store.lanes()[l];
-        let first_row = ly.max(scroll);
-        let y = body_y + (first_row - scroll) as u16;
-        if ly >= scroll {
-            let name = truncate(&lane.thread.name, label_w.saturating_sub(6) as usize);
-            let st =
-                if selected_lane == Some(l) && focused { t.accent().add_modifier(Modifier::BOLD) } else { t.text() };
-            text(
-                buf,
-                r.x,
-                y,
-                label_w,
-                vec![Span::styled(name, st), Span::styled(format!(" {}", lane.txns.len()), t.faint())],
-            );
-        }
-        for row in first_row..(ly + subs).min(scroll + body_h) {
-            let yy = body_y + (row - scroll) as u16;
-            for x in lane_area.x..lane_area.x + lane_area.width {
-                if let Some(c) = buf.cell_mut((x, yy)) {
-                    c.set_symbol("·").set_style(t.faint());
-                }
-            }
-        }
-    }
-    let span = right.saturating_sub(left).max(1) as f64;
-    let col = |ts: Ts| f64::from(lane_area.width) * (ts.clamp(left, right) - left) as f64 / span;
-    for (bi, b) in bars.iter().enumerate() {
-        let row = y_of(b.lane) + b.sub;
-        if row < scroll || row >= scroll + body_h {
-            continue;
-        }
-        let y = body_y + (row - scroll) as u16;
-        let seg = store.txn(b.txn).segments(now);
-        let selected = bi == cursor;
-        draw_bar(buf, Rect::new(lane_area.x, y, lane_area.width, 1), (left, right), seg, &t, selected);
-        let x1 = lane_area.x + col(seg.start) as u16;
-        let x2 = (lane_area.x + col(seg.end).ceil() as u16).clamp(x1 + 1, lane_area.x + lane_area.width);
-        let hit = Rect { x: x1, y, width: x2.saturating_sub(x1).max(1), height: 1 };
-        hits.push((hit, Target::ThreadBar(bi)));
-        if selected && let Some(bg) = t.selected_bg() {
-            for x in hit.x..hit.x + hit.width {
-                if let Some(c) = buf.cell_mut((x, y)) {
-                    c.set_bg(bg);
-                }
-            }
-        }
-    }
-    for (rect, target) in hits {
-        app.hits.add(rect, target);
-    }
+    let (now, window, focused) = (app.now(), app.list_window(), app.focus == Focus::List);
+    // the names take what they need, up to two fifths of the box
+    let widest = app.view_store().lanes().iter().map(|l| cols(&l.thread.name)).max().unwrap_or(0) + 6;
+    let label_w = (widest as u16).clamp(18, (r.width * 2 / 5).max(18));
+    let bars_x = r.x + label_w + 1;
+    let bars_w = r.width.saturating_sub(label_w + 1);
+    text(buf, r.x, r.y, label_w, vec![Span::styled("Thread", t.dim().add_modifier(Modifier::BOLD))]);
+    draw_axis(app, Rect { x: bars_x, width: bars_w, height: 1, ..r }, window.0, window.1, buf);
+    let (lanes, bars) = layout_lanes(app.view_store(), app.view_rows(), window, now);
     app.bars = bars;
+    // the selected request's bar; out of the time shown, the one nearest to it in its lane
+    let at = app.selected.and_then(|sel| {
+        app.bars.iter().position(|b| b.txn == sel).or_else(|| {
+            let lane = app.view_store().txn(sel).lane? as usize;
+            app.bar_near(lanes.iter().min_by_key(|l| l.index.abs_diff(lane))?.index, sel)
+        })
+    });
+    app.bar_cursor = at.unwrap_or(app.bar_cursor).min(app.bars.len().saturating_sub(1));
+    let body = Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r };
+    let Some(current) = app.bars.get(app.bar_cursor).copied() else {
+        let lines = if app.view_rows().is_empty() {
+            why_empty(app)
+        } else {
+            let ways = [(Action::ZoomOut, "shows more of it"), (Action::Live, "goes back to live")];
+            vec![Line::styled(format!("No requests in the time shown.{}", app.keymap.ways(&ways)), t.dim())]
+        };
+        let area = Rect { y: body.y + 1, height: body.height.saturating_sub(1), ..body };
+        Paragraph::new(lines).wrap(Wrap { trim: false }).render(area, buf);
+        return 0.0..1.0;
+    };
+    let height = usize::from(body.height);
+    let rows = lanes.last().map_or(0, |l| l.row + l.rows);
+    let top = app.lanes.fit(current.row, rows, height);
+    let y_of = |row: usize| (row >= top && row < top + height).then(|| body.y + (row - top) as u16);
+    let store = app.view_store();
+    for lane in &lanes {
+        let shown = lane.row.max(top)..(lane.row + lane.rows).min(top + height);
+        for (k, row) in shown.enumerate() {
+            let Some(y) = y_of(row) else { continue };
+            let ground = if row == current.row { t.selected_row(focused) } else { Style::default() };
+            if row == current.row {
+                row_ground(buf, r, y, ground);
+            }
+            // the thread's name and how many requests it made, on its first row that shows
+            if k == 0 {
+                let thread = &store.lanes()[lane.index];
+                let count = format!(" {}", lane.requests);
+                let room = usize::from(label_w).saturating_sub(cols(&count) + 1);
+                let name = truncate_middle(&thread.thread.name, room);
+                let style = if current.lane == lane.index { t.heading(focused) } else { t.text() };
+                let spans = vec![Span::styled(name, style.patch(ground)), Span::styled(count, t.dim().patch(ground))];
+                text(buf, r.x, y, label_w, spans);
+            }
+            for x in bars_x..bars_x + bars_w {
+                if let Some(c) = buf.cell_mut((x, y)) {
+                    c.set_symbol("·").set_style(t.faint().patch(ground));
+                }
+            }
+        }
+    }
+    let scale = Scale::new(window, bars_w);
+    let mut hits = Vec::new();
+    for (i, b) in app.bars.iter().enumerate() {
+        let Some(y) = y_of(b.row) else { continue };
+        let seg = store.txn(b.txn).segments(now);
+        let Some((from, to)) = scale.extent(seg.start, seg.end) else { continue };
+        // what the keys act on, so not a bar that only stands in for it
+        let selected = i == app.bar_cursor && app.selected.is_none_or(|sel| sel == b.txn);
+        draw_bar(buf, Rect::new(bars_x, y, bars_w, 1), window, seg, &t, selected);
+        let (x1, x2) = ((from / 8) as u16, (to.div_ceil(8) as u16).min(bars_w));
+        hits.push((Rect { x: bars_x + x1, y, width: x2.saturating_sub(x1).max(1), height: 1 }, i));
+    }
+    for (rect, i) in hits {
+        app.hits.add(rect, Target::ThreadBar(i));
+    }
+    app.lanes.shown()
 }
 
-fn draw_rules(app: &mut App, r: Rect, buf: &mut Buffer) {
-    use traffic_police_proto::msg::{Pattern, Rule, RuleAction as A};
+/// A rule as the Rules view lists it: of the file (valid or not), or one of the demo's own.
+struct RuleRow<'a> {
+    id: &'a str,
+    name: Option<&'a str>,
+    enabled: bool,
+    rule: Option<&'a Rule>,
+    /// What is wrong with it in the file.
+    problems: Vec<String>,
+    /// What the app said about it.
+    refused: Option<&'a str>,
+}
+
+fn rule_rows(app: &App) -> Vec<RuleRow<'_>> {
+    let active = app.rules.as_ref();
+    let ack = rules_ack(app);
+    let refused = |id: &str| ack.and_then(|a| a.errors.iter().find(|e| e.rule == id)).map(|e| e.message.as_str());
+    let find = |id: &str| active.and_then(|s| s.rules.iter().find(|x| x.id == id));
+    let Some(f) = &app.rules_file else {
+        return active
+            .map_or(&[][..], |s| &s.rules)
+            .iter()
+            .map(|x| RuleRow {
+                id: &x.id,
+                name: x.name.as_deref(),
+                enabled: x.enabled,
+                rule: Some(x),
+                problems: Vec::new(),
+                refused: refused(&x.id),
+            })
+            .collect();
+    };
+    f.entries
+        .iter()
+        .map(|e| RuleRow {
+            id: &e.id,
+            name: e.name.as_deref(),
+            enabled: e.enabled,
+            rule: f.set.rules.iter().find(|x| x.id == e.id).or_else(|| find(&e.id)),
+            problems: (f.problems.iter())
+                .filter(|p| p.rule.as_deref() == Some(e.id.as_str()))
+                .map(|p| p.line.map_or(p.message.clone(), |l| format!("line {l}: {}", p.message)))
+                .collect(),
+            refused: refused(&e.id),
+        })
+        .collect()
+}
+
+/// What the app said about the rules it has, while they are the ones here.
+fn rules_ack(app: &App) -> Option<&RulesAck> {
+    let version = app.rules.as_ref()?.version.as_str();
+    app.view_store().rules_ack().filter(|a| a.version.as_deref() == Some(version))
+}
+
+/// The Rules view's last line: where the rules come from and what runs, or what is wrong there.
+fn rules_note(app: &App) -> Line<'static> {
+    let t = &app.theme;
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let Some(f) = &app.rules_file else {
+        let (text, style) = if app.rules_dir.is_some() {
+            let new = (Action::NewRule, "on a request writes one that matches it");
+            (format!("No rules yet.{}", app.keymap.ways(&[new, (Action::EditFile, "opens rules.toml")])), t.dim())
+        } else if app.rule_count() == 0 {
+            let live = "they live in .traffic-police/rules.toml (docs/PROTOCOL.md §8)";
+            let new = app.keymap.ways(&[(Action::NewRule, "on a request creates it")]);
+            (format!("No rules: {live}.{new}"), t.dim())
+        } else {
+            ("The demo's built-in rules (a project's come from .traffic-police/rules.toml).".to_string(), t.faint())
+        };
+        return Line::styled(text, style);
+    };
+    if !f.is_valid() {
+        let first = f.problems.iter().find(|p| p.rule.is_none()).unwrap_or(&f.problems[0]);
+        let n = f.problems.len();
+        let text = format!("rules.toml has {n} problem{}: {first} · the rules that were active stay active", s(n));
+        return Line::styled(text, t.error());
+    }
+    let on = f.set.rules.iter().filter(|x| x.enabled).count();
+    // short: the project's directory name, then the file
+    let project = f.path.parent().and_then(|p| p.parent()).and_then(|p| p.file_name());
+    let shown = project.map_or_else(
+        || f.path.display().to_string(),
+        |p| format!("{}/.traffic-police/rules.toml", p.to_string_lossy()),
+    );
+    let n = f.entries.len();
+    let mut text = format!("{shown} · {n} rule{}, {on} on", s(n));
+    if let Some(a) = rules_ack(app) {
+        text.push_str(&format!(" · the app runs {}", a.active.unwrap_or(0)));
+    } else if app.caps.live && !f.set.rules.is_empty() {
+        text.push_str(" · not sent to an app yet");
+    }
+    Line::styled(text, t.faint())
+}
+
+/// The Rules view: the rules on the left, the selected one on the right, and where they come
+/// from below. Returns the part that shows of what fills the whole box (the form); the list has
+/// its scroll bar on the line beside it.
+fn draw_rules(app: &mut App, r: Rect, buf: &mut Buffer) -> Range<f64> {
     if app.form.is_some() {
         return crate::ruleform::draw(app, r, buf);
     }
     let t = app.theme.clone();
-    // the rows: the file's rules (valid or not), or the demo's built-in ones
-    struct RowInfo {
-        id: String,
-        name: Option<String>,
-        enabled: bool,
-        rule: Option<Rule>,
-        problems: Vec<String>,
-    }
-    let active = app.rules.clone();
-    let find = |id: &str| active.as_ref().and_then(|s| s.rules.iter().find(|x| x.id == id).cloned());
-    let rows: Vec<RowInfo> = match &app.rules_file {
-        Some(f) => f
-            .entries
-            .iter()
-            .map(|e| RowInfo {
-                id: e.id.clone(),
-                name: e.name.clone(),
-                enabled: e.enabled,
-                rule: f.set.rules.iter().find(|x| x.id == e.id).cloned().or_else(|| find(&e.id)),
-                problems: f
-                    .problems
-                    .iter()
-                    .filter(|p| p.rule.as_deref() == Some(e.id.as_str()))
-                    .map(|p| p.line.map_or(p.message.clone(), |l| format!("line {l}: {}", p.message)))
-                    .collect(),
-            })
-            .collect(),
-        None => active
-            .as_ref()
-            .map(|s| {
-                s.rules
-                    .iter()
-                    .map(|x| RowInfo {
-                        id: x.id.clone(),
-                        name: x.name.clone(),
-                        enabled: x.enabled,
-                        rule: Some(x.clone()),
-                        problems: Vec::new(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-    };
-    // what the app said about the rules it runs
-    let ack = app.view_store().rules_ack().cloned();
-    let ack_current =
-        ack.as_ref().filter(|a| active.as_ref().is_some_and(|s| a.version.as_deref() == Some(s.version.as_str())));
-    let app_error =
-        |id: &str| ack_current.and_then(|a| a.errors.iter().find(|e| e.rule == id)).map(|e| e.message.clone());
-    let footer = match (&app.rules_file, app.rules_dir.is_some()) {
-        (Some(f), _) if !f.is_valid() => {
-            let file_wide: Vec<String> =
-                f.problems.iter().filter(|p| p.rule.is_none()).map(ToString::to_string).collect();
-            let first = file_wide.first().cloned().unwrap_or_else(|| f.problems[0].to_string());
-            vec![Span::styled(
-                format!(
-                    "rules.toml has {} problem{}: {first} · the rules that were active stay active",
-                    f.problems.len(),
-                    if f.problems.len() == 1 { "" } else { "s" }
-                ),
-                t.error(),
-            )]
-        }
-        (Some(f), _) => {
-            let on = f.set.rules.iter().filter(|x| x.enabled).count();
-            // short: the project's directory name, then the file
-            let project = f
-                .path
-                .parent()
-                .and_then(std::path::Path::parent)
-                .and_then(std::path::Path::file_name)
-                .map(|n| n.to_string_lossy().into_owned());
-            let shown =
-                project.map_or_else(|| f.path.display().to_string(), |p| format!("{p}/.traffic-police/rules.toml"));
-            let mut spans = vec![Span::styled(
-                format!("{shown} · {} rule{}, {on} on", f.entries.len(), if f.entries.len() == 1 { "" } else { "s" }),
-                t.faint(),
-            )];
-            if let Some(a) = ack_current {
-                spans.push(Span::styled(format!(" · the app runs {}", a.active.unwrap_or(0)), t.faint()));
-            } else if app.caps.live && !f.set.rules.is_empty() {
-                spans.push(Span::styled(" · not sent to an app yet", t.faint()));
-            }
-            spans
-        }
-        (None, true) => vec![Span::styled(
-            "No rules yet: r on a request (Connection view) writes one; Enter here opens rules.toml.",
-            t.dim(),
-        )],
-        (None, false) if rows.is_empty() => vec![Span::styled(
-            "No rules: they live in .traffic-police/rules.toml (docs/PROTOCOL.md §8); r on a request creates it.",
-            t.dim(),
-        )],
-        (None, false) => vec![Span::styled(
-            "The demo's built-in rules (a project's come from .traffic-police/rules.toml).",
-            t.faint(),
-        )],
-    };
-    // the footer at the bottom, wrapped (`[ui] wrap`) on up to a third of the view
+    let all = 0.0..1.0;
+    // the last line, wrapped (`[ui] wrap`) on up to a third of the view
     let wrapping = app.prefs.wrap;
-    let footer = Line::from(footer);
-    let foot_rows = if wrapping { crate::wrap::wrap_line(&footer, usize::from(r.width), 2) } else { vec![footer] };
-    let n = foot_rows.len().min(usize::from((r.height / 3).max(1)));
+    let note = rules_note(app);
+    let note = if wrapping { crate::wrap::wrap_line(&note, usize::from(r.width), 2) } else { vec![note] };
+    let n = note.len().min(usize::from((r.height / 3).max(1)));
     let foot_y = r.y + r.height.saturating_sub(n as u16);
-    for (k, l) in foot_rows.into_iter().take(n).enumerate() {
-        text(buf, r.x, foot_y + k as u16, r.width, l.spans);
+    for (y, l) in (foot_y..).zip(note.into_iter().take(n)) {
+        text(buf, r.x, y, r.width, l.spans);
     }
-    if rows.is_empty() {
-        return;
+    let count = app.rule_count();
+    let list = Rect { y: r.y + 1, width: r.width * 55 / 100 - 1, height: foot_y.saturating_sub(r.y + 2), ..r };
+    if count == 0 || list.height == 0 {
+        return all;
     }
-    let store = app.view_store();
-    let hits: Vec<usize> = rows
-        .iter()
-        .map(|row| {
-            store.txns().iter().filter(|x| x.rules.iter().any(|h| h.rules.iter().any(|rr| rr.id == row.id))).count()
-        })
-        .collect();
-    let list_w = r.width * 55 / 100;
-    text(
-        buf,
-        r.x,
-        r.y,
-        list_w,
-        vec![Span::styled(
-            format!("{:<5}{:<16}{:<24}{:>6}  {}", "", "id", "name", "hits", "state"),
-            t.dim().add_modifier(Modifier::BOLD),
-        )],
-    );
-    let cursor = app.rules_cursor.min(rows.len() - 1);
-    for (i, row) in rows.iter().enumerate() {
-        let y = r.y + 1 + i as u16;
-        if y >= foot_y {
-            break;
-        }
-        let selected = i == cursor;
-        if selected {
-            fill(buf, Rect { x: r.x, y, width: list_w, height: 1 }, t.selected());
-        }
-        app.hits.add(Rect { x: r.x, y, width: list_w, height: 1 }, Target::RuleRow(i));
-        let base = if row.enabled { t.text() } else { t.dim() };
-        let row_style = if selected { t.selected() } else { Style::default() };
-        let (state, state_style) = if !row.problems.is_empty() {
-            ("✗ in the file".to_string(), t.error())
-        } else if let Some(e) = app_error(&row.id) {
-            (format!("✗ app: {e}"), t.error())
-        } else if !row.enabled {
-            ("off".to_string(), t.dim())
-        } else {
-            ("on".to_string(), t.ok())
-        };
-        text(
-            buf,
-            r.x,
-            y,
-            list_w,
-            vec![
-                Span::styled(if row.enabled { " [x] " } else { " [ ] " }, base.patch(row_style)),
-                Span::styled(
-                    format!("{:<16}", truncate(&row.id, 15)),
-                    base.add_modifier(Modifier::BOLD).patch(row_style),
-                ),
-                Span::styled(format!("{:<24}", truncate(row.name.as_deref().unwrap_or(""), 23)), base.patch(row_style)),
-                Span::styled(format!("{:>6}  ", hits[i]), t.marker().patch(row_style)),
-                Span::styled(state, state_style.patch(row_style)),
-            ],
-        );
+    app.rules_cursor = app.rules_cursor.min(count - 1);
+    let top = app.rules_list.fit(app.rules_cursor, count, usize::from(list.height));
+    let shown = top..count.min(top + usize::from(list.height));
+    for (y, i) in (list.y..).zip(shown.clone()) {
+        app.hits.add(whole_row(list, y), Target::RuleRow(i));
     }
-    // the selected rule
-    let dx = r.x + list_w + 2;
-    let dw = r.width.saturating_sub(list_w + 3);
-    let row = &rows[cursor];
-    let mut y = r.y;
-    // each line wrapped to the panel (`[ui] wrap`), its later rows two columns past its indent
-    let mut line = |spans: Vec<Span<'static>>| {
-        let l = Line::from(spans);
-        let lead = l.spans.first().map_or(0, |s| s.content.len() - s.content.trim_start_matches(' ').len());
-        let rows = if wrapping { crate::wrap::wrap_line(&l, usize::from(dw).max(1), lead + 2) } else { vec![l] };
-        for row in rows {
-            if y < foot_y {
-                text(buf, dx, y, dw, row.spans);
-            }
-            y += 1;
+    let app = &*app;
+    let focused = app.focus == Focus::List;
+    // a line between the list and the selected rule, with the list's scroll bar on it
+    let line_x = list.x + list.width + 1;
+    for y in r.y..list.y + list.height {
+        text(buf, line_x, y, 1, vec![Span::styled("│", t.faint())]);
+    }
+    scroll_bar(buf, Rect { x: line_x, y: r.y, width: 1, height: list.height + 2 }, &t, focused, app.rules_list.shown());
+    let rows = rule_rows(app);
+    // how many requests each rule changed
+    let mut hits: HashMap<&str, usize> = HashMap::new();
+    for tx in app.view_store().txns().iter().filter(|x| !x.rules.is_empty()) {
+        let mut ids: Vec<&str> = tx.rules.iter().flat_map(|h| &h.rules).map(|x| x.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            *hits.entry(id).or_default() += 1;
         }
+    }
+    let state = |row: &RuleRow| match (row.problems.is_empty(), row.refused) {
+        (false, _) => ("✗ in the file".to_string(), t.error()),
+        (true, Some(e)) => (format!("✗ app: {e}"), t.error()),
+        (true, None) if row.enabled => ("on".to_string(), t.ok()),
+        (true, None) => ("off".to_string(), t.dim()),
     };
-    line(vec![Span::styled(row.name.clone().unwrap_or_else(|| row.id.clone()), t.title())]);
-    let keys = if app.rules_file.is_some() { " · Space turns it " } else { "" };
-    let edit = if app.rules_file.is_some() { " · Enter edits" } else { "" };
-    let (state, other) = if row.enabled { ("on", "off") } else { ("off", "on") };
-    let state_line = if keys.is_empty() { state.to_string() } else { format!("{state}{keys}{other}{edit}") };
-    line(vec![Span::styled(state_line, if row.enabled { t.ok() } else { t.dim() })]);
+    // the ids take what they need, up to half of what the other columns leave; the names the rest
+    const ON_W: usize = 4;
+    const HITS_W: usize = 6;
+    let state_w = rows.iter().map(|x| cols(&state(x).0)).max().unwrap_or(0).clamp(5, 14);
+    let flexible = usize::from(list.width).saturating_sub(ON_W + HITS_W + 2 + state_w + 1);
+    let id_w = (rows.iter().map(|x| cols(x.id)).max().unwrap_or(0) + 2).clamp(6, (flexible / 2).max(6));
+    let name_w = flexible.saturating_sub(id_w);
+    let row_text = |on: &str, id: &str, name: &str, hits: &str| {
+        let cell = |s: &str, w: usize| pad(&truncate(s, w.saturating_sub(1)), w);
+        (pad(on, ON_W), cell(id, id_w), cell(name, name_w), right(hits, HITS_W) + "  ")
+    };
+    let (on, id, name, n) = row_text("", "Rule", "Name", "Hits");
+    let header = Span::styled(format!("{on}{id}{name}{n}State"), t.dim().add_modifier(Modifier::BOLD));
+    text(buf, list.x, r.y, list.width, vec![header]);
+    for (y, i) in (list.y..).zip(shown) {
+        let row = &rows[i];
+        let selected = i == app.rules_cursor;
+        let ground = if selected { t.selected_row(focused) } else { Style::default() };
+        if selected {
+            row_ground(buf, list, y, ground);
+        }
+        let base = if row.enabled { t.text() } else { t.dim() }.patch(ground);
+        let hits = hits.get(row.id).copied().unwrap_or(0);
+        let hits_style = if hits > 0 { t.marker() } else { t.dim() };
+        let (on, id, name, n) = row_text(tick(row.enabled), row.id, row.name.unwrap_or(""), &hits.to_string());
+        let (state, state_style) = state(row);
+        let spans = vec![
+            Span::styled(on, base),
+            Span::styled(id, base.add_modifier(Modifier::BOLD)),
+            Span::styled(name, base),
+            Span::styled(n, hits_style.patch(ground)),
+            Span::styled(truncate(&state, state_w), state_style.patch(ground)),
+        ];
+        text(buf, list.x, y, list.width, spans);
+    }
+    let height = foot_y.saturating_sub(r.y + 1);
+    let side = Rect { x: line_x + 2, y: r.y, width: (r.x + r.width).saturating_sub(line_x + 2), height };
+    draw_rule(app, &rows[app.rules_cursor], side, buf);
+    all
+}
+
+/// A box to tick.
+pub(crate) fn tick(on: bool) -> &'static str {
+    if on { "[x]" } else { "[ ]" }
+}
+
+/// The selected rule, in full: what it matches and what it does.
+fn draw_rule(app: &App, row: &RuleRow, r: Rect, buf: &mut Buffer) {
+    use traffic_police_proto::msg::{Pattern, RuleAction as A};
+    let t = &app.theme;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut line = |spans: Vec<Span<'static>>| lines.push(Line::from(spans));
+    line(vec![Span::styled(row.name.unwrap_or(row.id).to_string(), t.title())]);
+    let state = if row.enabled { ("on", t.ok()) } else { ("off", t.dim()) };
+    line(vec![Span::styled(state.0, state.1)]);
     for p in &row.problems {
         line(vec![Span::styled(format!("✗ {p}"), t.error())]);
     }
-    if let Some(e) = app_error(&row.id) {
+    if let Some(e) = row.refused {
         line(vec![Span::styled(format!("✗ the app: {e}"), t.error())]);
     }
-    let Some(rule) = &row.rule else { return };
-    line(vec![]);
-    line(vec![Span::styled("Match", t.title())]);
-    let m = &rule.matcher;
-    let pat = |p: &Option<Pattern>| match p {
-        Some(Pattern::Exact(s)) => s.clone(),
-        Some(Pattern::Glob(s)) => format!("{s} (glob)"),
-        Some(Pattern::Regex(s)) => format!("/{s}/"),
-        None => "any".into(),
-    };
-    line(vec![Span::styled(
-        format!("  methods  {}", if m.methods.is_empty() { "any".into() } else { m.methods.join(", ") }),
-        t.text(),
-    )]);
-    if let Some(s) = &m.scheme {
-        line(vec![Span::styled(format!("  scheme   {s}"), t.text())]);
-    }
-    line(vec![Span::styled(format!("  host     {}", pat(&m.host)), t.text())]);
-    if let Some(p) = m.port {
-        line(vec![Span::styled(format!("  port     {p}"), t.text())]);
-    }
-    line(vec![Span::styled(format!("  path     {}", pat(&m.path)), t.text())]);
-    for q in &m.query {
-        line(vec![Span::styled(format!("  query    {} = {}", q.name, pat(&q.value)), t.text())]);
-    }
-    line(vec![]);
-    line(vec![Span::styled("Actions", t.title())]);
-    if rule.actions.is_empty() {
-        line(vec![Span::styled("  none yet", t.dim())]);
-    }
-    for a in &rule.actions {
-        let s = match a {
-            A::Delay { ms } => format!("  delay {ms} ms"),
-            A::Fail { exception, .. } => format!("  fail with {exception}"),
-            A::Status { code, reason } => format!("  status {code} {}", reason.clone().unwrap_or_default()),
-            A::Header { op, name, value } => {
-                format!("  header {op} {name}{}", value.as_ref().map(|v| format!(": {v}")).unwrap_or_default())
-            }
-            A::Body { content_type, .. } => {
-                format!("  replace the body{}", content_type.as_ref().map(|c| format!(" ({c})")).unwrap_or_default())
-            }
-            A::Replace { find, with, regex } => {
-                let what = if *regex { "regex" } else { "text" };
-                format!("  replace {what}  {find}\n  with          {with}")
-            }
-            A::Unknown => "  (an action this traffic-police does not know)".into(),
+    if let Some(rule) = row.rule {
+        line(vec![]);
+        line(vec![Span::styled("Match", t.title())]);
+        let m = &rule.matcher;
+        let pat = |p: &Option<Pattern>| match p {
+            Some(Pattern::Exact(s)) => s.clone(),
+            Some(Pattern::Glob(s)) => format!("{s} (glob)"),
+            Some(Pattern::Regex(s)) => format!("/{s}/"),
+            None => "any".into(),
         };
-        for part in s.split('\n') {
-            line(vec![Span::styled(part.to_string(), t.text())]);
+        line(vec![Span::styled(
+            format!("  methods  {}", if m.methods.is_empty() { "any".into() } else { m.methods.join(", ") }),
+            t.text(),
+        )]);
+        if let Some(s) = &m.scheme {
+            line(vec![Span::styled(format!("  scheme   {s}"), t.text())]);
+        }
+        line(vec![Span::styled(format!("  host     {}", pat(&m.host)), t.text())]);
+        if let Some(p) = m.port {
+            line(vec![Span::styled(format!("  port     {p}"), t.text())]);
+        }
+        line(vec![Span::styled(format!("  path     {}", pat(&m.path)), t.text())]);
+        for q in &m.query {
+            line(vec![Span::styled(format!("  query    {} = {}", q.name, pat(&q.value)), t.text())]);
+        }
+        line(vec![]);
+        line(vec![Span::styled("Actions", t.title())]);
+        if rule.actions.is_empty() {
+            line(vec![Span::styled("  none yet", t.dim())]);
+        }
+        for a in &rule.actions {
+            let s = match a {
+                A::Delay { ms } => format!("  delay {ms} ms"),
+                A::Fail { exception, .. } => format!("  fail with {exception}"),
+                A::Status { code, reason } => format!("  status {code} {}", reason.clone().unwrap_or_default()),
+                A::Header { op, name, value } => {
+                    format!("  header {op} {name}{}", value.as_ref().map(|v| format!(": {v}")).unwrap_or_default())
+                }
+                A::Body { content_type, .. } => {
+                    format!(
+                        "  replace the body{}",
+                        content_type.as_ref().map(|c| format!(" ({c})")).unwrap_or_default()
+                    )
+                }
+                A::Replace { find, with, regex } => {
+                    let what = if *regex { "regex" } else { "text" };
+                    format!("  replace {what}  {find}\n  with          {with}")
+                }
+                A::Unknown => "  (an action this traffic-police does not know)".into(),
+            };
+            for part in s.split('\n') {
+                line(vec![Span::styled(part.to_string(), t.text())]);
+            }
+        }
+        if rule.cache_rewrites {
+            line(vec![Span::styled("  (the app may cache what it changes)", t.faint())]);
         }
     }
-    if rule.cache_rewrites {
-        line(vec![Span::styled("  (the app may cache what it changes)", t.faint())]);
+    // wrapped to its side (`[ui] wrap`), later rows two columns past their line's indent
+    let width = usize::from(r.width).max(1);
+    let rows: Vec<Line> = match app.prefs.wrap {
+        true => (lines.iter())
+            .flat_map(|l| {
+                let lead = l.spans.first().map_or(0, |s| s.content.len() - s.content.trim_start_matches(' ').len());
+                crate::wrap::wrap_line(l, width, lead + 2)
+            })
+            .collect(),
+        false => lines,
+    };
+    let cut = rows.len() > usize::from(r.height);
+    let shown = usize::from(r.height).saturating_sub(usize::from(cut));
+    for (y, l) in (r.y..).zip(rows.iter().take(shown)) {
+        draw_line(buf, r.x, y, r.width, l, Style::default());
+    }
+    if cut {
+        let more = match app.keymap.key_label(Action::Activate) {
+            key if key.is_empty() => "…".to_string(),
+            key => format!("… {key} shows all of it"),
+        };
+        text(buf, r.x, r.y + shown as u16, r.width, vec![Span::styled(more, t.faint())]);
     }
 }
 
@@ -1605,156 +1633,37 @@ fn draw_detail_pane(app: &mut App, r: Rect, buf: &mut Buffer) {
     draw_tabs_box(app, bottom, buf);
 }
 
-/// The detail tabs' box: Overview, Response, Request, Call Stack.
+/// The detail tabs' box: Overview, Response, Request, Call Stack, Logs.
 fn draw_tabs_box(app: &mut App, r: Rect, buf: &mut Buffer) {
     let t = app.theme.clone();
     let focused = app.focus == Focus::Detail;
     let inner = panel(buf, r, focused, &t);
-    let mut labels = Vec::new();
-    for tab in Tab::ALL {
-        let style = if app.detail.tab == tab {
-            if focused { t.accent().add_modifier(Modifier::BOLD) } else { t.text().add_modifier(Modifier::BOLD) }
-        } else {
-            t.dim()
-        };
-        labels.push(vec![Span::styled(tab.title(), style)]);
-    }
-    let at = border_labels(buf, r, r.y, false, labels);
+    app.hits.add(r, Target::Pane(Focus::Detail));
+    let labels = Tab::ALL.map(|tab| vec![Span::styled(tab.title(), t.tab(app.detail.tab == tab, focused))]);
+    let at = border_labels(buf, r, r.y, false, labels.into());
     for (rect, tab) in at.iter().zip(Tab::ALL) {
         app.hits.add(*rect, Target::DetailTab(tab));
     }
-    let content = Rect { x: inner.x + 1, width: inner.width.saturating_sub(1), ..inner };
-    let path = detail::draw(app, content, buf);
+    let detail::Drawn { path, shown } = detail::draw(app, inner, buf);
+    scroll_bar(buf, r, &t, focused, shown);
     // bottom border: the search and where in its matches the cursor is; on the right, the JSON
-    // path of the cursor line
+    // path of the cursor line, its end when there is no room for all of it
     let bottom = r.y + r.height.saturating_sub(1);
-    let mut room = r;
+    let mut left = Vec::new();
     if !app.search.query.is_empty() {
-        let n = app.search.matches.len();
-        let at = match app.search.current {
-            _ if n == 0 => "no matches".to_string(),
-            Some(c) => format!("{} of {n}", c + 1),
-            None => format!("{n} matches"),
-        };
         let label = vec![
             Span::styled("search ", t.dim()),
             Span::styled(truncate(&app.search.query, 30), t.accent()),
-            Span::styled(format!(" · {at}"), t.dim()),
+            Span::styled(format!(" · {}", app.search.place()), t.dim()),
         ];
-        if let Some(l) = border_labels(buf, r, bottom, false, vec![label]).first() {
-            let from = l.x + l.width;
-            room = Rect { x: from, width: (r.x + r.width).saturating_sub(from), ..r };
-        }
+        left = border_labels(buf, r, bottom, false, vec![label]);
     }
     if let Some(path) = path {
-        border_labels(buf, room, bottom, true, vec![vec![Span::styled(path, t.accent())]]);
+        let used: u16 = left.iter().map(|l| l.width + 1).sum();
+        let room = usize::from(r.width.saturating_sub(used + 6));
+        let path = if room < 8 { String::new() } else { truncate_start(&path, room) };
+        border_note(buf, r, bottom, &left, [vec![Span::styled(path, t.accent())]]);
     }
-}
-
-/// A menu (copy, export): each entry with its key.
-fn draw_menu(app: &App, area: Rect, buf: &mut Buffer) {
-    let Some(menu) = &app.menu else { return };
-    let t = &app.theme;
-    let w = menu
-        .items
-        .iter()
-        .map(|i| i.label.width() as u16 + 8)
-        .max()
-        .unwrap_or(20)
-        .clamp(44, area.width.saturating_sub(8));
-    // each label after its key, wrapped under itself (`[ui] wrap`; else cut)
-    let label_w = usize::from(w.saturating_sub(7)).max(1);
-    let labels: Vec<Vec<Line>> = menu
-        .items
-        .iter()
-        .map(|item| match app.prefs.wrap {
-            true => crate::wrap::wrap_line(&Line::styled(item.label.clone(), t.text()), label_w, 0),
-            false => vec![Line::styled(truncate(&item.label, label_w), t.text())],
-        })
-        .collect();
-    let rows: usize = labels.iter().map(Vec::len).sum();
-    let r = centered(area, w, (rows as u16 + 4).min(area.height));
-    draw_box(buf, r, &menu.title, t);
-    let mut y = r.y + 1;
-    for (i, (item, lines)) in menu.items.iter().zip(&labels).enumerate() {
-        let style = if i == menu.cursor { t.selected() } else { Style::default() };
-        for (k, line) in lines.iter().enumerate() {
-            if y + 2 >= r.y + r.height {
-                break;
-            }
-            if i == menu.cursor {
-                fill(buf, Rect { x: r.x + 1, y, width: r.width - 2, height: 1 }, style);
-            }
-            let key = if k == 0 { format!("{}  ", item.key) } else { "   ".into() };
-            let mut spans = vec![Span::styled(key, t.accent().add_modifier(Modifier::BOLD).patch(style))];
-            spans.extend(line.spans.iter().map(|s| Span::styled(s.content.clone(), s.style.patch(style))));
-            text(buf, r.x + 2, y, r.width - 4, spans);
-            y += 1;
-        }
-    }
-    text(
-        buf,
-        r.x + 2,
-        r.y + r.height - 2,
-        r.width - 4,
-        vec![Span::styled("a letter or Enter chooses · Esc closes", t.faint())],
-    );
-}
-
-/// A path typed in the bottom line.
-fn draw_prompt(f: &mut Frame, app: &mut App, r: Rect) {
-    let t = app.theme.clone();
-    let Some(p) = &app.prompt else { return };
-    let buf = f.buffer_mut();
-    fill(buf, r, t.selected());
-    let prompt = format!(" {} ▸ ", p.label);
-    let pw = prompt.width() as u16;
-    let note = "Enter save · Esc cancel";
-    let width = r.width.saturating_sub(pw + note.width() as u16 + 3) as usize;
-    let scroll = p.input.visual_scroll(width);
-    let value: String = p.input.value().chars().skip(scroll).collect();
-    text(
-        buf,
-        r.x,
-        r.y,
-        r.width.saturating_sub(note.width() as u16 + 2),
-        vec![Span::styled(prompt, t.accent().patch(t.selected())), Span::styled(value, t.text().patch(t.selected()))],
-    );
-    right_text(buf, r, r.y, vec![Span::styled(note, t.dim().patch(t.selected()))]);
-    let cx = (p.input.visual_cursor().max(scroll) - scroll) as u16;
-    f.set_cursor_position((r.x + pw + cx, r.y));
-}
-
-/// The search being typed for the detail pane, in the bottom line.
-fn draw_search(f: &mut Frame, app: &mut App, r: Rect) {
-    let t = app.theme.clone();
-    let buf = f.buffer_mut();
-    fill(buf, r, t.selected());
-    let prompt = " search ▸ ";
-    let pw = prompt.width() as u16;
-    let n = app.search.matches.len();
-    let note = if app.search.query.is_empty() {
-        "type to search this tab · Esc cancel".to_string()
-    } else if n == 0 {
-        "no matches".to_string()
-    } else {
-        format!("{n} match{} · Enter keep · Esc cancel", if n == 1 { "" } else { "es" })
-    };
-    let note_w = (note.width() as u16 + 2).min(r.width / 2);
-    let width = r.width.saturating_sub(pw + note_w + 1) as usize;
-    let scroll = app.search_input.visual_scroll(width);
-    let value: String = app.search_input.value().chars().skip(scroll).collect();
-    text(
-        buf,
-        r.x,
-        r.y,
-        r.width.saturating_sub(note_w),
-        vec![Span::styled(prompt, t.accent().patch(t.selected())), Span::styled(value, t.text().patch(t.selected()))],
-    );
-    let style = if n == 0 && !app.search.query.is_empty() { t.warn() } else { t.dim() };
-    right_text(buf, r, r.y, vec![Span::styled(note, style.patch(t.selected()))]);
-    let cx = (app.search_input.visual_cursor().max(scroll) - scroll) as u16;
-    f.set_cursor_position((r.x + pw + cx, r.y));
 }
 
 // --- status bar and overlays ---------------------------------------------------------------------
@@ -1765,20 +1674,13 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
     use Action as A;
     let pause: &'static str = if app.recording { "pause" } else { "resume" };
     match (app.overlay, app.focus, app.view) {
-        (Overlay::Columns { .. }, _, _) => {
-            vec![(&[A::Up, A::Down], "move"), (&[A::Activate], "toggle"), (&[A::Back], "close")]
+        (Overlay::Columns { .. }, ..) => {
+            vec![(&[A::Up, A::Down], "move"), (&[A::Activate], "show/hide"), (&[A::Back], "close")]
         }
-        (
-            Overlay::ConfirmClear
-            | Overlay::ConfirmDiscard
-            | Overlay::Filter
-            | Overlay::Jq
-            | Overlay::Search
-            | Overlay::Prompt,
-            ..,
-        ) => vec![],
         (Overlay::Menu, ..) => vec![(&[A::Up, A::Down], "move"), (&[A::Activate], "choose"), (&[A::Back], "close")],
-        (Overlay::Palette | Overlay::LogFilter | Overlay::ConfirmClearLogs, ..) => vec![],
+        (Overlay::Palette, ..) => {
+            vec![(&[A::Up, A::Down], "move"), (&[A::Activate], "run"), (&[A::Back], "close")]
+        }
         (Overlay::Decoded, ..) => vec![(&[A::Up, A::Down], "scroll"), (&[A::Copy], "copy"), (&[A::Back], "close")],
         (Overlay::Diff, ..) => vec![
             (&[A::Up, A::Down], "scroll"),
@@ -1787,6 +1689,10 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
             (&[A::Copy], "copy"),
             (&[A::Back], "close"),
         ],
+        (Overlay::Help, ..) if app.help.scrolls() => vec![(&[A::Up, A::Down], "scroll"), (&[A::Back], "close")],
+        (Overlay::Help, ..) => vec![(&[A::Back], "close")],
+        // a question shows its keys, a line typed here its own
+        (o, ..) if o != Overlay::None => vec![],
         (_, Focus::Graph, _) => vec![
             (&[A::Left, A::Right], "move"),
             (&[A::ZoomIn, A::ZoomOut], "zoom"),
@@ -1808,19 +1714,25 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
             (&[A::Back], "close"),
             (&[A::Help], "help"),
         ],
-        (_, Focus::Detail, _) => vec![
-            (&[A::Left, A::Right], "tabs"),
-            (&[A::Up, A::Down], "move"),
-            (&[A::Find], "search"),
-            (&[A::FindNext, A::FindPrev], "next/previous"),
-            (&[A::Copy], "copy"),
-            (&[A::Save], "save"),
-            (&[A::Activate], "fold"),
-            (&[A::Parsed], "parsed/source"),
-            (&[A::Jq], "jq"),
-            (&[A::Back], "close"),
-            (&[A::Help], "help"),
-        ],
+        (_, Focus::Detail, _) => {
+            let body = matches!(app.detail.tab, Tab::Request | Tab::Response);
+            let searching = !app.search.query.is_empty();
+            let hints: [(bool, &'static [Action], &'static str); 12] = [
+                (true, &[A::Left, A::Right], "tabs"),
+                (true, &[A::Up, A::Down], "move"),
+                (body, &[A::Activate], "fold/decode"),
+                (app.detail.tab == Tab::CallStack, &[A::Activate], "expand/source"),
+                (true, &[A::Find], "search"),
+                (searching, &[A::FindNext, A::FindPrev], "next/previous"),
+                (true, &[A::Copy], "copy"),
+                (body, &[A::Save], "save"),
+                (body, &[A::Parsed], "parsed/source"),
+                (body, &[A::Jq], "jq"),
+                (true, &[A::Back], "close"),
+                (true, &[A::Help], "help"),
+            ];
+            hints.into_iter().filter(|(shows, ..)| *shows).map(|(_, keys, does)| (keys, does)).collect()
+        }
         (_, Focus::List, View::Logdawg) => vec![
             (&[A::Up, A::Down], "move"),
             (&[A::Find], "filter"),
@@ -1837,14 +1749,14 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
             (&[A::Up, A::Down], "threads"),
             (&[A::Left, A::Right], "requests"),
             (&[A::Activate], "open"),
+            (&[A::Find], "filter"),
             (&[A::Pause], pause),
             (&[A::FocusNext], "next panel"),
             (&[A::Help], "help"),
         ],
-        // the form says its own keys
-        (_, Focus::List, View::Rules) if app.form.is_some() => vec![],
-        (_, Focus::List, View::Rules) => {
-            vec![
+        (_, Focus::List, View::Rules) => match &app.form {
+            Some(form) => form.hints(),
+            None => vec![
                 (&[A::Up, A::Down], "select"),
                 (&[A::Pause], "on/off"),
                 (&[A::Activate], "edit"),
@@ -1853,8 +1765,8 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
                 (&[A::EditFile], "$EDITOR"),
                 (&[A::FocusNext], "next panel"),
                 (&[A::Help], "help"),
-            ]
-        }
+            ],
+        },
         (_, Focus::List, View::Connections) => vec![
             (&[A::Activate], "open"),
             (&[A::Find], "filter"),
@@ -1879,7 +1791,8 @@ fn draw_footer(app: &App, r: Rect, buf: &mut Buffer) {
         right.push(Span::styled(truncate(m, (r.width / 2) as usize), t.accent()));
     } else {
         if let Some(n) = app.frozen_events() {
-            right.push(Span::styled(format!("❄ frozen · {n} new events waiting · F"), t.accent()));
+            right.push(Span::styled(format!("❄ frozen · {n} new events waiting"), t.accent()));
+            right.push(Span::styled(app.keymap.note(Action::Freeze, "unfreezes"), t.dim()));
         }
         if let Some(d) = app.view_store().diagnostics().iter().rev().find(|d| d.level == "warn" || d.level == "error") {
             if !right.is_empty() {
@@ -1901,256 +1814,97 @@ fn draw_footer(app: &App, r: Rect, buf: &mut Buffer) {
         }
         right.push(Span::styled(format!("{fps} fps · {:.1} ms", took.as_secs_f64() * 1e3), t.faint()));
     }
-    let right_w: usize = right.iter().map(|s| s.content.width()).sum();
-    // left: the hints that fit; the last one (help) stays longest
-    // `[ui] hints = false`: no key hints (messages still show)
-    let shown = if app.prefs.hints { hints(app) } else { Vec::new() };
-    let mut items: Vec<(String, &str)> = shown
-        .into_iter()
-        .map(|(actions, label)| {
-            let keys: String = actions.iter().map(|&a| app.keymap.key_label(a)).collect();
-            (keys, label)
-        })
-        .filter(|(keys, _)| !keys.is_empty())
-        .collect();
-    let width_of = |items: &[(String, &str)]| items.iter().map(|(k, l)| k.width() + l.width() + 4).sum::<usize>();
-    while items.len() > 1 && 1 + width_of(&items) + right_w + 2 > r.width as usize {
-        items.remove(items.len() - 2);
-    }
-    let mut left: Vec<Span> = vec![Span::raw(" ")];
-    for (keys, label) in items {
-        left.push(Span::styled(keys, t.accent().add_modifier(Modifier::BOLD)));
-        left.push(Span::styled(format!(" {label}   "), t.dim()));
-    }
-    text(buf, r.x, r.y, r.width, left);
+    let right_w: usize = right.iter().map(|s| cols(&s.content)).sum();
+    // left: the key hints; none with `[ui] hints = false` (messages still show)
+    // a field of the rule form being typed in ends as the lines typed here do
+    let typing = app.form_has_keys() && app.form.as_ref().is_some_and(|f| f.editing.is_some());
+    let items = match (app.prefs.hints, typing && app.overlay == Overlay::None) {
+        (false, _) => Vec::new(),
+        (true, true) => [("Enter", "keep"), ("Tab", "next line"), ("Esc", "cancel")].map(|(k, l)| (k.into(), l)).into(),
+        (true, false) => (hints(app).into_iter())
+            .map(|(actions, label)| (actions.iter().map(|&a| app.keymap.key_label(a)).collect(), label))
+            .collect(),
+    };
+    draw_hints(buf, r, t, items, right_w);
     right_text(buf, r, r.y, right);
 }
 
-pub(crate) fn centered(area: Rect, w: u16, h: u16) -> Rect {
-    let w = w.min(area.width.saturating_sub(4));
-    let h = h.min(area.height.saturating_sub(2));
-    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
+/// Keys and what they do, from the left of the last line: those that fit beside what takes
+/// `taken` columns on its right; the last one stays longest.
+pub(crate) fn draw_hints(buf: &mut Buffer, r: Rect, t: &Theme, mut items: Vec<(String, &str)>, taken: usize) {
+    items.retain(|(keys, _)| !keys.is_empty());
+    let width_of = |items: &[(String, &str)]| items.iter().map(|(k, l)| cols(k) + cols(l) + 4).sum::<usize>();
+    while items.len() > 1 && 1 + width_of(&items) + taken + 2 > usize::from(r.width) {
+        items.remove(items.len() - 2);
+    }
+    let mut spans: Vec<Span> = vec![Span::raw(" ")];
+    for (keys, label) in items {
+        spans.push(Span::styled(keys, t.heading(true)));
+        spans.push(Span::styled(format!(" {label}   "), t.dim()));
+    }
+    text(buf, r.x, r.y, r.width, spans);
 }
 
-pub(crate) fn draw_box(buf: &mut Buffer, r: Rect, title: &str, theme: &Theme) {
-    fill(buf, r, Style::default().bg(theme.selected_bg().map(|_| Color::Reset).unwrap_or(Color::Reset)));
-    ratatui::widgets::Block::bordered()
-        .border_type(theme.borders)
-        .title(format!(" {title} "))
-        .border_style(theme.accent())
-        .render(r, buf);
-}
+// --- lines typed at the bottom -------------------------------------------------------------------
 
-fn draw_help(app: &App, area: Rect, buf: &mut Buffer) {
-    use crate::actions::{ACTIONS, Group};
+/// The line being typed over the footer (a filter, the search, jq, a path), if one is: what it is
+/// for, its text, and on the right what it does so far and the keys that end it.
+fn draw_input_bar(f: &mut Frame, app: &App, r: Rect) {
     let t = &app.theme;
-    let w = area.width.saturating_sub(8).min(118);
-    let label_w = 9usize;
-    let text_w = (w as usize).saturating_sub(4 + label_w);
-    // one paragraph per group: "keys what · keys what", wrapped to the box
-    let mut lines: Vec<Line> = Vec::new();
-    let mut groups: Vec<(&str, Vec<(String, &str)>)> = Group::ALL
-        .iter()
-        .map(|g| {
-            let items = ACTIONS
-                .iter()
-                .filter(|i| i.group == *g)
-                .filter_map(|i| {
-                    // quit's include the palette's `:q` (and `:wq`, `:x`, …) when it quits
-                    let keys = app.keymap.labels(i.action);
-                    (!keys.is_empty()).then(|| (keys.join("/"), i.hint))
-                })
-                .collect();
-            (g.title(), items)
-        })
-        .collect();
-    groups.push((
-        "Mouse",
-        vec![
-            ("click".into(), "rows and tabs"),
-            ("double-click".into(), "opens"),
-            ("wheel".into(), "scrolls (zooms on the graph; Shift+wheel moves in time)"),
-            ("drag".into(), "the graph to select a range, the border between boxes to resize"),
-        ],
-    ));
-    for (title, items) in groups {
-        let mut row: Vec<Span> = vec![Span::styled(format!("{title:<label_w$}"), t.accent())];
-        let mut used = 0usize;
-        for (i, (keys, what)) in items.into_iter().enumerate() {
-            let sep = if i == 0 { "" } else { " · " };
-            let item_w = sep.width() + keys.width() + 1 + what.width();
-            if used + item_w > text_w && used > 0 {
-                lines.push(Line::from(std::mem::take(&mut row)));
-                row.push(Span::raw(" ".repeat(label_w)));
-                used = 0;
-                row.push(Span::styled(keys, t.text().add_modifier(Modifier::BOLD)));
-            } else {
-                row.push(Span::styled(sep, t.faint()));
-                row.push(Span::styled(keys, t.text().add_modifier(Modifier::BOLD)));
-            }
-            row.push(Span::styled(format!(" {what}"), t.dim()));
-            used += item_w;
+    let ends = |enter: &str| format!("Enter {enter} · Esc cancel");
+    let (label, input, error, note) = match app.overlay {
+        Overlay::Filter => {
+            let (n, of) = (app.view_rows().matched(), app.view_store().len());
+            ("filter", &app.filter_input, app.filter_error.as_ref(), format!("{n} of {of} · {}", ends("keep")))
         }
-        lines.push(Line::from(row));
-    }
-    let r = centered(area, w, lines.len() as u16 + 4);
-    draw_box(buf, r, "keys", t);
-    for (i, line) in lines.iter().enumerate().take(r.height.saturating_sub(3) as usize) {
-        draw_line(buf, r.x + 2, r.y + 1 + i as u16, r.width - 4, line, 0, Style::default());
-    }
-    text(buf, r.x + 2, r.y + r.height - 2, r.width - 4, vec![Span::styled("any key closes", t.faint())]);
-}
-
-fn draw_columns_menu(app: &App, area: Rect, buf: &mut Buffer, cursor: usize) {
-    let t = &app.theme;
-    let r = centered(area, 40, Column::OPTIONAL.len() as u16 + 4);
-    draw_box(buf, r, "columns", t);
-    for (i, c) in Column::OPTIONAL.iter().enumerate() {
-        let on = app.columns.contains(c);
-        let style = if i == cursor { t.selected() } else { Style::default() };
-        text(
-            buf,
-            r.x + 2,
-            r.y + 1 + i as u16,
-            r.width - 4,
-            vec![Span::styled(format!("{} {}", if on { "[x]" } else { "[ ]" }, c.title()), t.text().patch(style))],
-        );
-    }
-    text(buf, r.x + 2, r.y + r.height - 2, r.width - 4, vec![Span::styled("Enter toggles · Esc closes", t.faint())]);
-}
-
-fn draw_confirm_discard(app: &App, area: Rect, buf: &mut Buffer) {
-    let t = &app.theme;
-    let r = centered(area, 56, 5);
-    draw_box(buf, r, "rule form", t);
-    text(
-        buf,
-        r.x + 2,
-        r.y + 2,
-        r.width - 4,
-        vec![
-            Span::styled("Leave without saving the changes? ", t.text()),
-            Span::styled("y", t.accent()),
-            Span::styled(" / n", t.dim()),
-        ],
-    );
-}
-
-fn draw_confirm_logs(app: &App, area: Rect, buf: &mut Buffer) {
-    let t = &app.theme;
-    let r = centered(area, 56, 5);
-    draw_box(buf, r, "clear the log", t);
-    text(
-        buf,
-        r.x + 2,
-        r.y + 2,
-        r.width - 4,
-        vec![
-            Span::styled("Discard the log's lines (the requests stay)? ", t.text()),
-            Span::styled("y", t.accent()),
-            Span::styled(" / n", t.dim()),
-        ],
-    );
-}
-
-fn draw_confirm(app: &App, area: Rect, buf: &mut Buffer) {
-    let t = &app.theme;
-    let r = centered(area, 56, 5);
-    draw_box(buf, r, "clear session", t);
-    text(
-        buf,
-        r.x + 2,
-        r.y + 2,
-        r.width - 4,
-        vec![
-            Span::styled("Discard every captured request? ", t.text()),
-            Span::styled("y", t.accent()),
-            Span::styled(" / n", t.dim()),
-        ],
-    );
-}
-
-/// The filter being typed, in the bottom line: where it stops parsing is underlined, with the
-/// reason on the right; otherwise how many requests pass.
-fn draw_filter(f: &mut Frame, app: &mut App, r: Rect) {
-    let (matched, total) = (app.view_rows().matched(), app.view_store().len());
-    let note = format!("{matched} of {total} · Enter keep · Esc cancel");
-    let (input, error) = (app.filter_input.clone(), app.filter_error.clone());
-    filter_bar(f, &app.theme.clone(), r, " filter ▸ ", &input, error.as_ref(), note);
-}
-
-/// Logdawg's filter, typed in the bottom line.
-fn draw_log_filter(f: &mut Frame, app: &mut App, r: Rect) {
-    let (matched, total) = (app.logdawg.lines(), app.view_store().logs().len());
-    let note = format!("{matched} of {total} lines · Enter keep · Esc cancel");
-    let (input, error) = (app.log_filter_input.clone(), app.log_filter_error.clone());
-    filter_bar(f, &app.theme.clone(), r, " log filter ▸ ", &input, error.as_ref(), note);
-}
-
-/// A filter being typed: the prompt, the text with the token that does not parse underlined,
-/// and on the right what it matches (or what is wrong).
-fn filter_bar(
-    f: &mut Frame,
-    t: &Theme,
-    r: Rect,
-    prompt: &str,
-    input: &Input,
-    error: Option<&ParseError>,
-    note: String,
-) {
-    let buf = f.buffer_mut();
-    fill(buf, r, t.selected());
-    let pw = prompt.width() as u16;
-    let value = input.value().to_string();
+        Overlay::LogFilter => {
+            let (n, of) = (app.logdawg.lines(), app.view_store().logs().len());
+            let note = format!("{n} of {of} lines · {}", ends("keep"));
+            ("log filter", &app.log_filter_input, app.log_filter_error.as_ref(), note)
+        }
+        Overlay::Search => {
+            let n = if app.search.query.is_empty() { "searches this tab".into() } else { app.search.count() };
+            ("search", &app.search_input, None, format!("{n} · {}", ends("keep")))
+        }
+        Overlay::Jq => ("jq", &app.jq_input, None, ends("run")),
+        Overlay::Prompt => match &app.prompt {
+            Some(p) => (p.label, &p.input, None, ends("save")),
+            None => return,
+        },
+        _ => return,
+    };
+    let search = &app.search;
+    let nothing = search.matches.is_empty() && !search.query.is_empty() && !search.unfinished();
+    let no_match = app.overlay == Overlay::Search && nothing;
     let (note, note_style) = match error {
         Some(e) => (e.message.clone(), t.error()),
-        None => (note, t.dim()),
+        None => (note, if no_match { t.warn() } else { t.dim() }),
     };
-    let note_w = (note.width() as u16 + 2).min(r.width / 2);
-    let width = r.width.saturating_sub(pw + note_w + 1) as usize;
-    let scroll = input.visual_scroll(width);
-    let mut spans = vec![Span::styled(prompt.to_string(), t.accent().patch(t.selected()))];
-    let err = error.map(|e| e.span.clone());
-    let mut byte = 0usize;
-    for (i, c) in value.chars().enumerate() {
-        if i >= scroll {
-            let bad = err.as_ref().is_some_and(|s| byte >= s.start && byte < s.end);
-            let style = if bad { t.error().add_modifier(Modifier::UNDERLINED) } else { t.text() };
-            spans.push(Span::styled(c.to_string(), style.patch(t.selected())));
-        }
-        byte += c.len_utf8();
-    }
-    text(buf, r.x, r.y, r.width.saturating_sub(note_w), spans);
-    right_text(
-        buf,
-        r,
-        r.y,
-        vec![Span::styled(truncate(&note, note_w.saturating_sub(2) as usize), note_style.patch(t.selected()))],
-    );
-    let cx = (input.visual_cursor().max(scroll) - scroll) as u16;
-    f.set_cursor_position((r.x + pw + cx, r.y));
-}
-
-fn draw_jq(f: &mut Frame, app: &mut App, main: Rect) {
-    let t = app.theme.clone();
-    let y = main.y + main.height.saturating_sub(1);
-    let r = Rect { x: main.x, y, width: main.width, height: 1 };
+    let bar = t.selected();
     let buf = f.buffer_mut();
-    fill(buf, r, t.selected());
-    let prompt = " jq ▸ ";
-    let pw = prompt.width() as u16;
-    let width = r.width.saturating_sub(pw + 1) as usize;
-    let scroll = app.jq_input.visual_scroll(width);
-    let value: String = app.jq_input.value().chars().skip(scroll).collect();
-    text(
-        buf,
-        r.x,
-        y,
-        r.width,
-        vec![Span::styled(prompt, t.accent().patch(t.selected())), Span::styled(value, t.text().patch(t.selected()))],
-    );
-    let cx = (app.jq_input.visual_cursor().max(scroll) - scroll) as u16;
-    f.set_cursor_position((r.x + pw + cx, y));
+    fill(buf, r, bar);
+    let prompt = format!(" {label} ▸ ");
+    let prompt_w = cols(&prompt) as u16;
+    // the note takes half of the line at most
+    let note = truncate(&note, usize::from(r.width / 2));
+    let room = r.width.saturating_sub(prompt_w + cols(&note) as u16 + 3);
+    let (shown, x) = input::window(input, usize::from(room));
+    // the part that does not parse, within what shows
+    let at = |b: usize| {
+        let whole = (0..=b.min(shown.end)).rev().find(|&i| input.value().is_char_boundary(i));
+        whole.unwrap_or(0).max(shown.start)
+    };
+    let bad = error.map_or(shown.end..shown.end, |e| at(e.span.start)..at(e.span.end));
+    let part = |b: std::ops::Range<usize>, style: Style| Span::styled(&input.value()[b], style.patch(bar));
+    let spans = vec![
+        Span::styled(prompt, t.accent().patch(bar)),
+        part(shown.start..bad.start, t.text()),
+        part(bad.clone(), t.error().add_modifier(Modifier::UNDERLINED)),
+        part(bad.end..shown.end, t.text()),
+    ];
+    text(buf, r.x, r.y, prompt_w + room, spans);
+    right_text(buf, r, r.y, vec![Span::styled(note, note_style.patch(bar))]);
+    f.set_cursor_position((r.x + prompt_w + x as u16, r.y));
 }
 
 #[cfg(test)]

@@ -673,66 +673,88 @@ fn key(name: &str) -> String {
 
 // --- trying a match on captured requests ---------------------------------------------------
 
-/// Whether a captured request is one the app would apply the match to (PROTOCOL.md §8.2): the
-/// device's comparisons (hosts without case, `*` in a host glob within a label and in a path glob
-/// within a segment, regexes found anywhere in the value). `Err` when a regex uses what only the
-/// device's regex engine knows (look-around, back-references).
-pub fn matches_request(m: &RuleMatch, t: &Transaction) -> Result<bool, String> {
-    if !m.methods.is_empty() && !m.methods.iter().any(|x| x.eq_ignore_ascii_case(&t.method)) {
-        return Ok(false);
-    }
-    if let Some(s) = &m.scheme
-        && !s.eq_ignore_ascii_case(&t.url.scheme)
-    {
-        return Ok(false);
-    }
-    if let Some(h) = &m.host
-        && !pattern_matches(h, &t.url.host, Some('.'), true)?
-    {
-        return Ok(false);
-    }
-    if let Some(p) = m.port
-        && t.url.effective_port() != Some(p)
-    {
-        return Ok(false);
-    }
-    if let Some(p) = &m.path
-        && !pattern_matches(p, &t.url.path, Some('/'), false)?
-    {
-        return Ok(false);
-    }
-    if !m.query.is_empty() {
-        let pairs = t.url.query_pairs();
-        for q in &m.query {
-            let values: Vec<&str> = pairs.iter().filter(|(n, _)| *n == q.name).map(|(_, v)| v.as_str()).collect();
-            if values.is_empty() {
-                return Ok(false);
-            }
-            if let Some(p) = &q.value {
-                let mut any = false;
-                for v in values {
-                    any |= pattern_matches(p, v, None, false)?;
-                }
-                if !any {
-                    return Ok(false);
-                }
-            }
-        }
-    }
-    Ok(true)
+/// A rule's match, ready to try on captured requests: whether the app would apply it to one
+/// (PROTOCOL.md §8.2), with the device's comparisons (hosts without case, `*` in a host glob
+/// within a label and in a path glob within a segment, regexes found anywhere in the value). Its
+/// patterns are compiled here, once: until 0.5.2 every request compiled them again, and a key in
+/// the rule form took 0.4 s over 50,000 requests.
+#[derive(Debug, Clone)]
+pub struct Matcher {
+    methods: Vec<String>,
+    scheme: Option<String>,
+    host: Option<Compiled>,
+    port: Option<u16>,
+    path: Option<Compiled>,
+    query: Vec<(String, Option<Compiled>)>,
 }
 
-fn pattern_matches(p: &Pattern, value: &str, separator: Option<char>, ignore_case: bool) -> Result<bool, String> {
-    match p {
-        Pattern::Exact(e) => Ok(if ignore_case { e.eq_ignore_ascii_case(value) } else { e == value }),
-        Pattern::Glob(g) => Ok(glob_regex(g, separator, ignore_case).is_match(value)),
-        Pattern::Regex(r) => {
-            let re = regex::RegexBuilder::new(r)
-                .case_insensitive(ignore_case)
-                .build()
-                .map_err(|_| format!("the regex {r:?} is tried on the device only"))?;
-            Ok(re.is_match(value))
+#[derive(Debug, Clone)]
+enum Compiled {
+    Exact { text: String, ignore_case: bool },
+    Regex(regex::Regex),
+}
+
+impl Compiled {
+    fn new(p: &Pattern, separator: Option<char>, ignore_case: bool) -> Result<Compiled, String> {
+        Ok(match p {
+            Pattern::Exact(text) => Compiled::Exact { text: text.clone(), ignore_case },
+            Pattern::Glob(g) => Compiled::Regex(glob_regex(g, separator, ignore_case)),
+            Pattern::Regex(r) => Compiled::Regex(
+                regex::RegexBuilder::new(r)
+                    .case_insensitive(ignore_case)
+                    .build()
+                    .map_err(|_| format!("the regex {r:?} is tried on the device only"))?,
+            ),
+        })
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        match self {
+            Compiled::Exact { text, ignore_case: true } => text.eq_ignore_ascii_case(value),
+            Compiled::Exact { text, .. } => text == value,
+            Compiled::Regex(r) => r.is_match(value),
         }
+    }
+}
+
+impl Matcher {
+    /// `Err` when a regex uses what only the device's regex engine knows (look-around,
+    /// back-references).
+    pub fn new(m: &RuleMatch) -> Result<Matcher, String> {
+        let compiled = |p: &Option<Pattern>, separator, ignore_case| {
+            p.as_ref().map(|p| Compiled::new(p, separator, ignore_case)).transpose()
+        };
+        Ok(Matcher {
+            methods: m.methods.clone(),
+            scheme: m.scheme.clone(),
+            host: compiled(&m.host, Some('.'), true)?,
+            port: m.port,
+            path: compiled(&m.path, Some('/'), false)?,
+            query: m
+                .query
+                .iter()
+                .map(|q| Ok((q.name.clone(), compiled(&q.value, None, false)?)))
+                .collect::<Result<_, String>>()?,
+        })
+    }
+
+    pub fn matches(&self, t: &Transaction) -> bool {
+        let any_or = |list: &[String], v: &str| list.is_empty() || list.iter().any(|x| x.eq_ignore_ascii_case(v));
+        if !any_or(&self.methods, &t.method)
+            || self.scheme.as_ref().is_some_and(|s| !s.eq_ignore_ascii_case(&t.url.scheme))
+            || self.host.as_ref().is_some_and(|h| !h.matches(&t.url.host))
+            || self.port.is_some_and(|p| t.url.effective_port() != Some(p))
+            || self.path.as_ref().is_some_and(|p| !p.matches(&t.url.path))
+        {
+            return false;
+        }
+        if self.query.is_empty() {
+            return true;
+        }
+        let pairs = t.url.query_pairs();
+        self.query
+            .iter()
+            .all(|(name, value)| pairs.iter().any(|(n, v)| n == name && value.as_ref().is_none_or(|p| p.matches(v))))
     }
 }
 
@@ -951,7 +973,7 @@ id = "force-paid"
     #[test]
     fn matching_is_the_devices() {
         let m = |d: &RuleDraft, method: &str, url: &str| {
-            matches_request(&d.wire_match().unwrap(), &txn(method, url)).unwrap()
+            Matcher::new(&d.wire_match().unwrap()).unwrap().matches(&txn(method, url))
         };
         let slow = RuleDraft::read(FILE, 0).unwrap();
         assert!(m(&slow, "GET", "https://api.example.com/api/v1/orders/status/7?orderId=1"));
@@ -974,6 +996,13 @@ id = "force-paid"
         d.path = PatternDraft { kind: PatternKind::Regex, text: "status".into() };
         assert!(m(&d, "GET", "http://x/a/status/b"), "a regex is found anywhere");
         d.path = PatternDraft { kind: PatternKind::Regex, text: "(?<=a)b".into() };
-        assert!(matches_request(&d.wire_match().unwrap(), &txn("GET", "http://x/ab")).is_err());
+        assert!(Matcher::new(&d.wire_match().unwrap()).is_err(), "look-behind is the device's");
+        // a parameter given twice: one of its values is enough
+        let d = RuleDraft {
+            query: vec![("tag".into(), PatternDraft { kind: PatternKind::Exact, text: "b".into() })],
+            ..RuleDraft::default()
+        };
+        assert!(m(&d, "GET", "http://x/?tag=a&tag=b"));
+        assert!(!m(&d, "GET", "http://x/?tag=a&other=b"));
     }
 }

@@ -3,6 +3,7 @@
 //! not used, so the rules that were active stay active (ARCHITECTURE.md §5.11).
 
 use std::collections::{BTreeMap, HashSet};
+use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -150,23 +151,49 @@ const MAX_DELAY_MS: i64 = 10 * 60 * 1000;
 
 /// Reads the file; a missing file is an empty set.
 pub fn load(path: &Path) -> RulesFile {
+    read(path).unwrap_or_else(|e| RulesFile {
+        path: path.to_path_buf(),
+        set: empty(),
+        problems: vec![Problem { line: None, rule: None, message: format!("cannot read it: {e}") }],
+        ..RulesFile::default()
+    })
+}
+
+fn read(path: &Path) -> io::Result<RulesFile> {
     match std::fs::read_to_string(path) {
-        Ok(text) => {
-            let base = path.parent().unwrap_or(Path::new("."));
-            let mut f = parse(&text, base);
-            f.path = path.to_path_buf();
-            f
+        Ok(text) => Ok(RulesFile { path: path.to_path_buf(), ..parse(&text, path.parent().unwrap_or(Path::new("."))) }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(RulesFile { path: path.to_path_buf(), set: empty(), ..RulesFile::default() })
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            RulesFile { path: path.to_path_buf(), set: empty(), ..RulesFile::default() }
-        }
-        Err(e) => RulesFile {
-            path: path.to_path_buf(),
-            set: empty(),
-            problems: vec![Problem { line: None, rule: None, message: format!("cannot read it: {e}") }],
-            ..RulesFile::default()
-        },
+        Err(e) => Err(e),
     }
+}
+
+/// Changes the file: `edit` gets it as it is now (an editor may have saved it since it was read
+/// last) and returns its new text. A file that is there and cannot be read is left alone: its
+/// rules are not known, and would be gone.
+pub fn change(path: &Path, edit: impl FnOnce(&RulesFile) -> Result<String, String>) -> Result<(), String> {
+    let now = read(path).map_err(|e| format!("nothing was written: {FILE} cannot be read ({e})"))?;
+    let text = edit(&now)?;
+    write(path, &text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Writes the file whole, by way of another one that takes its place: nobody reads half of it,
+/// and a disk that is full does not cost the rules that were there. A link stays a link.
+fn write(path: &Path, text: &str) -> io::Result<()> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let old = std::fs::metadata(&path).ok().map(|m| m.permissions());
+    if old.as_ref().is_some_and(|p| p.readonly()) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "it is read-only"));
+    }
+    let new = path.with_extension(format!("toml.{}", std::process::id()));
+    let written = std::fs::write(&new, text)
+        .and_then(|()| old.map_or(Ok(()), |p| std::fs::set_permissions(&new, p)))
+        .and_then(|()| std::fs::rename(&new, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    written
 }
 
 fn empty() -> RuleSet {
@@ -691,6 +718,50 @@ name = "stub"
         let f = parse(&section[start..end], &base);
         assert!(f.is_valid(), "{:?}", f.problems);
         assert_eq!(f.entries.len(), 4);
+    }
+
+    #[test]
+    fn a_change_is_made_to_the_file_as_it_is_now_whole_or_not_at_all() {
+        let path = dir("change").join(FILE);
+        let change = |edit: &str| change(&path, |now| Ok(format!("{}{edit}", now.text)));
+        let names = || {
+            let read = std::fs::read_dir(path.parent().unwrap()).unwrap();
+            let mut names: Vec<String> = read.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.retain(|n| n.starts_with(FILE));
+            names
+        };
+        // made, then changed as someone else left it
+        change("version = 1\n").unwrap();
+        std::fs::write(&path, "version = 1\n# theirs\n").unwrap();
+        change("# ours\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "version = 1\n# theirs\n# ours\n");
+        assert_eq!(names(), [FILE], "nothing else is left behind");
+        // an edit that fails writes nothing
+        assert_eq!(super::change(&path, |_| Err("no".into())), Err("no".into()));
+        // a file that does not read (Latin-1) has rules nobody knows of
+        std::fs::write(&path, b"version = 1\n# caf\xe9\n").unwrap();
+        let e = change("# ours\n").unwrap_err();
+        assert!(e.contains("nothing was written") && load(&path).problems[0].message.contains("cannot read it"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"version = 1\n# caf\xe9\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_file_keeps_its_link_and_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = dir("link");
+        let (path, shared) = (base.join(FILE), base.join("shared.toml"));
+        std::fs::write(&shared, "version = 1\n").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&shared, &path).unwrap();
+        change(&path, |now| Ok(format!("{}# ours\n", now.text))).unwrap();
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "version = 1\n# ours\n");
+        assert_eq!(std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777, 0o600);
+        // one that may not be written is not replaced either
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(change(&path, |_| Ok(String::new())).unwrap_err().contains("read-only"));
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "version = 1\n# ours\n");
     }
 
     #[test]

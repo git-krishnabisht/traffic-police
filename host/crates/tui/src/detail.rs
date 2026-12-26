@@ -3,15 +3,20 @@
 //! Each tab is a [`Doc`]: a few static rows around a lazily rendered body, so a 200,000-line
 //! JSON body costs only the visible rows per frame.
 
+use std::ops::Range;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use traffic_police_core::decode::doc::shown;
 use traffic_police_core::fmt;
 use traffic_police_core::model::{BodyDir, BodyMeta, BodyState, Transaction, TxnIdx, TxnState, header};
+use traffic_police_core::phases::Segments;
 
-use crate::actions::Action;
+use crate::actions::{Action, Keymap};
 use crate::app::{App, Focus, Tab, Target};
+use crate::cells::{cols, draw_line, line_cols};
 use crate::theme::Theme;
 use crate::wrap::{self, Part, Text};
 use traffic_police_proto::msg::StackFrame;
@@ -19,18 +24,18 @@ use traffic_police_proto::msg::StackFrame;
 /// A WebSocket's messages after its handshake's headers: one row each (see [`ws_line`]), made
 /// only when it is drawn (a busy socket has hundreds of thousands; up to 0.5.1 every one was made
 /// for every frame).
-fn ws_rows(theme: &Theme, t: &Transaction, doc: &mut Doc) {
+fn ws_rows(theme: &Theme, keymap: &Keymap, t: &Transaction, doc: &mut Doc) {
     let ws = &t.ws;
-    doc.head.push(title(
-        theme,
-        format!("Messages ({} · {} sent, {} received · Enter opens one)", ws.len(), ws.sent, ws.received),
-    ));
+    let opens = keymap.note(Action::Activate, "opens one");
+    doc.head.push(title(theme, format!("Messages ({} · {} sent, {} received{opens})", ws.len(), ws.sent, ws.received)));
     if ws.is_empty() {
         let what = if t.state.is_open() { "none yet" } else { "none" };
         doc.head.push(DocRow::Line(Line::styled(what.to_string(), theme.dim())));
     }
     doc.messages = true;
     doc.body_len = ws.len();
+    // more of them only come at the end
+    doc.rev = (0, 0);
 }
 
 /// `↑ +1.204 s  text    27 B  {"type":"subscribe"}`
@@ -91,12 +96,11 @@ pub enum DocRow {
     },
     /// The Overview timing bar (drawn to the available width).
     TimingBar,
-    /// Space reserved for an inline image (the first of `rows` rows).
-    Image {
-        rows: u16,
-    },
-    ImageCont,
+    /// Row `i` of the [`IMAGE_ROWS`] an inline image takes.
+    Image(u16),
 }
+
+const IMAGE_ROWS: u16 = 12;
 
 #[derive(Debug, Clone, Default)]
 pub struct Doc {
@@ -109,6 +113,9 @@ pub struct Doc {
     pub tail: Vec<DocRow>,
     /// Rows of `head` that show a JWT (Enter decodes it), with the token.
     pub tokens: Vec<(usize, String)>,
+    /// Another one once the rows may be others, though there are as many: the request's change
+    /// count, or its body's view's ([`crate::bodyview::BodyView::rev`]).
+    pub rev: (u64, u64),
 }
 
 impl Doc {
@@ -232,6 +239,9 @@ fn pair_rows(theme: &Theme, rows: &mut Vec<DocRow>, what: &str, headers: &[(Stri
 fn body_rows(app: &mut App, txn: TxnIdx, dir: BodyDir, rows: &mut Vec<DocRow>) -> usize {
     let theme = app.theme.clone();
     let parsed = app.detail.parsed;
+    let (mode, other) = if parsed { ("parsed", "source") } else { ("source", "parsed") };
+    let other = app.keymap.note(Action::Parsed, other);
+    let edits_jq = app.keymap.note(Action::Jq, "edits it (an empty one clears it)");
     let save = match app.keymap.key_label(Action::Save) {
         k if k.is_empty() => ":save".to_string(),
         k => k,
@@ -265,11 +275,10 @@ fn body_rows(app: &mut App, txn: TxnIdx, dir: BodyDir, rows: &mut Vec<DocRow>) -
         }
         return 0;
     };
-    let mode = if parsed { "parsed · p: source" } else { "source · p: parsed" };
     rows.push(DocRow::Line(Line::from(vec![
         Span::styled("Body", theme.title()),
         Span::styled(format!("  {}  ", view.summary()), theme.dim()),
-        Span::styled(format!("[{mode}]"), theme.faint()),
+        Span::styled(format!("{mode}{other}"), theme.faint()),
     ])));
     if let Some(n) = &state_note {
         rows.push(DocRow::Line(Line::styled(format!("⚠ {n}"), theme.warn())));
@@ -285,26 +294,31 @@ fn body_rows(app: &mut App, txn: TxnIdx, dir: BodyDir, rows: &mut Vec<DocRow>) -
     if let Some(jq) = &view.jq
         && parsed
     {
-        rows.push(DocRow::Line(Line::styled(
-            format!("jq filter: {}   (| edits · empty filter clears)", jq.filter),
-            theme.accent(),
-        )));
+        rows.push(DocRow::Line(Line::from(vec![
+            Span::styled(format!("jq {}", jq.filter), theme.accent()),
+            Span::styled(edits_jq, theme.dim()),
+        ])));
     }
     if parsed && view.jq.is_none() && view.image().is_some_and(|i| i.image.is_some()) {
-        rows.push(DocRow::Image { rows: 12 });
-        for _ in 1..12 {
-            rows.push(DocRow::ImageCont);
-        }
+        rows.extend((0..IMAGE_ROWS).map(DocRow::Image));
         return 0;
     }
     view.len(parsed)
+}
+
+fn add_body(app: &mut App, txn: TxnIdx, dir: BodyDir, doc: &mut Doc) {
+    doc.body_len = body_rows(app, txn, dir, &mut doc.head);
+    doc.body_dir = Some(dir);
+    if let Some(view) = app.body_view(txn, dir) {
+        doc.rev = (0, view.rev);
+    }
 }
 
 pub fn build_doc(app: &mut App) -> Doc {
     let Some(txn) = app.selected else { return Doc::default() };
     let theme = app.theme.clone();
     let tab = app.detail.tab;
-    let mut doc = Doc::default();
+    let mut doc = Doc { rev: (app.view_store().txn(txn).rev, 0), ..Default::default() };
     match tab {
         Tab::Overview => overview_rows(app, txn, &mut doc.head, &mut doc.tokens),
         Tab::Response => {
@@ -329,13 +343,14 @@ pub fn build_doc(app: &mut App) -> Doc {
                         .iter()
                         .flat_map(|h| h.rules.iter().map(|r| r.name.clone().unwrap_or_else(|| r.id.clone())))
                         .collect();
-                    if original {
-                        format!(
-                            "✎ showing the ORIGINAL response; rule \"{}\" changed what the app received · o: delivered",
-                            names.join(", ")
-                        )
-                    } else {
-                        format!("✎ changed by rule \"{}\" · o: original", names.join(", "))
+                    let names = names.join(", ");
+                    let note = |shows: &str| app.keymap.note(Action::Original, shows);
+                    match original {
+                        true => format!(
+                            "✎ the original response: rule \"{names}\" changed what the app received{}",
+                            note("shows that")
+                        ),
+                        false => format!("✎ changed by rule \"{names}\"{}", note("shows the original")),
                     }
                 });
                 (status_line, rule_note, headers, t.resp.is_some())
@@ -362,12 +377,11 @@ pub fn build_doc(app: &mut App) -> Doc {
             doc.head.push(blank());
             let t = app.view_store().txn(txn);
             if t.is_websocket() {
-                ws_rows(&theme, t, &mut doc);
+                ws_rows(&theme, &app.keymap, t, &mut doc);
                 return doc;
             }
             let dir = app.response_dir(txn);
-            doc.body_len = body_rows(app, txn, dir, &mut doc.head);
-            doc.body_dir = Some(dir);
+            add_body(app, txn, dir, &mut doc);
             let trailers = app.view_store().txn(txn).trailers.clone();
             if !trailers.is_empty() {
                 doc.tail.push(blank());
@@ -404,8 +418,7 @@ pub fn build_doc(app: &mut App) -> Doc {
             }
             headers_rows(&theme, &mut doc.head, &headers);
             doc.head.push(blank());
-            doc.body_len = body_rows(app, txn, BodyDir::Request, &mut doc.head);
-            doc.body_dir = Some(BodyDir::Request);
+            add_body(app, txn, BodyDir::Request, &mut doc);
         }
         Tab::Logs => logs_rows(app, txn, &mut doc.head),
         Tab::CallStack => {
@@ -531,12 +544,12 @@ fn logs_rows(app: &App, txn: TxnIdx, rows: &mut Vec<DocRow>) {
             continue;
         }
         let (badge, text) = theme.log_level(line.level);
-        let message = crate::logdawg::shown(line.message);
+        let message = shown(line.message);
         let mut parts = message.split('\n');
         let time = crate::logdawg::line_time(&line, origin, wall);
-        let tag = format!("{} ", crate::logdawg::shown(line.tag));
+        let tag = format!("{} ", shown(line.tag));
         // wrapped rows hang under the message
-        let hang = 26 + unicode_width::UnicodeWidthStr::width(tag.as_str());
+        let hang = 26 + cols(&tag);
         lines.push(DocRow::Hanging(
             Line::from(vec![
                 Span::styled(if mine { "▶ " } else { "  " }, theme.accent()),
@@ -627,11 +640,12 @@ fn row_kind(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx) -> RowKind {
             let theme = app.theme.clone();
             let expanded = app.detail.expanded_runs.contains(&run);
             let stack = app.view_store().txn(txn).stack.clone();
-            let text = Text::from_line(&frame_run_line(&theme, &stack, run, expanded));
+            let open = app.keymap.key_label(Action::Activate);
+            let text = Text::from_line(&frame_run_line(&theme, &stack, run, (!expanded).then_some(open.as_str())));
             let indent = text.leading() + 2;
             RowKind::Text(text, indent, false)
         }
-        Some(DocRow::TimingBar | DocRow::Image { .. } | DocRow::ImageCont) | None => RowKind::Fixed,
+        Some(DocRow::TimingBar | DocRow::Image(_)) | None => RowKind::Fixed,
     }
 }
 
@@ -716,8 +730,9 @@ fn frame_line(theme: &Theme, f: &StackFrame) -> Line<'static> {
     ])
 }
 
-/// A run of framework frames: how many, from which packages, and whether Enter expands it.
-fn frame_run_line(theme: &Theme, stack: &[StackFrame], run: usize, expanded: bool) -> Line<'static> {
+/// A run of framework frames: how many, from which packages, and while they are folded the key
+/// that shows them (`folded`).
+fn frame_run_line(theme: &Theme, stack: &[StackFrame], run: usize, folded: Option<&str>) -> Line<'static> {
     let mut j = run;
     while j < stack.len() && is_framework(&stack[j].c) {
         j += 1;
@@ -735,12 +750,15 @@ fn frame_run_line(theme: &Theme, stack: &[StackFrame], run: usize, expanded: boo
     }
     let n = j.saturating_sub(run);
     Line::from(vec![
-        Span::styled(if expanded { "  ▾ " } else { "  ▸ " }, theme.faint()),
+        Span::styled(if folded.is_some() { "  ▸ " } else { "  ▾ " }, theme.faint()),
         Span::styled(
             format!("{n} framework frame{} ({})", if n == 1 { "" } else { "s" }, pkgs.join(", ")),
             theme.faint(),
         ),
-        Span::styled(if expanded { "" } else { "  Enter expands" }, theme.faint()),
+        Span::styled(
+            folded.filter(|key| !key.is_empty()).map(|key| format!("  {key} expands")).unwrap_or_default(),
+            theme.faint(),
+        ),
     ])
 }
 
@@ -890,13 +908,14 @@ fn overview_rows(app: &mut App, txn: TxnIdx, rows: &mut Vec<DocRow>, tokens: &mu
     for (place, token) in jwts(app, txn, &t) {
         let Some(jwt) = traffic_police_core::values::jwt(&token) else { continue };
         let now_ms = app.wall_now_ms();
+        let decodes = app.keymap.note(Action::Activate, "decodes");
         tokens.push((rows.len(), token));
         rows.push(label_row(
             &theme,
             "Token",
             vec![
                 Span::styled(jwt.summary(now_ms), theme.text()),
-                Span::styled(format!("  in {place} · Enter decodes"), theme.dim()),
+                Span::styled(format!("  in {place}{decodes}"), theme.dim()),
             ],
         ));
     }
@@ -1012,12 +1031,14 @@ fn overview_rows(app: &mut App, txn: TxnIdx, rows: &mut Vec<DocRow>, tokens: &mu
                     other => other.to_string(),
                 })
                 .collect();
+            let original = app.keymap.note(Action::Original, "in Response shows the original");
             rows.push(label_row(
                 &theme,
                 "Rule",
                 vec![
                     Span::styled(format!("✎ \"{}\" changed this response: ", names.join(", ")), theme.marker()),
-                    Span::styled(format!("{} · o in Response shows the original", changes.join(", ")), theme.text()),
+                    Span::styled(changes.join(", "), theme.text()),
+                    Span::styled(original, theme.dim()),
                 ],
             ));
         }
@@ -1054,46 +1075,11 @@ fn overview_rows(app: &mut App, txn: TxnIdx, rows: &mut Vec<DocRow>, tokens: &mu
     }
 }
 
-/// Draw `line` starting at `x`, skipping the first `skip` columns (horizontal scroll).
-pub fn draw_line(buf: &mut Buffer, x: u16, y: u16, width: u16, line: &Line<'_>, skip: u16, base: Style) {
-    let mut col: u16 = 0;
-    let mut out_x = x;
-    let end = x + width;
-    for span in &line.spans {
-        let style = base.patch(span.style);
-        for g in unicode_width_graphemes(&span.content) {
-            let w = unicode_width::UnicodeWidthStr::width(g) as u16;
-            if col + w <= skip {
-                col += w;
-                continue;
-            }
-            if out_x + w > end {
-                return;
-            }
-            if let Some(cell) = buf.cell_mut((out_x, y)) {
-                cell.set_symbol(g).set_style(style);
-            }
-            if w == 2
-                && let Some(cell) = buf.cell_mut((out_x + 1, y))
-            {
-                cell.set_symbol("").set_style(style);
-            }
-            out_x += w.max(1);
-            col += w;
-        }
-    }
-}
-
-fn unicode_width_graphemes(s: &str) -> impl Iterator<Item = &str> {
-    // good enough for headers and bodies: split by char (combining marks are rare here)
-    s.char_indices().map(move |(i, c)| &s[i..i + c.len_utf8()])
-}
-
-/// A row's text (all of it, however it wraps), for search, Enter and copy; `None` for rows that
-/// are not text (the timing bar, images).
+/// A row's text as it is drawn (all of it, however it wraps), for search and for finding what the
+/// row is; `None` for rows that are not text (the timing bar, images).
 pub fn row_text(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx) -> Option<String> {
     match doc.row(i)? {
-        DocRow::Line(l) | DocRow::Hanging(l, _) => Some(l.spans.iter().map(|s| s.content.as_ref()).collect()),
+        DocRow::Line(l) | DocRow::Hanging(l, _) => Some(Text::from_line(&l).text.into_owned()),
         DocRow::Body(bi) => {
             let dir = doc.body_dir?;
             let parsed = app.detail.parsed;
@@ -1103,39 +1089,48 @@ pub fn row_text(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx) -> Option<Strin
             RowKind::Text(text, ..) => Some(text.text.into_owned()),
             _ => None,
         },
-        DocRow::TimingBar | DocRow::Image { .. } | DocRow::ImageCont => None,
+        DocRow::TimingBar | DocRow::Image(_) => None,
     }
 }
 
-/// Draws the current tab into `area`; returns the cursor line's JSON path, for the box's border
-/// (drawn over the last row, it would hide what is there).
-pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Option<String> {
-    let txn = app.selected?;
+/// What the tab's box shows on its border.
+pub struct Drawn {
+    /// The cursor line's JSON path (drawn over the last row, it would hide what is there).
+    pub path: Option<String>,
+    /// The part of the tab that shows, for the scroll bar.
+    pub shown: Range<f64>,
+}
+
+/// Draws the current tab into `area`.
+pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Drawn {
+    let nothing = Drawn { path: None, shown: 0.0..1.0 };
+    let Some(txn) = app.selected else { return nothing };
     let theme = app.theme.clone();
     let focused = app.focus == Focus::Detail;
     app.detail_height = area.height as usize;
     app.detail_width = area.width as usize;
     let doc = build_doc(app);
     let len = doc.len();
-    if len == 0 {
-        return None;
-    }
     app.refresh_search(&doc);
-    let hits = app.search.matches.clone();
+    if len == 0 {
+        return nothing;
+    }
+    // borrowed until the end: a search can have hundreds of thousands
+    let hits = std::mem::take(&mut app.search.matches);
     let current_hit = app.search.current;
     app.detail.cursor = app.detail.cursor.min(len - 1);
     // the view within the rows as they are now, with the cursor's row on it
     let cursor = app.detail.cursor;
     let top = app.detail_top();
-    let top = app.with_detail_lines(&doc, txn, |l| {
+    let (top, shown) = app.with_detail_lines(&doc, txn, |l| {
         let top = l.clamp(top);
-        if cursor >= top.line && l.row_of(top, cursor) < l.view { top } else { l.show(top, cursor, 0) }
+        let top = if cursor >= top.line && l.row_of(top, cursor) < l.view { top } else { l.show(top, cursor, 0) };
+        (top, l.shown(top))
     });
     app.set_detail_top(top);
     let parsed = app.detail.parsed;
     let dir = doc.body_dir;
     let now = app.now();
-    let txn_clone = app.view_store().txn(txn).clone();
     let (width, view) = (area.width as usize, area.height as usize);
     let mut y = 0;
     let mut i = top.line;
@@ -1145,40 +1140,28 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Option<String> {
         let base = if selected { theme.selected() } else { Style::default() };
         let row = doc.row(i);
         let parts = match row {
-            Some(DocRow::TimingBar | DocRow::Image { .. } | DocRow::ImageCont) | None => Vec::new(),
+            Some(DocRow::TimingBar | DocRow::Image(_)) | None => Vec::new(),
             Some(_) => row_parts(app, &doc, i, txn, width, skip, view - y),
         };
         let rows = parts.len().max(1);
         for k in 0..rows.min(view - y) {
             let ry = area.y + (y + k) as u16;
-            let r = Rect { x: area.x, y: ry, width: area.width, height: 1 };
             if selected {
-                crate::ui::fill(buf, r, theme.selected());
+                crate::ui::row_ground(buf, area, ry, theme.selected());
             }
-            app.hits.add(r, Target::DetailLine(i));
+            app.hits.add(crate::ui::whole_row(area, ry), Target::DetailLine(i));
         }
         match row {
-            Some(DocRow::TimingBar) => draw_timing_bar(
-                &theme,
-                &txn_clone,
-                now,
-                buf,
-                Rect { x: area.x, y: area.y + y as u16, width: area.width, height: 1 },
-            ),
-            Some(DocRow::Image { rows }) => {
-                if let Some(dir) = dir {
-                    let img = app.body_view(txn, dir).and_then(|v| v.image().and_then(|i| i.image.clone()));
-                    if let Some(img) = img {
-                        let ry = area.y + y as u16;
-                        let avail = (area.y + area.height).saturating_sub(ry).min(rows);
-                        let r = Rect {
-                            x: area.x + 1,
-                            y: ry,
-                            width: area.width.saturating_sub(2).min(rows * 4),
-                            height: avail,
-                        };
-                        app.images.render(&img, r, buf);
-                    }
+            Some(DocRow::TimingBar) => {
+                let seg = app.view_store().txn(txn).segments(now);
+                draw_timing_bar(buf, Rect { y: area.y + y as u16, height: 1, ..area }, seg, &theme, base)
+            }
+            // fitted into its rows that show: also when the first ones are scrolled out
+            Some(DocRow::Image(k)) if k == 0 || y == 0 => {
+                if let Some(img) = dir.and_then(|d| app.body_view(txn, d)?.image()?.image.clone()) {
+                    let height = (IMAGE_ROWS - k).min((view - y) as u16);
+                    let r = Rect { y: area.y + y as u16, width: area.width.min(IMAGE_ROWS * 4), height, ..area };
+                    app.images.render(&img, r, buf, app.overlay.is_dialog());
                 }
             }
             _ => {}
@@ -1187,8 +1170,8 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Option<String> {
         let first = hits.partition_point(|m| m.row < i);
         for (k, (line, part)) in parts.iter().enumerate() {
             let ry = area.y + (y + k) as u16;
-            draw_line(buf, area.x, ry, area.width, line, 0, base);
-            let shown = line.width().saturating_sub(part.lead);
+            draw_line(buf, area.x, ry, area.width, line, base);
+            let shown = line_cols(line).saturating_sub(part.lead);
             for (h, m) in hits.iter().enumerate().skip(first).take_while(|(_, m)| m.row == i) {
                 let (from, to) = (m.start.max(part.col), m.end.min(part.col + shown));
                 if from >= to {
@@ -1206,48 +1189,23 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Option<String> {
         skip = 0;
         i += 1;
     }
+    app.search.matches = hits;
     // the JSON path of the cursor line
-    match (focused, doc.row(cursor), dir) {
+    let path = match (focused, doc.row(cursor), dir) {
         (true, Some(DocRow::Body(bi)), Some(dir)) => app.body_view(txn, dir).and_then(|v| v.path_at(bi, parsed)),
         _ => None,
-    }
+    };
+    Drawn { path, shown }
 }
 
-fn draw_timing_bar(theme: &Theme, t: &Transaction, now: u64, buf: &mut Buffer, area: Rect) {
-    let label_w = 18u16;
-    draw_line(buf, area.x, area.y, label_w, &Line::styled("Timing", theme.dim()), 0, Style::default());
-    let x0 = area.x + label_w;
-    let w = area.width.saturating_sub(label_w + 1);
-    if w < 4 {
-        return;
-    }
-    let seg = t.segments(now);
-    let total = seg.end.saturating_sub(seg.start).max(1) as f64;
-    let pos = |ts: u64| ((ts.saturating_sub(seg.start)) as f64 / total * f64::from(w)).round() as u16;
-    let sent = pos(seg.sent);
-    let fb = seg.first_byte.map(pos).unwrap_or(w);
-    for i in 0..w {
-        let color = if i < sent {
-            theme.send()
-        } else if i < fb {
-            theme.wait()
-        } else {
-            theme.recv()
-        };
-        if let Some(c) = buf.cell_mut((x0 + i, area.y)) {
-            c.set_symbol(if theme.mono() {
-                if i < sent {
-                    "▒"
-                } else if i < fb {
-                    "░"
-                } else {
-                    "█"
-                }
-            } else {
-                "█"
-            })
-            .set_style(Style::default().fg(color));
-        }
+/// The Overview's timing bar: the request's phases over the box's width, drawn as its bar in the
+/// Timeline is.
+fn draw_timing_bar(buf: &mut Buffer, r: Rect, seg: Segments, theme: &Theme, base: Style) {
+    let label = LABEL_W as u16;
+    draw_line(buf, r.x, r.y, label, &Line::styled("Timing", theme.dim()), base);
+    let bar = Rect { x: r.x + label, width: r.width.saturating_sub(label), ..r };
+    if bar.width >= 4 {
+        crate::ui::draw_bar(buf, bar, (seg.start, seg.end.max(seg.start + 1)), seg, theme, false);
     }
 }
 

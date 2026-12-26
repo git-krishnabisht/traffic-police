@@ -4,17 +4,21 @@ pub mod actions;
 pub mod app;
 pub mod bodycache;
 pub mod bodyview;
+pub mod cells;
 pub mod detail;
+mod dialog;
 pub mod diffview;
 pub mod explorer;
 pub mod graph;
 pub mod images;
+pub mod input;
 pub mod logdawg;
 pub mod palette;
 pub mod picker;
 pub mod ruleform;
 pub mod rules;
 mod screen;
+pub mod scroll;
 pub mod share;
 pub mod terminal;
 pub mod theme;
@@ -56,7 +60,7 @@ pub fn buffer_text(buf: &Buffer) -> String {
             if skip == 0 {
                 line.push_str(cell.symbol());
             }
-            skip = skip.max(unicode_width::UnicodeWidthStr::width(cell.symbol())).saturating_sub(1);
+            skip = skip.max(cells::cols(cell.symbol())).saturating_sub(1);
         }
         out.push_str(line.trim_end());
         out.push('\n');

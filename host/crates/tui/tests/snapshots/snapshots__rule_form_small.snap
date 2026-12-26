@@ -13,22 +13,22 @@ expression: "press(&mut app, SMALL, \"G\")"
 │ 8.0 KB/s                                                         ┊                     🮃         │
 │                                                                  00:00.000                       │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭─ Requests 26 ─ Connection ─ Thread ─ Rules ─ Logdawg ────────────────────────────── rule orders ─╮
-│   4.              header  (←→ another type)                                                      │
-│     op            remove  (←→ set, add, remove)                                                  │
+╭─ Rules 1 ─ Connection ─ Thread ─ Rules ─ Logdawg ────────────────────────────────── rule orders ─╮
+│     code          503                                                                            │
+│     reason        Unavailable                                                                    │
+│   4.              header                                                                         │
+│     op            remove                                                                         │
 │     header        ETag                                                                           │
-│   5.              body  (←→ another type)                                                        │
-│     from          file  (←→ text, a file in .traffic-police/, base64)                            │
+│   5.              body                                                                           │
+│     from          file                                                                           │
 │     file          fixtures/order.json                                                            │
 │     content type  application/json                                                               │
-│   6.              replace  (←→ another type)                                                     │
-│     find          pending                                                                        │
-│     with          paid                                                                           │
-│     as a regex    no (literal text)                                                              │
-│   + an action (Enter, or a)                                                                      │
-│                                                                                                  │
-│   try the match: list the captured requests it selects (Enter)                                   │
-│ the match selects 0 of the 26 captured requests (Enter on the last line lists them)              │
-│ Ctrl+s save · Esc leave · a add action · Del remove · K/J move · E $EDITOR                       │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
-                                                                         ⚠ studio inspector present
+│   6.              replace                                                                        ┃
+│     find          pending                                                                        ┃
+│     with          paid                                                                           ┃
+│     as a regex    [ ] no  (the text as it is)                                                    ┃
+│   + an action                                                                                    ┃
+│                                                                                                  ┃
+│   ▸ the captured requests the match selects                                                      ┃
+╰───────────────────────────────────────────── the match selects none of the 26 captured requests ─╯
+ ↑↓ move   Enter list them   Ctrl+s save   Esc leave   ? help            ⚠ studio inspector present

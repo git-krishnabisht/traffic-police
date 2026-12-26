@@ -1,4 +1,45 @@
-//! Styled text lines shared by all body viewers, and the limits on how many a body makes.
+//! Styled text lines shared by all body viewers, the characters a screen can show, and the limits
+//! on how many lines a body makes.
+
+use std::borrow::Cow;
+
+/// Text as a screen can show it: a tab is four spaces (stack traces start their lines with one),
+/// a carriage return goes, and another control character (an escape sequence an app logged or
+/// downloaded) is `�`, since a terminal would act on it. Line ends stay. Copies and saved files
+/// keep the text as it was.
+pub fn shown(text: &str) -> Cow<'_, str> {
+    clean(text, "\n")
+}
+
+/// [`shown`], on one line: a line end is a space.
+pub fn shown_line(text: &str) -> Cow<'_, str> {
+    clean(text, " ")
+}
+
+fn clean<'a>(text: &'a str, line_end: &str) -> Cow<'a, str> {
+    let unshown = |c: char| c.is_control() && !(c == '\n' && line_end == "\n");
+    if !may_have_controls(text.as_bytes()) || !text.contains(unshown) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        match c {
+            '\t' => out.push_str("    "),
+            '\r' => {}
+            '\n' => out.push_str(line_end),
+            c if c.is_control() => out.push('\u{fffd}'),
+            c => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Whether a byte in it can start a control character: one below the space, DEL, or the first of
+/// the two that make U+0080 to U+009F (and ©, é's neighbours: not certain, but rare). Blocks
+/// without a branch in them, so a line of megabytes costs little.
+fn may_have_controls(bytes: &[u8]) -> bool {
+    bytes.chunks(64).any(|b| b.iter().fold(false, |any, &c| any | (c < 0x20) | (c == 0x7f) | (c == 0xc2)))
+}
 
 /// Token kinds a viewer can color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,7 +62,8 @@ pub enum Tok {
     Error,
 }
 
-/// One line of text with styled byte ranges. Unstyled ranges render as [`Tok::Plain`].
+/// One line of text with styled byte ranges. Unstyled ranges render as [`Tok::Plain`]. Its text
+/// is [`shown_line`] of what it was made from, so what is measured, searched and drawn is the same.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StyledLine {
     pub text: String,
@@ -35,7 +77,11 @@ impl StyledLine {
     }
 
     pub fn plain(text: impl Into<String>) -> Self {
-        StyledLine { text: text.into(), spans: Vec::new() }
+        let mut text = text.into();
+        if let Cow::Owned(shown) = shown_line(&text) {
+            text = shown;
+        }
+        StyledLine { text, spans: Vec::new() }
     }
 
     pub fn styled(text: impl Into<String>, tok: Tok) -> Self {
@@ -46,9 +92,10 @@ impl StyledLine {
 
     pub fn push(&mut self, s: &str, tok: Tok) -> &mut Self {
         let start = self.text.len() as u32;
-        self.text.push_str(s);
-        if tok != Tok::Plain && !s.is_empty() {
-            self.spans.push((start, self.text.len() as u32, tok));
+        self.text.push_str(&shown_line(s));
+        let end = self.text.len() as u32;
+        if tok != Tok::Plain && end > start {
+            self.spans.push((start, end, tok));
         }
         self
     }
@@ -84,8 +131,8 @@ impl StyledLine {
     }
 }
 
-/// Split plain text into lines (handles `\r\n`), dropping a final empty line; within the
-/// default [`Budget`].
+/// Split plain text into lines (of `\r\n` too), dropping a final empty line; within the default
+/// [`Budget`].
 pub fn text_lines(s: &str) -> Vec<StyledLine> {
     text_lines_in(s, &mut Budget::default())
 }
@@ -94,12 +141,14 @@ pub fn text_lines(s: &str) -> Vec<StyledLine> {
 pub fn text_lines_in(s: &str, budget: &mut Budget) -> Vec<StyledLine> {
     let mut v = Vec::new();
     for l in s.split('\n') {
-        let l = l.strip_suffix('\r').unwrap_or(l);
-        if !budget.take(l.len()) {
+        // not made at all when it cannot fit; as shown it can be longer (tabs)
+        let line = (l.len() <= budget.room()).then(|| StyledLine::plain(l));
+        let Some(line) = line.filter(|l| budget.take(l.text.len())) else {
+            budget.spend();
             v.push(cut_line());
             return v;
-        }
-        v.push(StyledLine::plain(l));
+        };
+        v.push(line);
     }
     if v.last().is_some_and(|l| l.text.is_empty()) {
         v.pop();
@@ -173,6 +222,34 @@ pub fn cut_line() -> StyledLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an app sends or logs never acts on the terminal, wherever a line gets its text.
+    #[test]
+    fn a_screen_never_gets_a_control_character() {
+        assert_eq!(shown("plain"), "plain");
+        assert!(matches!(shown("a\nb © é"), Cow::Borrowed(_)), "nothing to change, nothing copied");
+        assert_eq!(shown("FATAL\n\tat a.B(C.kt:1)"), "FATAL\n    at a.B(C.kt:1)");
+        assert_eq!(shown("a\r\nb\u{1b}[32mgreen"), "a\nb\u{fffd}[32mgreen");
+        // DEL, and the one-character forms of ESC [ and ESC ] that some terminals take
+        assert_eq!(shown("\u{7f}\u{9b}2J\u{9d}0;t\u{9c}"), "\u{fffd}\u{fffd}2J\u{fffd}0;t\u{fffd}");
+        assert_eq!(shown_line("one\r\ntwo\tthree"), "one two    three");
+        // past the first block of bytes too
+        assert_eq!(shown(&format!("{}\u{7}", "x".repeat(200))), format!("{}\u{fffd}", "x".repeat(200)));
+
+        let mut l = StyledLine::plain("a\tb");
+        l.push("\u{1b}]52;c;eA==\u{7}", Tok::Str).push("\r", Tok::Num).push("c", Tok::Plain);
+        assert_eq!(l.text, "a    b\u{fffd}]52;c;eA==\u{fffd}c");
+        assert_eq!(l.pieces()[1], ("\u{fffd}]52;c;eA==\u{fffd}", Tok::Str), "styles stay on their text");
+        assert_eq!(l.pieces().len(), 3);
+        assert_eq!(StyledLine::styled("x\ny", Tok::Meta).text, "x y");
+        let lines = text_lines("a\r\n\tb\n\u{1b}c\n");
+        assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["a", "    b", "\u{fffd}c"]);
+        // tabs count as the spaces they become
+        let mut budget = Budget::new(10, 8);
+        assert_eq!(text_lines_in("\t\t\n\t", &mut budget).len(), 2);
+        let mut budget = Budget::new(10, 7);
+        assert_eq!(text_lines_in("\t\t", &mut budget), [cut_line()]);
+    }
 
     #[test]
     fn deep_lines_stop_at_the_indent_limit_and_say_how_deep() {

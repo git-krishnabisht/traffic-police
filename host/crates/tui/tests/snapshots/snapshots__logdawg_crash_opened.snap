@@ -26,19 +26,19 @@ expression: "press(&mut app, MEDIUM, \"4/<C-u>is:crash<Enter><Enter>\")"
 │ events                17 B  json      200          1.30 s          ▋      │ │                                                            │
 │ notifications        306 B  json      200          1.45 s          🮈▎     │ ╰────────────────────────────────────────────────────────────╯
 │ status?orderId=…     146 B  json      200          162 ms          ▕      │ ╭─ Overview ─ Response ─ Request ─ Call Stack ─ Logs ────────╮
-│ status?orderId=…     146 B  json      200          359 ms           ▏     │ │ Request           notifications                            │
-│ notifications                         detached     500 ms           🮇     │ │ Method            GET                                      │
-│ events                                detached     164 ms           ▕     │ │ Status            ···                                      │
-│ token                364 B  json      200          370 ms            ▕   ▐│ │ URL               http://localhost:8080/api/v1/            │
-│ sessions             290 B  json      200          1.78 s             ▊  ▐│ │                   notifications                            │
-│ notifications        306 B  json      200          1.38 s             ▋  ▐│ │ Request type      —                                        │
-│ events                17 B  json      200          1.60 s             ▐▎ ▐│ │ Response type     —                                        │
-│ products?catego…    1.0 KB  json      200          400 ms              ▏ ▐│ │ Response size     —                                        │
-│ notifications        306 B  json      200          1.58 s              ▋ ▐│ │ Token             JWT HS256 ·                              │
-│ items                149 B  json      200          2.54 s              🮊▍▐│ │                   expires 06:10:22.000 (in 59 min) ·       │
-│ notifications        306 B  json      200          1.64 s              ▕▋▐│ │                   sub user_1024 ·                          │
-│ events                17 B  json      200          1.31 s               🮉▐│ │                   iss https://auth.example.com  in request │
-│ checkout                              ···          1.26 s               ▐▐│ │                   header Authorization · Enter decodes     │
-│ notifications                         ···          500 ms               🮇 │ │ Initiating thread DefaultDispatcher-worker-1  id 58 ·      │
+│ status?orderId=…     146 B  json      200          359 ms           ▏     │ │ Request           notifications                            ┃
+│ notifications                         detached     500 ms           🮇     │ │ Method            GET                                      ┃
+│ events                                detached     164 ms           ▕     │ │ Status            ···                                      ┃
+│ token                364 B  json      200          370 ms            ▕    ┃ │ URL               http://localhost:8080/api/v1/            ┃
+│ sessions             290 B  json      200          1.78 s             ▊   ┃ │                   notifications                            ┃
+│ notifications        306 B  json      200          1.38 s             ▋   ┃ │ Request type      —                                        ┃
+│ events                17 B  json      200          1.60 s             ▐▎  ┃ │ Response type     —                                        ┃
+│ products?catego…    1.0 KB  json      200          400 ms              ▏  ┃ │ Response size     —                                        │
+│ notifications        306 B  json      200          1.58 s              ▋  ┃ │ Token             JWT HS256 ·                              │
+│ items                149 B  json      200          2.54 s              🮊▍ ┃ │                   expires 06:10:22.000 (in 59 min) ·       │
+│ notifications        306 B  json      200          1.64 s              ▕▋ ┃ │                   sub user_1024 ·                          │
+│ events                17 B  json      200          1.31 s               🮉 ┃ │                   iss https://auth.example.com  in request │
+│ checkout                              ···          1.26 s               ▐ ┃ │                   header Authorization · Enter decodes     │
+│ notifications                         ···          500 ms               🮇 ┃ │ Initiating thread DefaultDispatcher-worker-1  id 58 ·      │
 ╰───────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────────╯
- ←→ tabs   ↑↓ move   / search   nN next/previous   y copy   w save   Enter fold   p parsed/source   ? help       ⚠ studio inspector present
+ ←→ tabs   ↑↓ move   / search   y copy   Esc close   ? help                                                      ⚠ studio inspector present

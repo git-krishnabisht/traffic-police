@@ -12,7 +12,8 @@ use traffic_police_core::model::TxnIdx;
 
 use crate::actions::Action;
 use crate::app::{App, Overlay};
-use crate::detail::draw_line;
+use crate::cells::draw_line;
+use crate::dialog;
 use crate::theme::Theme;
 use crate::wrap::{self, Text, Top};
 
@@ -81,7 +82,8 @@ impl App {
         match self.diff_mark {
             None => {
                 self.diff_mark = Some(key);
-                self.flash("marked for diff (◆) · d on another request compares them");
+                let compares = self.keymap.note(Action::Diff, "on another request compares them");
+                self.flash(format!("marked for the diff (◆){compares}"));
             }
             Some(k) if k == key => {
                 self.diff_mark = None;
@@ -104,6 +106,8 @@ impl App {
         let doc = diff::diff(self.view_store(), a, b, false);
         self.diff = Some(DiffView { a, b, sets: false, doc, scroll: Top::default(), page: 10, width: 80 });
         self.overlay = Overlay::Diff;
+        // the mark's message is answered
+        self.message = None;
     }
 
     pub fn diff_key(&mut self, k: KeyEvent) {
@@ -174,14 +178,12 @@ impl App {
     }
 }
 
-/// The diff box, over most of the screen.
+/// The diff box: everything between the header and the key hints.
 pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) {
-    let Some(v) = &app.diff else { return };
-    let t = &app.theme;
-    // everything between the header and the key hints
+    let Some(mut v) = app.diff.take() else { return };
+    let (t, wrapping) = (app.theme.clone(), app.prefs.wrap);
     let r = Rect { y: area.y + 1, height: area.height.saturating_sub(2), ..area };
-    crate::ui::draw_box(buf, r, "diff", t);
-    let inner = Rect { x: r.x + 2, y: r.y + 1, width: r.width.saturating_sub(4), height: r.height.saturating_sub(2) };
+    let inner = dialog::open(app, buf, r, "Diff");
     let side = |label: &'static str, i: TxnIdx, style: Style| {
         let tx = app.view_store().txn(i);
         let status = tx.resp.as_ref().map_or_else(|| tx.status_text(), |r| r.status.to_string());
@@ -198,38 +200,42 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) {
         Line::from(vec![
             Span::styled("differs in ", t.dim()),
             Span::styled(v.doc.differing.join(", "), t.warn()),
-            Span::styled(if v.sets { "  · headers compared as sets" } else { "" }, t.faint()),
+            Span::styled(if v.sets { "  · headers compared as sets" } else { "" }, t.dim()),
         ])
     };
     let head = [side("A", v.a, t.error()), side("B", v.b, t.ok()), summary];
-    for (i, line) in head.iter().enumerate() {
-        draw_line(buf, inner.x, inner.y + i as u16, inner.width, line, 0, Style::default());
+    for (y, line) in (inner.y..).zip(&head) {
+        draw_line(buf, inner.x, y, inner.width, line, Style::default());
     }
     let body = Rect { y: inner.y + 4, height: inner.height.saturating_sub(4), ..inner };
-    let (rows, width, wrapping) = (body.height as usize, body.width as usize, app.prefs.wrap);
+    let (rows, width) = (usize::from(body.height), usize::from(body.width));
+    (v.page, v.width) = (rows, width);
+    let shown;
+    (v.scroll, shown) = v.with_lines(&t, wrapping, |l| {
+        let top = l.clamp(v.scroll);
+        (top, l.shown(top))
+    });
     // the rows from the top on: each line's rows, wrapped to the box (or cut at its edge)
     let mut y = 0;
     let (mut i, mut skip) = (v.scroll.line, v.scroll.part);
     let mut last = i;
     while y < rows && i < v.doc.lines.len() {
-        let (text, indent) = v.line(i, t);
+        let (text, indent) = v.line(i, &t);
         let parts = if wrapping { wrap::layout(&text.text, width, indent, false) } else { vec![text.window(0, width)] };
         for p in parts.iter().skip(skip).take(rows - y) {
-            draw_line(buf, body.x, body.y + y as u16, body.width, &text.part(p), 0, Style::default());
+            draw_line(buf, body.x, body.y + y as u16, body.width, &text.part(p), Style::default());
             y += 1;
         }
         (last, i, skip) = (i, i + 1, 0);
     }
     let total = v.doc.lines.len();
-    let pos = if v.scroll.line == 0 && i >= total && y <= rows {
-        format!(" {total} lines ")
+    let what = if shown == (0.0..1.0) {
+        format!("{total} lines")
     } else {
-        format!(" lines {}–{} of {total} ", v.scroll.line + 1, last + 1)
+        format!("lines {}–{} of {total}", v.scroll.line + 1, last + 1)
     };
-    let w = pos.chars().count() as u16;
-    let line = Line::from(Span::styled(pos, t.faint()));
-    draw_line(buf, (r.x + r.width).saturating_sub(w + 2), r.y + r.height - 1, w, &line, 0, Style::default());
-    if let Some(v) = &mut app.diff {
-        (v.page, v.width) = (rows, width);
-    }
+    dialog::note(buf, r, &t, what);
+    // beside the lines, below the two requests
+    crate::ui::scroll_bar(buf, Rect { y: body.y - 1, height: body.height + 2, ..r }, &t, true, shown);
+    app.diff = Some(v);
 }

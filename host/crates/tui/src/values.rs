@@ -5,7 +5,6 @@ use crossterm::event::KeyEvent;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
 use traffic_police_core::decode::doc::{StyledLine, Tok};
 use traffic_police_core::decode::hex;
 use traffic_police_core::model::TxnIdx;
@@ -13,7 +12,8 @@ use traffic_police_core::values;
 
 use crate::actions::Action;
 use crate::app::{App, Focus, Overlay};
-use crate::detail::draw_line;
+use crate::cells::{cols, draw_line};
+use crate::dialog;
 use crate::share::{Menu, MenuAction, MenuItem};
 use crate::wrap::{self, Top};
 
@@ -27,9 +27,16 @@ pub struct Decoded {
     /// The box's rows and width last time, for paging and wrapping.
     pub page: usize,
     pub width: usize,
+    /// The widest line's columns, measured once.
+    widest: usize,
 }
 
 impl Decoded {
+    pub fn new(title: String, lines: Vec<StyledLine>) -> Decoded {
+        let widest = lines.iter().map(|l| cols(&l.text)).max().unwrap_or(0);
+        Decoded { title, lines, scroll: Top::default(), page: 10, width: 60, widest }
+    }
+
     /// The rows line `i` takes at `width`: later rows start two columns past its indent.
     fn rows(&self, i: usize, width: usize) -> Vec<wrap::Part> {
         let text = &self.lines[i].text;
@@ -67,7 +74,7 @@ impl App {
     pub fn open_value_menu(&mut self, txn: TxnIdx) -> bool {
         let (title, value, filter) = if let Some((name, value)) = self.header_at_cursor(txn) {
             let filter = format!("header:\"{}={}\"", name.to_ascii_lowercase(), filter_part(&value));
-            (format!("header {name}"), value, filter)
+            (format!("Header {name}"), value, filter)
         } else if let Some(path) = self.path_at_cursor(txn) {
             let Some(json) = self.json_value(txn, &path) else { return false };
             // strings are decoded as their text; other values as JSON
@@ -80,7 +87,7 @@ impl App {
                 return false;
             }
             let filter = format!("body:\"{}\"", filter_part(&value));
-            (format!("value at {path}"), value, filter)
+            (format!("Value at {path}"), value, filter)
         } else {
             return false;
         };
@@ -99,7 +106,7 @@ impl App {
             items.push(MenuItem { key: 'u', label: "URL-decode".into(), action: MenuAction::DecodeUrl(value.clone()) });
         }
         items.push(MenuItem { key: 'f', label: format!("filter: {filter}"), action: MenuAction::FilterBy(filter) });
-        self.menu = Some(Menu { title, items, cursor: 0 });
+        self.menu = Some(Menu::new(title, items));
         self.overlay = Overlay::Menu;
         true
     }
@@ -171,7 +178,7 @@ impl App {
     }
 
     pub fn open_decoded(&mut self, title: String, lines: Vec<StyledLine>) {
-        self.decoded = Some(Decoded { title, lines, scroll: Top::default(), page: 10, width: 60 });
+        self.decoded = Some(Decoded::new(title, lines));
         self.overlay = Overlay::Decoded;
     }
 
@@ -210,46 +217,44 @@ impl App {
     }
 }
 
-/// The popup of a decoded value: as wide as its widest line (within the screen), long lines
+/// The box of a decoded value: as wide as its widest line (within the screen), long lines
 /// wrapped (`[ui] wrap`).
 pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) {
-    let wrapping = app.prefs.wrap;
-    let Some(d) = &mut app.decoded else { return };
-    let t = &app.theme;
-    let widest = d.lines.iter().map(|l| unicode_width::UnicodeWidthStr::width(l.text.as_str())).max().unwrap_or(0);
-    let w = (widest as u16 + 6).clamp(50, area.width.saturating_sub(8));
-    d.width = w.saturating_sub(4) as usize;
+    let Some(mut d) = app.decoded.take() else { return };
+    let (wrapping, t) = (app.prefs.wrap, app.theme.clone());
+    let most = usize::from(area.width.saturating_sub(8)).max(50);
+    d.width = d.widest.saturating_add(4).clamp(50, most) - 4;
     // as tall as its rows, within the screen
-    let most = area.height.saturating_sub(4);
+    let most = usize::from(area.height.saturating_sub(4));
     let mut total = 0usize;
     for i in 0..d.lines.len() {
         total += if wrapping { d.rows(i, d.width.max(1)).len() } else { 1 };
-        if total + 4 > usize::from(most) {
+        if total + 2 > most {
             break;
         }
     }
-    let h = (total as u16 + 4).min(most);
-    let r = crate::ui::centered(area, w, h);
-    crate::ui::draw_box(buf, r, &d.title, t);
-    let inner = Rect { x: r.x + 2, y: r.y + 1, width: r.width.saturating_sub(4), height: r.height.saturating_sub(3) };
-    let rows = inner.height as usize;
+    let r = dialog::centered(area, d.width as u16 + 4, (total + 2).min(most) as u16);
+    let inner = dialog::open(app, buf, r, &d.title);
+    let rows = usize::from(inner.height);
     d.page = rows;
-    d.scroll = d.with_lines(wrapping, |l| l.clamp(d.scroll));
+    let shown;
+    (d.scroll, shown) = d.with_lines(wrapping, |l| {
+        let top = l.clamp(d.scroll);
+        (top, l.shown(top))
+    });
     let (mut y, mut i, mut skip, mut last) = (0, d.scroll.line, d.scroll.part, d.scroll.line);
     while y < rows && i < d.lines.len() {
-        let text = crate::bodyview::text_of(&d.lines[i], Some(t));
+        let text = crate::bodyview::text_of(&d.lines[i], Some(&t));
         let parts = if wrapping { d.rows(i, d.width.max(1)) } else { vec![text.window(0, inner.width as usize)] };
         for p in parts.iter().skip(skip).take(rows - y) {
-            draw_line(buf, inner.x, inner.y + y as u16, inner.width, &text.part(p), 0, Style::default());
+            draw_line(buf, inner.x, inner.y + y as u16, inner.width, &text.part(p), Style::default());
             y += 1;
         }
         (last, i, skip) = (i, i + 1, 0);
     }
-    let more = if d.scroll.line > 0 || i < d.lines.len() {
-        format!("  ·  lines {}–{} of {}", d.scroll.line + 1, last + 1, d.lines.len())
-    } else {
-        String::new()
-    };
-    let foot = Line::from(Span::styled(format!("y copies · any other key closes{more}"), t.faint()));
-    draw_line(buf, inner.x, r.y + r.height - 2, inner.width, &foot, 0, Style::default());
+    if shown != (0.0..1.0) {
+        dialog::note(buf, r, &t, format!("lines {}–{} of {}", d.scroll.line + 1, last + 1, d.lines.len()));
+    }
+    crate::ui::scroll_bar(buf, r, &t, true, shown);
+    app.decoded = Some(d);
 }

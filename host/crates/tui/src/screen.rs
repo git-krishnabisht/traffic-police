@@ -1,6 +1,6 @@
 //! What a frame writes to the terminal (ARCHITECTURE.md §5.8).
 
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::queue;
@@ -9,15 +9,23 @@ use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Size};
 
-/// crossterm's backend, with two changes for frames that follow each other quickly.
+/// The room for a frame before it is written: one that repaints a large screen takes 13 to 40 KB.
+const FRAME: usize = 64 << 10;
+
+/// crossterm's backend, with three changes for frames that follow each other quickly.
 ///
 /// A frame that changes cells goes out as one synchronized update (mode 2026): a terminal that
 /// knows the mode shows the frame whole, never half-drawn, and the others ignore the two
 /// sequences. And a frame that changes nothing writes nothing: crossterm's backend resets the
 /// colors and hides the cursor again on every frame (25 bytes), which would wake the terminal
-/// at the frame rate while the picture stands still.
+/// at the frame rate while the picture stands still. And a frame is written in one piece, once it
+/// is complete: standard output passes on every KB by itself (up to 0.5.2 a box opening over the
+/// screen went out in 8 writes), and a terminal without mode 2026 may draw between any two.
+///
+/// What is still in the buffer when a [`Screen`] is dropped or forgotten is part of a frame that
+/// failed, and nothing else writes to the terminal in the middle of one.
 pub(crate) struct Screen<W: Write> {
-    inner: CrosstermBackend<W>,
+    inner: CrosstermBackend<BufWriter<W>>,
     /// In a synchronized update, which `flush` ends.
     updating: bool,
     /// What the terminal was last told about the cursor (`None`: not known).
@@ -27,7 +35,8 @@ pub(crate) struct Screen<W: Write> {
 
 impl<W: Write> Screen<W> {
     pub(crate) fn new(writer: W) -> Self {
-        Screen { inner: CrosstermBackend::new(writer), updating: false, cursor_shown: None, cursor_at: None }
+        let inner = CrosstermBackend::new(BufWriter::with_capacity(FRAME, writer));
+        Screen { inner, updating: false, cursor_shown: None, cursor_at: None }
     }
 
     fn begin(&mut self) -> io::Result<()> {
@@ -123,7 +132,7 @@ impl<W: Write> Backend for Screen<W> {
 // writing bytes, so the bytes are checked on the other systems.
 #[cfg(all(test, not(windows)))]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use ratatui::layout::Rect;
@@ -136,13 +145,14 @@ mod tests {
     const HIDE: &str = "\x1b[?25l";
     const SHOW: &str = "\x1b[?25h";
 
-    /// The bytes written, readable while the terminal owns the writer.
+    /// The bytes written, readable while the terminal owns the writer, and in how many writes.
     #[derive(Clone, Default)]
-    struct Written(Rc<RefCell<Vec<u8>>>);
+    struct Written(Rc<RefCell<Vec<u8>>>, Rc<Cell<usize>>);
 
     impl Write for Written {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.0.borrow_mut().extend_from_slice(buf);
+            self.1.set(self.1.get() + 1);
             Ok(buf.len())
         }
 
@@ -182,6 +192,25 @@ mod tests {
         let second = out.take();
         assert!(second.starts_with(BEGIN) && second.ends_with(END) && second.contains('p'), "{second:?}");
         assert!(!second.contains(HIDE), "the cursor is hidden already: {second:?}");
+    }
+
+    /// A frame of the largest screen there may be, in as many colors as it has cells.
+    #[test]
+    fn a_frame_is_written_in_one_piece() {
+        let out = Written::default();
+        let options = TerminalOptions { viewport: Viewport::Fixed(Rect::new(0, 0, 100, 25)) };
+        let mut term = Terminal::with_options(Screen::new(out.clone()), options).expect("terminal");
+        out.1.set(0);
+        term.draw(|f| {
+            for (i, cell) in f.buffer_mut().content.iter_mut().enumerate() {
+                cell.set_symbol("x").set_fg(ratatui::style::Color::Rgb(i as u8, (i >> 8) as u8, 0));
+            }
+        })
+        .unwrap();
+        assert_eq!(out.1.get(), 1);
+        let frame = out.take();
+        assert!(frame.len() > 30_000 && frame.len() < FRAME, "{} bytes", frame.len());
+        assert!(frame.starts_with(BEGIN) && frame.ends_with(END));
     }
 
     #[test]

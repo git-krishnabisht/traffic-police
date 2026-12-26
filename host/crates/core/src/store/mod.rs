@@ -110,6 +110,23 @@ impl SessionStore {
         SessionStore { ids, ..Self::default() }
     }
 
+    /// An empty store for the session to go on with once it is cleared: what is connected stays,
+    /// with what its app said of itself (the rules it runs, its warnings) and what the log's
+    /// reader learned (the app's uid, process names). The requests, the traffic, the marks and
+    /// the log's lines go.
+    pub fn restarted(&self) -> SessionStore {
+        let mut out = Self::with_source_ids(self.source_ids());
+        for s in self.sources.values().filter(|s| s.ended.is_none()) {
+            out.apply(SessionEvent::SourceUp(Box::new(s.clone())));
+        }
+        let live = |id: SourceId| out.sources.contains_key(&id);
+        let acks = self.rules_acks.iter().filter(|(id, _)| live(**id)).map(|(id, a)| (*id, a.clone())).collect();
+        let diagnostics = self.diagnostics.iter().filter(|d| live(d.source)).cloned().collect();
+        (out.rules_acks, out.diagnostics) = (acks, diagnostics);
+        out.logs = self.logs.emptied();
+        out
+    }
+
     /// The allocator backends use for source ids.
     pub fn source_ids(&self) -> SourceIds {
         self.ids.clone()
@@ -189,6 +206,11 @@ impl SessionStore {
     /// Captured bytes of a body.
     pub fn body_bytes(&self, meta: &BodyMeta) -> Bytes {
         meta.id.map(|id| self.bodies.bytes(id)).unwrap_or_default()
+    }
+
+    /// The first bytes of a body as captured, at most `max` of them.
+    pub fn body_start(&self, meta: &BodyMeta, max: u64) -> Bytes {
+        meta.id.map(|id| self.bodies.slice(id, 0, max)).unwrap_or_default()
     }
 
     /// A body's captured bytes to read later, off the UI task ([`BodyPieces`]).
@@ -670,6 +692,31 @@ mod tests {
             started,
             ended: None,
         }
+    }
+
+    /// `x` clears what was captured. The app is still connected, still runs its rules and still
+    /// has what it warned about; until 0.5.2 the Rules view then said they had not been sent.
+    #[test]
+    fn a_cleared_session_still_knows_what_is_connected() {
+        let mut s = SessionStore::new();
+        s.apply(SessionEvent::SourceUp(Box::new(source(1, 1_000, 1_000))));
+        s.apply(SessionEvent::SourceDown { source: 1, at: 2_000, reason: "the app exited".into() });
+        s.apply(SessionEvent::SourceUp(Box::new(source(2, 3_000, 3_000))));
+        for id in [1, 2] {
+            let ack = serde_json::from_value(serde_json::json!({ "id": 1, "version": "v", "active": id })).unwrap();
+            s.apply(SessionEvent::RulesAck { source: id, ack });
+            let (level, code) = ("warn".to_string(), format!("code_{id}"));
+            s.apply(SessionEvent::Diagnostic { source: id, at: 3_000, level, code, message: String::new() });
+        }
+        let key = TxnKey { source: 2, txn: 1 };
+        s.apply(SessionEvent::Completed { key, at: 4_000 });
+        let new = s.restarted();
+        assert!(new.is_empty() && new.markers().len() == 1);
+        assert_eq!(new.sources().map(|s| s.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(new.rules_ack().and_then(|a| a.active), Some(2));
+        assert_eq!(new.diagnostics().iter().map(|d| d.code.as_str()).collect::<Vec<_>>(), ["code_2"]);
+        // what the app sends next is taken as before
+        assert_eq!(new.source_ids().next(), s.source_ids().next() - 1, "ids go on");
     }
 
     /// A WebSocket's payloads are kept in the body store, under its budget: a busy socket spills

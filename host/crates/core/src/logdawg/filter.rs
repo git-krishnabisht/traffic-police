@@ -477,6 +477,22 @@ impl LogFilter {
         clock(&self.root)
     }
 
+    /// Whether the result depends on what a line's process is called (which the reader learns a
+    /// moment after the process's first line).
+    pub fn uses_names(&self, store: &LogStore, app_pids: &HashSet<u32>) -> bool {
+        let mine_by_name = store.uid().is_none() && app_pids.is_empty();
+        fn names(n: &Node, mine_by_name: bool) -> bool {
+            match n {
+                Node::Test { test: Test::Process(_) | Test::Line(_), .. } => true,
+                Node::Test { test: Test::Mine, .. } => mine_by_name,
+                Node::Test { .. } => false,
+                Node::Not(n) => names(n, mine_by_name),
+                Node::All(v) | Node::Any(v) => v.iter().any(|n| names(n, mine_by_name)),
+            }
+        }
+        names(&self.root, mine_by_name)
+    }
+
     pub fn matches(&self, line: &Line<'_>, store: &LogStore, cx: &Context<'_>) -> bool {
         fn eval(n: &Node, line: &Line<'_>, store: &LogStore, cx: &Context<'_>) -> bool {
             match n {

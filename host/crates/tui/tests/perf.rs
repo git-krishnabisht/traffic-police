@@ -303,6 +303,42 @@ fn frame_time_while_a_body_filter_is_typed() {
     Frames::new("typing body:\"items\", 50,000 searched", total, frames, worst).check();
 }
 
+/// A rule's match typed in the form, tried on 50,000 requests at every key, and the list it then
+/// filters. Up to 0.5.2 each request compiled the match's patterns again: seconds a key.
+#[test]
+#[ignore = "run in release: cargo test --release -p traffic-police-tui --test perf -- --ignored --nocapture"]
+fn typing_in_the_rule_form() {
+    use traffic_police_tui::ruleform::Row as Line;
+    let _alone = alone();
+    let (mut app, _session, _) = big_app();
+    let dir = std::env::temp_dir().join(format!("tp-perf-rules-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    app.rules_dir = Some(dir.clone());
+    render_keys(&mut app, 200, 50, &parse_keys("r").unwrap());
+    let form = app.form.as_mut().expect("the form, for the newest request");
+    form.cursor = form.rows().iter().position(|r| *r == Line::Path).unwrap();
+    let mut term = Terminal::new(TestBackend::new(common::LARGE.0, common::LARGE.1)).unwrap();
+    let (mut total, mut worst, mut frames) = (Duration::ZERO, Duration::ZERO, 0);
+    for k in parse_keys("l<Enter><C-u>/api/*/ord*/st*").unwrap() {
+        let t = Instant::now();
+        app.handle_key(k);
+        term.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let took = t.elapsed();
+        (total, worst, frames) = (total + took, worst.max(took), frames + 1);
+    }
+    let (n, of) = app.form.as_ref().unwrap().matches.clone().expect("the match runs here");
+    assert!(n > 5_000 && of > 50_000, "{n} of {of}");
+    let typing = Frames::new("typing a rule's match, 50,000 requests", total, frames, worst);
+    let t = Instant::now();
+    render_keys(&mut app, 200, 50, &parse_keys("<Enter>G<Enter>").unwrap());
+    let listed = t.elapsed();
+    assert_eq!(app.view_rows().matched(), n);
+    println!("{:<44} {listed:>8.2?}", "the list of what the match selects");
+    std::fs::remove_dir_all(&dir).unwrap();
+    typing.check();
+    assert!(listed < WORST_FRAME, "the list took {listed:?}");
+}
+
 /// A HAR of 50,000 requests written while the UI goes on, a new request every frame: the UI task
 /// only takes the snapshot. Up to 0.5.1 the UI task made the file: 0.6 to 3.4 s.
 #[test]
@@ -698,10 +734,59 @@ fn large_and_compressed_bodies() {
     }
 }
 
+/// Types a search into the open tab and draws until all of it is searched, each key and each
+/// frame timed as the UI task takes it.
+fn time_search(label: &str, app: &mut App, keys: &str) -> Frames {
+    let (start, mut worst, mut frames) = (Instant::now(), Duration::ZERO, 0);
+    let mut keys = parse_keys(keys).unwrap().into_iter();
+    loop {
+        let key = keys.next();
+        if key.is_none() && !app.search.unfinished() {
+            return Frames::new(label, start.elapsed(), frames, worst);
+        }
+        let t = Instant::now();
+        if let Some(key) = key {
+            app.handle_key(key);
+        }
+        draw_once(app);
+        worst = worst.max(t.elapsed());
+        frames += 1;
+    }
+}
+
+/// A search in a JSON body of a million lines, a frame for each key and until all of it is
+/// searched. Until 0.5.2 each key searched all of it at once.
+#[test]
+#[ignore = "run in release: cargo test --release -p traffic-police-tui --test perf -- --ignored --nocapture"]
+fn searching_in_a_large_body() {
+    let _alone = alone();
+    let mut app = common::app_at(2.0);
+    let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    let item = r#"{"id":12345,"name":"Ada Lovelace","tags":["a","b"],"ok":true},"#;
+    let body = Bytes::from(format!("[{}{{}}]", item.repeat(10 << 20 >> 6)));
+    let txn = add_response(&mut app, 97_000, headers, body);
+    render_text(&mut app, 200, 50);
+    app.select_txn(txn);
+    app.detail_open = true;
+    app.focus = Focus::Detail;
+    app.detail.tab = Tab::Response;
+    render_text(&mut app, 200, 50);
+    let lines = app.body_view(txn, BodyDir::Response).expect("built").len(true);
+    assert!(lines >= 1_000_000, "{lines}");
+    let typed = time_search("a search typed in 1,000,000 lines of JSON", &mut app, "/lovelace<Enter>");
+    // one a value, in the lines the view has of it
+    assert!(app.search.matches.len() > 100_000, "{}", app.search.matches.len());
+    let steps = time_search("  its matches stepped through", &mut app, &"nnnN".repeat(10));
+    let many = time_search("  a letter most lines have", &mut app, &format!("/{}a", "<BS>".repeat(8)));
+    let open = time_frames("  frames with all of its matches", &mut app, 50, |_, _| {});
+    [typed, steps, many, open].iter().for_each(Frames::check);
+}
+
 /// A busy WebSocket: 200,000 messages, then a new one every frame, with the Response tab of its
 /// handshake open, where the messages are listed (and the list's Size column adds up what it
-/// received). Up to 0.5.1 every message's row was made for every frame, and the Size cell added
-/// up every message.
+/// received), and with a search in them. Up to 0.5.1 every message's row was made for every
+/// frame, and the Size cell added up every message; until 0.5.2 a search went through every
+/// message for every frame.
 #[test]
 #[ignore = "run in release: cargo test --release -p traffic-police-tui --test perf -- --ignored --nocapture"]
 fn a_busy_websocket() {
@@ -748,11 +833,15 @@ fn a_busy_websocket() {
     app.focus = Focus::Detail;
     app.detail.tab = Tab::Response;
     let mut i = MESSAGES;
-    let frames = time_frames("  its messages open, a new one every frame", &mut app, 200, |app, _| {
+    let mut another = |app: &mut App, _| {
         app.ingest(message(i));
         app.now_override = Some(app.store.latest());
         i += 1;
-    });
+    };
+    let frames = time_frames("  its messages open, a new one every frame", &mut app, 200, &mut another);
+    let typed = time_search("  a search typed in them", &mut app, "/delivered<Enter>");
+    let searched = time_frames("  a new one every frame, with the search", &mut app, 200, &mut another);
     assert_eq!(app.view_store().txn(txn).ws.len() as u64, i);
-    frames.check();
+    assert_eq!(app.search.matches.len() as u64, i, "each message has it once");
+    [frames, typed, searched].iter().for_each(Frames::check);
 }
