@@ -93,6 +93,9 @@ jobs:
           - api: 27
             target: default
     runs-on: ubuntu-latest
+    # `adb install` hung on API 29 in four nights of 2026-11-16 to 12-15, and each held a runner for
+    # the default 6 hours; the script below limits it too
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: Enable KVM
@@ -130,7 +133,11 @@ jobs:
           ram-size: 4096M
           disable-animations: true
           working-directory: host
-          # the library's device tests (am instrument exits 0 either way: its report says), then
+          # First until the device is ready: the runner goes on as soon as sys.boot_completed is set,
+          # and in all four nights that an install hung (API 29), it had begun before the emulator
+          # itself called the boot completed. That is also when the emulator sets logcat's buffer to
+          # 2 MB, so ours is set after it. An install gets 2 minutes, and three tries.
+          # Then the library's device tests (am instrument exits 0 either way: its report says), then
           # the end-to-end tests one at a time, since both drive the same emulator. A failure in
           # the first does not skip the second (until 2026-10-09 it did): the last line fails the
           # job for it. Each line runs on its own, so the marks are files. After a failed
@@ -139,11 +146,10 @@ jobs:
           # coming back from a reconnect, so it is waited for first. logcat keeps 16 MB, so the attach
           # test's lines are still there when a later test fails.
           script: |
+            timeout 120 adb shell 'until cmd package path android > /dev/null 2>&1; do sleep 1; done; sleep 5' || true
+            for apk in capture/build/outputs/apk/androidTest/debug/capture-debug-androidTest.apk sample-app/build/outputs/apk/debug/sample-app-debug.apk sample-app/build/outputs/apk/plain/sample-app-plain.apk; do ok=; for try in 1 2 3; do if timeout 120 adb install -r -t "../android/$apk"; then ok=1; break; fi; echo "::warning::adb install failed or hung (try $try): $apk"; timeout 60 adb wait-for-device; done; [ -n "$ok" ] || exit 1; done
             adb logcat -G 16M || true
-            adb install -r -t ../android/capture/build/outputs/apk/androidTest/debug/capture-debug-androidTest.apk
             adb shell am instrument -w io.trafficpolice.test/androidx.test.runner.AndroidJUnitRunner > instrumented.txt; cat instrumented.txt; grep -q "^OK (" instrumented.txt || touch instrumented.failed
-            adb install -r ../android/sample-app/build/outputs/apk/debug/sample-app-debug.apk
-            adb install -r ../android/sample-app/build/outputs/apk/plain/sample-app-plain.apk
             TP_E2E_SERIAL=emulator-5554 cargo test --locked -p traffic-police-backends --test device_e2e -- --ignored --nocapture --test-threads=1 || touch e2e.failed
             if [ -e e2e.failed ]; then mkdir -p device-logs; adb devices -l > device-logs/devices.txt 2>&1; timeout 120 adb -s emulator-5554 wait-for-device; adb -s emulator-5554 logcat -d -b all -v threadtime > device-logs/logcat.txt 2>&1; adb -s emulator-5554 shell su 0 dmesg > device-logs/dmesg.txt 2>&1; adb -s emulator-5554 shell su 0 sh -c 'ls -l /data/tombstones; for t in /data/tombstones/tombstone_*; do echo "== $t"; head -n 200 "$t"; done' > device-logs/tombstones.txt 2>&1; adb -s emulator-5554 shell getprop > device-logs/getprop.txt 2>&1; cp "/tmp/adb.$(id -u).log" device-logs/adb-server.log 2>/dev/null; true; fi
             if [ -e instrumented.failed ]; then echo "::error::the library's device tests failed (their report is above)"; fi; if [ -e e2e.failed ]; then echo "::error::the end-to-end tests failed (their report is above; the device's logs are in the device-logs artifact)"; fi; if [ -e instrumented.failed ] || [ -e e2e.failed ]; then exit 1; fi
