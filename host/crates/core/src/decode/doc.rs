@@ -2,23 +2,25 @@
 //! on how many lines a body makes.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 /// Text as a screen can show it: a tab is four spaces (stack traces start their lines with one),
 /// a carriage return goes, and another control character (an escape sequence an app logged or
 /// downloaded) is `�`, since a terminal would act on it. Line ends stay. Copies and saved files
 /// keep the text as it was.
 pub fn shown(text: &str) -> Cow<'_, str> {
-    clean(text, "\n")
+    if may_have_controls(text.as_bytes()) { clean(text, "\n") } else { Cow::Borrowed(text) }
 }
 
 /// [`shown`], on one line: a line end is a space.
+#[inline]
 pub fn shown_line(text: &str) -> Cow<'_, str> {
-    clean(text, " ")
+    if may_have_controls(text.as_bytes()) { clean(text, " ") } else { Cow::Borrowed(text) }
 }
 
 fn clean<'a>(text: &'a str, line_end: &str) -> Cow<'a, str> {
     let unshown = |c: char| c.is_control() && !(c == '\n' && line_end == "\n");
-    if !may_have_controls(text.as_bytes()) || !text.contains(unshown) {
+    if !text.contains(unshown) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 16);
@@ -36,9 +38,13 @@ fn clean<'a>(text: &'a str, line_end: &str) -> Cow<'a, str> {
 
 /// Whether a byte in it can start a control character: one below the space, DEL, or the first of
 /// the two that make U+0080 to U+009F (and ©, é's neighbours: not certain, but rare). Blocks
-/// without a branch in them, so a line of megabytes costs little.
+/// without a branch in them, so a line of megabytes costs little; and nothing to set up for the few
+/// bytes that most pieces of a line are.
+#[inline]
 fn may_have_controls(bytes: &[u8]) -> bool {
-    bytes.chunks(64).any(|b| b.iter().fold(false, |any, &c| any | (c < 0x20) | (c == 0x7f) | (c == 0xc2)))
+    let starts_one = |c: u8| (c < 0x20) | (c == 0x7f) | (c == 0xc2);
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    rest.iter().any(|&c| starts_one(c)) || blocks.iter().any(|b| b.iter().fold(false, |any, &c| any | starts_one(c)))
 }
 
 /// Token kinds a viewer can color.
@@ -90,6 +96,7 @@ impl StyledLine {
         l
     }
 
+    #[inline]
     pub fn push(&mut self, s: &str, tok: Tok) -> &mut Self {
         let start = self.text.len() as u32;
         self.text.push_str(&shown_line(s));
@@ -103,13 +110,18 @@ impl StyledLine {
     /// Two spaces a level of nesting, up to [`MAX_INDENT`] levels: a deeper line goes no further
     /// and says its depth there (`40› `).
     pub fn indent(&mut self, depth: usize) -> &mut Self {
+        self.text.reserve(2 * depth.min(MAX_INDENT) + 24);
         if depth <= MAX_INDENT {
-            self.text.extend(std::iter::repeat_n(' ', 2 * depth));
+            self.text.push_str(&SPACES[..2 * depth]);
             return self;
         }
-        let mark = format!("{depth}› ");
-        self.text.extend(std::iter::repeat_n(' ', (2 * MAX_INDENT).saturating_sub(mark.chars().count())));
-        self.push(&mark, Tok::Meta)
+        // the digits, `›` and a space
+        let mark = depth.ilog10() as usize + 3;
+        self.text.push_str(&SPACES[..SPACES.len().saturating_sub(mark)]);
+        let start = self.text.len() as u32;
+        let _ = write!(self.text, "{depth}› ");
+        self.spans.push((start, self.text.len() as u32, Tok::Meta));
+        self
     }
 
     /// The pieces of this line with their token kinds, gaps filled with [`Tok::Plain`].
@@ -159,6 +171,13 @@ pub fn text_lines_in(s: &str, budget: &mut Budget) -> Vec<StyledLine> {
 /// Nesting shown as indentation, at most: two columns a level, so 64 columns. Up to 0.5.1 every
 /// level indented further, and 255 KB of `<a>` (85,000 levels) made 7 GB of spaces.
 pub const MAX_INDENT: usize = 32;
+
+/// The indentation of a line that deep. (Until 2026-12-26 a line got its spaces one at a time,
+/// which took more of the time of a nested body than anything else.)
+const SPACES: &str = match std::str::from_utf8(&[b' '; 2 * MAX_INDENT]) {
+    Ok(spaces) => spaces,
+    Err(_) => unreachable!(),
+};
 /// The most lines a formatter makes of one body.
 pub const MAX_LINES: usize = 1_000_000;
 /// The most text a formatter makes of one body, its lines added up (in bytes).
