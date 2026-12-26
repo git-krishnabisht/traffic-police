@@ -34,6 +34,11 @@ public final class OkHttpHooks {
         return Collections.unmodifiableList(out);
     }
 
+    /** A socket whose handshake is about to start ({@code RealWebSocket.connect}): captured from here on. */
+    public static void webSocketConnecting(WebSocket socket) {
+        WebSockets.connecting(socket);
+    }
+
     /** What {@code OkHttpClient.newWebSocket} returned, wrapped so its messages are captured. */
     public static WebSocket newWebSocket(WebSocket original) {
         return WebSockets.hooked(original);

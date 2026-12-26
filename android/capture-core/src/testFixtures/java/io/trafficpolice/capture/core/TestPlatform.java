@@ -14,6 +14,8 @@ public final class TestPlatform implements Platform {
     public final boolean frozen;
     public volatile long[] traffic;
     private final long start = System.nanoTime();
+    private volatile Thread failingThread;
+    private int readingsLeft;
 
     public TestPlatform(boolean frozen) {
         this.frozen = frozen;
@@ -23,8 +25,26 @@ public final class TestPlatform implements Platform {
         clock.addAndGet(ms * 1_000_000L);
     }
 
+    /**
+     * Memory runs out at the {@code n}th reading of the clock on this thread from now on, once:
+     * capture reads it before each thing it records. 0 takes that back.
+     */
+    public void failReading(int n) {
+        readingsLeft = n;
+        failingThread = n == 0 ? null : Thread.currentThread();
+    }
+
+    /** Whether {@link #failReading}'s reading came. */
+    public boolean failed() {
+        return failingThread == null;
+    }
+
     @Override
     public long nanoTime() {
+        if (Thread.currentThread() == failingThread && --readingsLeft == 0) {
+            failingThread = null;
+            throw new OutOfMemoryError("simulated");
+        }
         return frozen ? clock.get() : BASE_TS + (System.nanoTime() - start);
     }
 
@@ -70,6 +90,11 @@ public final class TestPlatform implements Platform {
             current.stop();
         }
         return CaptureRuntime.start(platform, o);
+    }
+
+    /** Rules (a JSON array of wire-form rules) as a connected host's, without one. */
+    public static void rules(CaptureRuntime rt, String array) {
+        rt.setRules(new Object(), RuleSet.compile(JsonParser.parseObject("{\"version\":\"v\",\"rules\":" + array + "}")));
     }
 
     /** Waits until the writer thread has taken everything queued so far. */

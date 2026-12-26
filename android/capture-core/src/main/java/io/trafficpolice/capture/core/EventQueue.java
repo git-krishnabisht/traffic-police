@@ -2,7 +2,6 @@ package io.trafficpolice.capture.core;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 
@@ -15,7 +14,7 @@ import java.util.List;
 final class EventQueue {
     private static final int MAX_DROPPED_TXNS = 100;
 
-    private final ArrayDeque<Event> queue = new ArrayDeque<>();
+    private ArrayDeque<Event> queue = new ArrayDeque<>();
     private final long maxBytes;
     private long bytes;
     private boolean woken;
@@ -46,19 +45,33 @@ final class EventQueue {
         while (bytes > maxBytes && queue.size() > 1) {
             Event old = queue.pollFirst();
             bytes -= old.queued;
-            droppedEvents++;
-            droppedBytes += old.queued;
-            if (old.txn != 0 && !droppedTxns.contains(old.txn)) {
-                if (droppedTxns.size() < MAX_DROPPED_TXNS) {
-                    droppedTxns.add(old.txn);
-                } else {
-                    droppedTxnsTruncated = true;
-                }
-            }
+            lost(old);
         }
         if (idle) {
             idle = false;
             notifyAll();
+        }
+    }
+
+    /**
+     * Counts an event that will not reach the host: dropped here, or one the writer took and could
+     * not encode (out of memory).
+     */
+    synchronized void lost(Event e) {
+        droppedEvents++;
+        droppedBytes += e.queued;
+        if (e.txn != 0) {
+            lostTxn(e.txn);
+        }
+    }
+
+    private void lostTxn(long txn) {
+        if (!droppedTxns.contains(txn)) {
+            if (droppedTxns.size() < MAX_DROPPED_TXNS) {
+                droppedTxns.add(txn);
+            } else {
+                droppedTxnsTruncated = true;
+            }
         }
     }
 
@@ -78,12 +91,13 @@ final class EventQueue {
     }
 
     /**
-     * Moves every queued event to {@code out}, in order, and the bodies whose gathered bytes are
-     * due to {@code due}. With no event queued, waits for one, for {@link #wake()}, or until the
-     * gathered bytes are due; with none gathered, as long as it takes: an idle app's writer does
-     * not wake up at all.
+     * Takes every queued event, in order, and leaves {@code empty} to collect the next ones: app
+     * threads, which need the lock to record, wait for no copying (until 0.5.2 each event was moved
+     * to the writer's list under it). The bodies whose gathered bytes are due go to {@code due}.
+     * With no event queued, waits for one, for {@link #wake()}, or until the gathered bytes are
+     * due; with none gathered, as long as it takes: an idle app's writer does not wake up at all.
      */
-    synchronized void drainTo(List<Event> out, List<Txn.Body> due) throws InterruptedException {
+    synchronized ArrayDeque<Event> take(ArrayDeque<Event> empty, List<Txn.Body> due) throws InterruptedException {
         if (queue.isEmpty() && !woken) {
             long millis = 0; // no timeout
             if (!gathering.isEmpty()) {
@@ -103,11 +117,10 @@ final class EventQueue {
             due.addAll(gathering);
             gathering.clear();
         }
-        Event e;
-        while ((e = queue.pollFirst()) != null) {
-            bytes -= e.queued;
-            out.add(e);
-        }
+        ArrayDeque<Event> taken = queue;
+        queue = empty;
+        bytes = 0;
+        return taken;
     }
 
     synchronized boolean isEmpty() {
@@ -119,7 +132,7 @@ final class EventQueue {
         return bytes;
     }
 
-    /** Makes a waiting {@link #drainTo} return so the writer can run its tasks. */
+    /** Makes a waiting {@link #take} return so the writer can run its tasks. */
     synchronized void wake() {
         woken = true;
         notifyAll();
@@ -132,8 +145,8 @@ final class EventQueue {
         }
         long[] txns = new long[droppedTxns.size()];
         int i = 0;
-        for (Iterator<Long> it = droppedTxns.iterator(); it.hasNext(); ) {
-            txns[i++] = it.next();
+        for (long txn : droppedTxns) {
+            txns[i++] = txn;
         }
         Event.Dropped d = new Event.Dropped(now, droppedEvents, droppedBytes, txns, droppedTxnsTruncated);
         droppedEvents = 0;
@@ -141,5 +154,15 @@ final class EventQueue {
         droppedTxns.clear();
         droppedTxnsTruncated = false;
         return d;
+    }
+
+    /** The writer could not send {@code d}: its losses go with the next one. */
+    synchronized void notReported(Event.Dropped d) {
+        droppedEvents += d.events;
+        droppedBytes += d.bytes;
+        droppedTxnsTruncated |= d.txnsTruncated;
+        for (long txn : d.txns) {
+            lostTxn(txn);
+        }
     }
 }

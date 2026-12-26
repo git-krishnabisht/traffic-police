@@ -68,23 +68,30 @@ abstract class Event {
     }
 
     /**
-     * A failure and its causes (the five that are sent at most), each with its message and its
-     * trace, which is not resolved here (that is the costly part) and so counts a fixed share.
+     * The class and the message of a failure and of its causes, five at most. The exception may be
+     * of the app's own class, whose methods can throw: what they do not tell is null, and the rest
+     * is told. (Until 0.5.2 the messages were read as the event was encoded, and one that threw
+     * cost the event: the request never ended.)
      */
-    static int errorSize(Throwable error) {
+    static String[] describe(Throwable error) {
+        String[] out = new String[10];
         int n = 0;
-        Throwable t = error;
-        for (int i = 0; t != null && i < 5; i++) {
-            n += 256;
+        for (Throwable t = error; t != null && n < out.length; n += 2) {
+            out[n] = t.getClass().getName();
             try {
-                n += stringSize(t.getMessage());
-                t = t.getCause();
+                out[n + 1] = t.getMessage();
             } catch (Throwable ignored) {
-                // the app's own exception class; the message is read again when it is encoded
-                t = null;
+                // it stays null
             }
+            Throwable cause = null;
+            try {
+                cause = t.getCause();
+            } catch (Throwable ignored) {
+                // none that can be told
+            }
+            t = cause == error ? null : cause;
         }
-        return n;
+        return java.util.Arrays.copyOf(out, n);
     }
 
     static String dirName(int dir) {
@@ -225,32 +232,38 @@ abstract class Event {
         }
     }
 
-    /** A body chunk (frame type 2). */
+    /**
+     * A body chunk (frame type 2), made as the frame it becomes: the app's bytes are copied once,
+     * into it, and the writer puts the header before them (until 0.5.2 it made the frame, a second
+     * copy of every body, and OkHttp's bodies were copied a third time).
+     */
     static final class Chunk extends Event {
         final int dir;
         final long offset;
-        final byte[] data;
+        private final byte[] frame;
 
-        Chunk(long ts, long txn, int dir, long offset, byte[] data) {
+        /** {@code frame} is {@link Frames#body(int)} with the bytes in it. */
+        Chunk(long ts, long txn, int dir, long offset, byte[] frame) {
             super(ts, txn);
             this.dir = dir;
             this.offset = offset;
-            this.data = data;
+            this.frame = frame;
         }
 
         @Override
         int size() {
-            return 64 + data.length;
+            return 64 + frame.length;
         }
 
         @Override
         int bodyBytes() {
-            return data.length;
+            return frame.length - Frames.BODY_AT;
         }
 
         @Override
         byte[] encode(long seq) {
-            return Frames.body(seq, txn, dir, ts, offset, data, 0, data.length);
+            Frames.bodyHeader(frame, seq, txn, dir, ts, offset);
+            return frame;
         }
     }
 
@@ -396,7 +409,8 @@ abstract class Event {
         final String phase;
         final boolean canceled;
         final boolean simulated;
-        final Throwable error;
+        /** {@link #describe}: the exception itself is not kept, nor what it holds. */
+        final String[] error;
         final ConnInfo conn;
         final String[] trailers;
         final Txn.GrpcStatus grpc;
@@ -407,7 +421,7 @@ abstract class Event {
             this.phase = phase;
             this.canceled = canceled;
             this.simulated = simulated;
-            this.error = error;
+            this.error = describe(error);
             this.conn = conn;
             this.trailers = trailers;
             this.grpc = grpc;
@@ -415,18 +429,17 @@ abstract class Event {
 
         @Override
         int size() {
-            return 128 + errorSize(error) + stringsSize(trailers) + (grpc == null ? 0 : 64 + stringSize(grpc.message));
+            return 128 + stringsSize(error) + stringsSize(trailers) + (grpc == null ? 0 : 64 + stringSize(grpc.message));
         }
 
         @Override
         byte[] encode(long seq) {
             Json j = start("fail", seq);
             j.kv("phase", phase).kv("canceled", canceled).kv("simulated", simulated);
-            j.key("error").obj().kv("class", error.getClass().getName()).kv("message", error.getMessage());
+            j.key("error").obj().kv("class", error[0]).kv("message", error[1]);
             j.key("causes").arr();
-            Throwable c = error.getCause();
-            for (int i = 0; c != null && c != error && i < 4; i++, c = c.getCause()) {
-                j.obj().kv("class", c.getClass().getName()).kv("message", c.getMessage()).endObj();
+            for (int i = 2; i < error.length; i += 2) {
+                j.obj().kv("class", error[i]).kv("message", error[i + 1]).endObj();
             }
             j.endArr().endObj();
             if (conn != null) {

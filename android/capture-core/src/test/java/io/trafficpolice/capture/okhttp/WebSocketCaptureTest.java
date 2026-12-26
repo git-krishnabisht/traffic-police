@@ -9,12 +9,17 @@ import static org.junit.Assert.assertTrue;
 import io.trafficpolice.capture.core.CaptureRuntime;
 import io.trafficpolice.capture.core.TestHost;
 import io.trafficpolice.capture.core.TestPlatform;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import okhttp3.Callback;
+import okhttp3.Dispatcher;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -29,8 +34,9 @@ import org.junit.Test;
 
 /**
  * WebSockets (PROTOCOL.md §7.1 {@code ws}): the handshake and every message, in library mode
- * ({@code TrafficPolice.newWebSocket}) and attach mode (the {@code newWebSocket} exit hook), on
- * every OkHttp version in the build's matrix.
+ * ({@code TrafficPolice.newWebSocket}) and attach mode (the hooks at the start of
+ * {@code RealWebSocket.connect} and at the exit of {@code newWebSocket}), on every OkHttp version
+ * in the build's matrix.
  */
 public final class WebSocketCaptureTest {
     private final TestPlatform platform = new TestPlatform(false);
@@ -68,11 +74,11 @@ public final class WebSocketCaptureTest {
                 webSocket.close(1000, "bye");
             }
         };
-        // The handshake's answer comes after 250 ms, as a server's would over a network. In attach
-        // mode the hook swaps the socket's listener when newWebSocket returns, after OkHttp has
-        // started the handshake: a server in this JVM answered within a millisecond, and on a busy
-        // CI runner that once beat the hook (ARCHITECTURE.md §4.2). OkHttp 3.9's server delays an
-        // HTTP/1 answer by its body delay, later ones by the headers delay.
+        // The handshake's answer comes after 250 ms, as a server's would over a network: the exit
+        // hook alone, which attachModeWrapsTheSocketNewWebSocketReturned tests, swaps the socket's
+        // listener after OkHttp has started the handshake, and a server in this JVM answered
+        // within a millisecond and once beat it on a busy CI runner. OkHttp 3.9's server delays
+        // an HTTP/1 answer by its body delay, later ones by the headers delay.
         server.enqueue(new MockResponse()
                 .setHeadersDelay(250, TimeUnit.MILLISECONDS)
                 .setBodyDelay(250, TimeUnit.MILLISECONDS)
@@ -172,6 +178,123 @@ public final class WebSocketCaptureTest {
         // what the exit hook of OkHttpClient.newWebSocket does with the socket it returns
         WebSocket ws = com.example.app.SocketCaller.attached(client, request(), app);
         checkSocket(ws, app);
+    }
+
+    /**
+     * The worst case of a fast server: the socket has opened, talked and closed before
+     * {@code newWebSocket} returns, as its client runs calls on the caller's thread. The hook at
+     * the start of {@code RealWebSocket.connect} comes before any of it; until 0.5.2 there was
+     * only the one at {@code newWebSocket}'s exit, and nothing of such a socket was captured.
+     */
+    @Test
+    public void attachModeCapturesASocketThatIsDoneBeforeNewWebSocketReturns() throws Exception {
+        serveEcho();
+        App app = new App();
+        OkHttpClient inline = client.newBuilder().dispatcher(new Dispatcher(new AbstractExecutorService() {
+            @Override
+            public void execute(Runnable call) {
+                // where the agent's hook is: connect() has been called, the handshake not begun
+                OkHttpHooks.webSocketConnecting(socketOf(call));
+                call.run();
+            }
+
+            @Override
+            public void shutdown() {}
+
+            @Override
+            public List<Runnable> shutdownNow() {
+                return Collections.emptyList();
+            }
+
+            @Override
+            public boolean isShutdown() {
+                return false;
+            }
+
+            @Override
+            public boolean isTerminated() {
+                return false;
+            }
+
+            @Override
+            public boolean awaitTermination(long timeout, TimeUnit unit) {
+                return true;
+            }
+        })).build();
+        WebSocket ws = com.example.app.SocketCaller.attached(inline, request(), app);
+        assertEquals("closed already", 0, app.closed.getCount());
+        checkSocket(ws, app);
+    }
+
+    /** The socket whose handshake {@code call} (OkHttp's AsyncCall) is: its callback belongs to it. */
+    private static WebSocket socketOf(Runnable call) {
+        try {
+            return (WebSocket) fieldOf(fieldOf(call, Callback.class), WebSocket.class);
+        } catch (IllegalAccessException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static Object fieldOf(Object owner, Class<?> type) throws IllegalAccessException {
+        for (Field f : owner.getClass().getDeclaredFields()) {
+            if (type.isAssignableFrom(f.getType())) {
+                f.setAccessible(true);
+                return f.get(owner);
+            }
+        }
+        throw new AssertionError("no " + type.getSimpleName() + " in " + owner.getClass());
+    }
+
+    /**
+     * A handshake that fails is one transaction, the socket's. OkHttp gives the handshake's call no
+     * event listener, but attach mode's hook gives ours to every client, and ours records a call
+     * that fails before any interceptor: until 0.5.2 such a socket was there twice.
+     */
+    @Test
+    public void aHandshakeThatFailsIsRecordedOnce() throws Exception {
+        int port;
+        try (java.net.ServerSocket s = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            port = s.getLocalPort(); // nobody listens there once it is closed
+        }
+        Request refused = new Request.Builder().url("http://127.0.0.1:" + port + "/refused").build();
+        com.example.app.SocketCaller.attached(client, refused, new App());
+        TestHost.Msg req = host.await(m -> "req".equals(m.t()) && m.str("url").endsWith("/refused"), 5_000);
+        host.await(m -> "fail".equals(m.t()) && m.txn == req.txn, 5_000);
+        // the handshake's own call, through a client as the agent's hook leaves it
+        OkHttpClient hooked = client.newBuilder()
+                .eventListenerFactory(OkHttpHooks.eventListenerFactory(client.eventListenerFactory())).build();
+        Request handshake = refused.newBuilder().header("Upgrade", "websocket").header("Connection", "Upgrade")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==").header("Sec-WebSocket-Version", "13").build();
+        Request plain = refused.newBuilder().url("http://127.0.0.1:" + port + "/plain").build();
+        for (Request r : new Request[] {handshake, plain}) {
+            try {
+                hooked.newCall(r).execute().close();
+                org.junit.Assert.fail("nobody listens there");
+            } catch (java.io.IOException expected) {
+                // refused
+            }
+        }
+        host.await(m -> "req".equals(m.t()) && m.str("url").endsWith("/plain"), 5_000); // any other call is recorded
+        int sockets = 0;
+        for (TestHost.Msg m : host.received()) {
+            if ("req".equals(m.t()) && m.str("url").endsWith("/refused")) sockets++;
+        }
+        assertEquals(1, sockets);
+    }
+
+    /** A request OkHttp refuses at once is a failed one, not one that never ends. */
+    @Test
+    public void aRequestThatCannotBeASocketFails() throws Exception {
+        Request post = request().newBuilder()
+                .post(okhttp3.RequestBody.create(okhttp3.MediaType.parse("text/plain"), "x")).build();
+        try {
+            WebSockets.newWebSocket(client, post, new App());
+            org.junit.Assert.fail("OkHttp takes GET only");
+        } catch (IllegalArgumentException expected) {
+            // as without capture
+        }
+        TestHost.Msg req = host.await(m -> "req".equals(m.t()) && m.str("url").endsWith("/live"), 5_000);
+        host.await(m -> "fail".equals(m.t()) && m.txn == req.txn, 5_000);
     }
 
     @Test

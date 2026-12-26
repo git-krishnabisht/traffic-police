@@ -4,6 +4,9 @@ package io.trafficpolice.capture.attach;
 public interface ExitHandler {
     Object onExit(String method, Object result);
 
+    /** A method with an entry hook is about to run on {@code self}. */
+    void onEntry(String method, Object self);
+
     void onOkHttpLoader(ClassLoader loader);
 
     /** The class loader of the app's gRPC (the first that defined a hooked gRPC class). */

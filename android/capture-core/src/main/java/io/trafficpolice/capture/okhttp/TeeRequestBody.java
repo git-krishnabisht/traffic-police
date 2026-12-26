@@ -91,7 +91,7 @@ final class TeeRequestBody extends RequestBody {
         private final Txn txn;
         private final boolean duplex;
         private final boolean marks;
-        private final Buffer scratch = new Buffer();
+        private final Copied copied = new Copied();
         private boolean first = true;
 
         TeeSink(Sink delegate, Txn txn, boolean duplex, boolean marks) {
@@ -112,9 +112,8 @@ final class TeeRequestBody extends RequestBody {
                         }
                     }
                     if (txn.request.wantsBytes()) {
-                        source.copyTo(scratch, 0, byteCount);
-                        byte[] bytes = scratch.readByteArray();
-                        txn.request.write(bytes, 0, bytes.length);
+                        txn.request.write(copied.of(source, 0), (int) byteCount);
+                        copied.done();
                     } else {
                         txn.request.skip(byteCount);
                     }

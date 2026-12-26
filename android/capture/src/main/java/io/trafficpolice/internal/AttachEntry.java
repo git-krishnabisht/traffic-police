@@ -27,6 +27,8 @@ public final class AttachEntry implements ExitHandler, AttachState {
             "okhttp3.OkHttpClient->eventListenerFactory()Lokhttp3/EventListener$Factory;";
     private static final String OKHTTP_NEW_WEBSOCKET =
             "okhttp3.OkHttpClient->newWebSocket(Lokhttp3/Request;Lokhttp3/WebSocketListener;)Lokhttp3/WebSocket;";
+    private static final String OKHTTP_WEBSOCKET_CONNECT =
+            "okhttp3.internal.ws.RealWebSocket->connect(Lokhttp3/OkHttpClient;)V";
     // gRPC (ARCHITECTURE.md §4.9): the channel builders' interceptors, by version, and stubs' channels
     private static final String GRPC_INTERCEPTORS_1_64 =
             "io.grpc.internal.ManagedChannelImplBuilder->getEffectiveInterceptors(Ljava/lang/String;)Ljava/util/List;";
@@ -42,10 +44,11 @@ public final class AttachEntry implements ExitHandler, AttachState {
     private final Map<String, MutableHook> hooks = new LinkedHashMap<>();
     private volatile ClassLoader appLoader;
     private volatile ClassLoader adapterLoader;
-    /** OkHttpHooks' two methods, looked up once: the OkHttp hooks run for every call. */
+    /** OkHttpHooks' methods, looked up once: the OkHttp hooks run for every call. */
     private volatile Method networkInterceptorsHook;
     private volatile Method eventListenerFactoryHook;
     private volatile Method newWebSocketHook;
+    private volatile Method webSocketConnectingHook;
     /** The gRPC adapter: GrpcHooks in a loader whose parent resolves the app's io.grpc. */
     private volatile ClassLoader grpcAppLoader;
     private volatile ClassLoader grpcAdapterLoader;
@@ -233,6 +236,22 @@ public final class AttachEntry implements ExitHandler, AttachState {
         }
     }
 
+    /**
+     * A WebSocket is about to start its handshake. Not a hook of its own in the table: what it does
+     * is part of {@code okhttp_new_websocket}, whose exit still wraps the socket where this method
+     * was not found (an OkHttp whose internal classes are renamed).
+     */
+    @Override
+    public void onEntry(String method, Object self) {
+        if (runtime == null || !OKHTTP_WEBSOCKET_CONNECT.equals(method)) return;
+        try {
+            if (webSocketConnectingHook == null && !resolveOkHttpHooks()) return;
+            webSocketConnectingHook.invoke(null, self);
+        } catch (Throwable t) {
+            reportError("attach.okhttp.webSocketConnecting", t);
+        }
+    }
+
     /** Looks up OkHttpHooks' methods in the adapter; false while no adapter is loaded. */
     private boolean resolveOkHttpHooks() throws ReflectiveOperationException {
         ClassLoader adapter = adapterLoader;
@@ -243,6 +262,7 @@ public final class AttachEntry implements ExitHandler, AttachState {
         networkInterceptorsHook = hooksClass.getMethod("networkInterceptors", List.class);
         Class<?> webSocket = Class.forName("okhttp3.WebSocket", false, appLoader);
         newWebSocketHook = hooksClass.getMethod("newWebSocket", webSocket);
+        webSocketConnectingHook = hooksClass.getMethod("webSocketConnecting", webSocket);
         return true;
     }
 

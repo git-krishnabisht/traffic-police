@@ -103,9 +103,11 @@ public final class TrafficPolice {
 
     /**
      * How much the runtime keeps for a traffic-police that connects later: the last
-     * {@code requests} requests, in at most {@code bytes} of memory (by default 1,000 and 32 MB;
-     * {@code buffer(0, 0)} keeps none). Call it first in {@code Application.onCreate} (in other
-     * processes, before {@link #start}); what was kept before goes down to the new limits.
+     * {@code requests} requests, in at most {@code bytes} of memory (by default 1,000 and 32 MB,
+     * or a quarter of the most Android gives the app where that is less; {@code buffer(0, 0)}
+     * keeps none). They go, oldest first, before the app runs out of memory. Call it first in
+     * {@code Application.onCreate} (in other processes, before {@link #start}); what was kept
+     * before goes down to the new limits.
      */
     public static void buffer(int requests, long bytes) {
         AndroidRuntime.buffer(requests, bytes);

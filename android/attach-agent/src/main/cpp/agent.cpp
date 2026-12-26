@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -25,11 +26,12 @@ namespace {
 
 constexpr char kLogTag[] = "TrafficPoliceAgent";
 // Trampoline.VERSION in the boot dex this agent is built with
-constexpr char kVersion[] = "0.2.0";
+constexpr char kVersion[] = "0.3.0";
 constexpr char kTrampolineClass[] = "io/trafficpolice/boot/Trampoline";
 constexpr char kNativeBridgeClass[] = "io/trafficpolice/boot/NativeBridge";
 constexpr char kTrampolineDescriptor[] = "Lio/trafficpolice/boot/Trampoline;";
 constexpr char kOkHttpDescriptor[] = "Lokhttp3/OkHttpClient;";
+constexpr char kOkHttpSocketDescriptor[] = "Lokhttp3/internal/ws/RealWebSocket;";
 constexpr char kUrlDescriptor[] = "Ljava/net/URL;";
 constexpr char kGrpcBuilderDescriptor[] = "Lio/grpc/internal/ManagedChannelImplBuilder;";
 constexpr char kGrpcOldBuilderDescriptor[] = "Lio/grpc/internal/AbstractManagedChannelImplBuilder;";
@@ -57,6 +59,9 @@ struct Site {
   // the class can exist without the method, and that is no failure (gRPC 1.34 to 1.58 keep
   // AbstractManagedChannelImplBuilder as a forwarding shim)
   bool optional;
+  // the handler is called as the method starts (Trampoline.onEntry), not with what it returns. It
+  // adds to its hook's exit site and says nothing about the hook's status: that is the exit's.
+  bool entry = false;
 };
 
 std::vector<Hook> g_hooks = {
@@ -82,9 +87,12 @@ const std::vector<Site> g_sites = {
     {"okhttp_event_listener_factory", kOkHttpDescriptor, "eventListenerFactory",
      "()Lokhttp3/EventListener$Factory;", false},
     // WebSockets: OkHttp sends the handshake past interceptors and listeners, so the socket the
-    // app gets is wrapped (its messages, and its listener for what arrives)
+    // app gets is wrapped (its messages), and its listener (what arrives) as its connect() starts,
+    // before the server can have answered. connect() is in an internal class, whose name an R8
+    // build may have changed: then the listener is wrapped at newWebSocket's exit
     {"okhttp_new_websocket", kOkHttpDescriptor, "newWebSocket",
      "(Lokhttp3/Request;Lokhttp3/WebSocketListener;)Lokhttp3/WebSocket;", false},
+    {"okhttp_new_websocket", kOkHttpSocketDescriptor, "connect", "(Lokhttp3/OkHttpClient;)V", true, true},
     // gRPC: the interceptors of every channel built from now on (ARCHITECTURE.md §4.9)
     {"grpc_channel_interceptors", kGrpcBuilderDescriptor, "getEffectiveInterceptors",
      "(Ljava/lang/String;)Ljava/util/List;", false},                                       // 1.64 and newer
@@ -123,6 +131,15 @@ std::atomic<bool> g_other_loader_reported{false};
 std::atomic<bool> g_other_grpc_loader_reported{false};
 // When Agent_OnAttach ran, for the log lines that time initialization
 std::chrono::steady_clock::time_point g_attach_time;
+// Whether the agent loads as the app starts, before any of its code (a startup agent, or
+// `am start --attach-agent`), so that the app can be held until requests are captured
+bool g_at_launch = false;
+// How long at most: a start that takes longer than this goes on, and may lose its first requests.
+// Android itself gives an app 10 s and more to start.
+constexpr std::chrono::seconds kLaunchWait{5};
+std::mutex g_ready_mutex;
+std::condition_variable g_ready_changed;
+bool g_ready = false;
 // The classes hooked so far, by descriptor and defining loader (null: the boot loader). The pass
 // after the runtime starts leaves them alone: retransforming them again changes nothing, and on a
 // slow device it only delays the socket.
@@ -324,7 +341,9 @@ bool AcceptOkHttpLoader(JNIEnv* env, jobject loader) {
 
 // Whether to hook this definition of a class: OkHttp's and gRPC's only in their first loader.
 bool AcceptLoader(JNIEnv* env, const std::string& descriptor, jobject loader) {
-  if (descriptor == kOkHttpDescriptor) return AcceptOkHttpLoader(env, loader);
+  if (descriptor == kOkHttpDescriptor || descriptor == kOkHttpSocketDescriptor) {
+    return AcceptOkHttpLoader(env, loader);
+  }
   if (descriptor.rfind("Lio/grpc/", 0) == 0) return AcceptGrpcLoader(env, loader);
   return true;
 }
@@ -359,10 +378,15 @@ bool InstrumentClass(JNIEnv* env, const char* class_name, jobject loader, jint d
   std::vector<const Site*> installed;
   for (const Site* site : sites) {
     slicer::MethodInstrumenter instrumenter(dex_ir);
-    instrumenter.AddTransformation<slicer::ExitHook>(
-        ir::MethodId(kTrampolineDescriptor, "onExit"),
-        slicer::ExitHook::Tweak::ReturnAsObject |
-            slicer::ExitHook::Tweak::PassMethodSignature);
+    if (site->entry) {
+      instrumenter.AddTransformation<slicer::EntryHook>(ir::MethodId(kTrampolineDescriptor, "onEntry"),
+                                                        slicer::EntryHook::Tweak::ArrayParams);
+    } else {
+      instrumenter.AddTransformation<slicer::ExitHook>(
+          ir::MethodId(kTrampolineDescriptor, "onExit"),
+          slicer::ExitHook::Tweak::ReturnAsObject |
+              slicer::ExitHook::Tweak::PassMethodSignature);
+    }
     if (instrumenter.InstrumentMethod(ir::MethodId(site->klass, site->method, site->signature))) {
       installed.push_back(site);
       transformed = true;
@@ -371,6 +395,7 @@ bool InstrumentClass(JNIEnv* env, const char* class_name, jobject loader, jint d
   // per hook: installed when one of its methods in this class was; else a failure, unless every
   // method it lacks here is optional
   for (const Site* site : sites) {
+    if (site->entry) continue;
     bool hook_installed = false;
     for (const Site* done : installed) {
       if (std::strcmp(done->hook, site->hook) == 0) {
@@ -395,6 +420,7 @@ bool InstrumentClass(JNIEnv* env, const char* class_name, jobject loader, jint d
     if (output != nullptr) allocator.Free(output);
     // nothing of this class is hooked after all
     for (const Site* site : installed) {
+      if (site->entry) continue;
       SetStatus(env, site->hook, "failed", "Slicer could not produce a valid transformed dex image", nullptr, true);
     }
     return false;
@@ -565,10 +591,15 @@ void RetransformLoadedClasses(JNIEnv* env) {
 // loaded classes. Until 0.5.1 it waited for that pass, and on a slow device (CI's API 36
 // emulator, 5 s and more after the app started) the app's first HttpURLConnection requests went
 // by unhooked, while OkHttp's, hooked as their classes were defined, were captured. It does not
-// come before the runtime starts either: the retransform alone can take seconds (1.1 to 2.9 s on
-// CI's API 36 emulator, 34 ms on an API 31 one), and until the runtime installs its handler the
-// trampoline lets every call through uncaptured, OkHttp's too (on 2026-10-14 that lost the
-// `:worker` process's one request, made as it starts).
+// come before the runtime starts either: the retransform can take seconds, and until the runtime
+// installs its handler the trampoline lets every call through uncaptured, OkHttp's too (on
+// 2026-10-14 that lost the `:worker` process's one request, made as it starts).
+//
+// What takes the time is ART's compiler: before it changes a class, ART waits until its compile
+// queue is empty (art::jit::Jit::Stop, 96% of the time in a profile), and an app that is starting
+// keeps filling it. In CI's API 36 emulator that was 1 to 11 s with an app starting beside it and
+// 22 ms with an idle one; on an API 37 emulator here 400 ms, and 39 ms with the app's main thread
+// held (Attach). A higher priority for the compiler's thread hardly helped.
 void HookUrlFirst(JNIEnv* env) {
   const auto begin = std::chrono::steady_clock::now();
   jclass url = env->FindClass("java/net/URL");
@@ -619,11 +650,20 @@ void LogJavaFailure(JNIEnv* env, const char* stage) {
   Log(ANDROID_LOG_ERROR, std::string("runtime loading failed during ") + stage);
 }
 
-void* InitializeOnAgentThread(void*) {
+// Lets an app that is held at its start go on.
+void Ready() {
+  {
+    std::lock_guard<std::mutex> lock(g_ready_mutex);
+    g_ready = true;
+  }
+  g_ready_changed.notify_all();
+}
+
+void Initialize() {
   JNIEnv* env = nullptr;
   if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || env == nullptr) {
     Log(ANDROID_LOG_ERROR, "could not attach the initialization thread to ART");
-    return nullptr;
+    return;
   }
 
   const std::string dex_path = g_runtime_dir + "/traffic-police-runtime.dex";
@@ -631,13 +671,13 @@ void* InitializeOnAgentThread(void*) {
   if (!dex_file.is_open()) {
     Log(ANDROID_LOG_ERROR, "cannot open runtime dex: " + dex_path);
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   const std::streamoff dex_size = dex_file.tellg();
   if (dex_size <= 0 || dex_size > std::numeric_limits<jsize>::max()) {
     Log(ANDROID_LOG_ERROR, "runtime dex has an invalid size");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   dex_file.seekg(0, std::ios::beg);
   std::vector<jbyte> dex_bytes(static_cast<size_t>(dex_size));
@@ -645,52 +685,52 @@ void* InitializeOnAgentThread(void*) {
                       static_cast<std::streamsize>(dex_size))) {
     Log(ANDROID_LOG_ERROR, "could not read the complete runtime dex");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
 
   jbyteArray dex_array = env->NewByteArray(static_cast<jsize>(dex_bytes.size()));
   if (dex_array == nullptr) {
     LogJavaFailure(env, "allocating the runtime dex byte array");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   env->SetByteArrayRegion(dex_array, 0, static_cast<jsize>(dex_bytes.size()), dex_bytes.data());
   if (env->ExceptionCheck()) {
     LogJavaFailure(env, "copying the runtime dex");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
 
   jclass byte_buffer_class = env->FindClass("java/nio/ByteBuffer");
   if (byte_buffer_class == nullptr) {
     LogJavaFailure(env, "finding java.nio.ByteBuffer");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   jmethodID wrap = env->GetStaticMethodID(byte_buffer_class, "wrap", "([B)Ljava/nio/ByteBuffer;");
   if (wrap == nullptr) {
     LogJavaFailure(env, "resolving ByteBuffer.wrap");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   jclass dex_loader_class = env->FindClass("dalvik/system/InMemoryDexClassLoader");
   if (dex_loader_class == nullptr) {
     LogJavaFailure(env, "finding InMemoryDexClassLoader");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   jmethodID dex_loader_constructor = env->GetMethodID(
       dex_loader_class, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
   if (dex_loader_constructor == nullptr) {
     LogJavaFailure(env, "resolving InMemoryDexClassLoader constructor");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   jobject byte_buffer = env->CallStaticObjectMethod(byte_buffer_class, wrap, dex_array);
   if (env->ExceptionCheck() || byte_buffer == nullptr) {
     LogJavaFailure(env, "wrapping the runtime dex bytes");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   // With a null parent, the Java-side ClassLoader of older releases finds no boot classes at all
   // (API 26 cannot resolve java.lang.Object), so the runtime's parent is the boot class loader.
@@ -698,33 +738,33 @@ void* InitializeOnAgentThread(void*) {
   if (class_class == nullptr) {
     LogJavaFailure(env, "finding java.lang.Class");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   jmethodID get_class_loader =
       env->GetMethodID(class_class, "getClassLoader", "()Ljava/lang/ClassLoader;");
   if (get_class_loader == nullptr) {
     LogJavaFailure(env, "resolving Class.getClassLoader");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   jclass object_class = env->FindClass("java/lang/Object");
   if (object_class == nullptr) {
     LogJavaFailure(env, "finding java.lang.Object");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   jobject boot_loader = env->CallObjectMethod(object_class, get_class_loader);
   if (env->ExceptionCheck() || boot_loader == nullptr) {
     LogJavaFailure(env, "finding the boot class loader");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   jobject runtime_loader =
       env->NewObject(dex_loader_class, dex_loader_constructor, byte_buffer, boot_loader);
   if (env->ExceptionCheck() || runtime_loader == nullptr) {
     LogJavaFailure(env, "creating the runtime class loader");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
 
   jmethodID for_name = env->GetStaticMethodID(
@@ -733,20 +773,20 @@ void* InitializeOnAgentThread(void*) {
   if (for_name == nullptr) {
     LogJavaFailure(env, "resolving Class.forName");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   jstring entry_name = env->NewStringUTF("io.trafficpolice.internal.AttachEntry");
   if (entry_name == nullptr) {
     LogJavaFailure(env, "resolving the runtime entry point");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   jclass entry_class = static_cast<jclass>(
       env->CallStaticObjectMethod(class_class, for_name, entry_name, JNI_TRUE, runtime_loader));
   if (env->ExceptionCheck() || entry_class == nullptr) {
     LogJavaFailure(env, "loading the runtime entry point");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   jmethodID start = env->GetStaticMethodID(
       entry_class, "start",
@@ -754,7 +794,7 @@ void* InitializeOnAgentThread(void*) {
   if (start == nullptr) {
     LogJavaFailure(env, "resolving AttachEntry.start");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   jstring directory = env->NewStringUTF(g_runtime_dir.c_str());
   jstring package_name = g_package_name.empty() ? nullptr : env->NewStringUTF(g_package_name.c_str());
@@ -762,7 +802,7 @@ void* InitializeOnAgentThread(void*) {
   if (env->ExceptionCheck() || handler == nullptr) {
     LogJavaFailure(env, "starting AttachEntry");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
 
   jmethodID install = env->GetStaticMethodID(
@@ -770,18 +810,20 @@ void* InitializeOnAgentThread(void*) {
   if (install == nullptr) {
     LogJavaFailure(env, "resolving the bootstrap handler installer");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   env->CallStaticVoidMethod(g_trampoline, install, handler);
   if (env->ExceptionCheck()) {
     LogJavaFailure(env, "installing the capture handler");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   Log(ANDROID_LOG_INFO,
       "runtime capturing " + std::to_string(MillisSince(g_attach_time)) + " ms after the agent loaded");
   if (g_runtime_active.load(std::memory_order_acquire)) {
     HookUrlFirst(env);
+    // everything the app has not loaded yet is hooked as it loads
+    Ready();
     RetransformLoadedClasses(env);
     ReportAll(env);
   }
@@ -792,7 +834,7 @@ void* InitializeOnAgentThread(void*) {
   if (listen == nullptr) {
     LogJavaFailure(env, "resolving AttachEntry.listen");
     g_vm->DetachCurrentThread();
-    return nullptr;
+    return;
   }
   env->CallStaticVoidMethod(entry_class, listen);
   if (env->ExceptionCheck()) {
@@ -802,11 +844,16 @@ void* InitializeOnAgentThread(void*) {
         "socket open " + std::to_string(MillisSince(g_attach_time)) + " ms after the agent loaded");
   }
   g_vm->DetachCurrentThread();
+}
+
+void* InitializeOnAgentThread(void*) {
+  Initialize();
+  Ready(); // after a failure too
   return nullptr;
 }
 
 std::string NormalizeOptions(const char* options, std::string* package_name,
-                             bool* startup_agent) {
+                             bool* startup_agent, bool* at_launch) {
   std::string raw = options != nullptr ? options : "";
   std::string directory;
   bool explicit_directory = false;
@@ -823,6 +870,8 @@ std::string NormalizeOptions(const char* options, std::string* package_name,
         explicit_directory = true;
       } else if (key == "package") {
         *package_name = value;
+      } else if (key == "launch") {
+        *at_launch = value == "1";
       }
     }
     if (end == std::string::npos) break;
@@ -835,6 +884,7 @@ std::string NormalizeOptions(const char* options, std::string* package_name,
     return directory;
   }
   *startup_agent = true;
+  *at_launch = true;
   while (!directory.empty() && directory.back() == '/') directory.pop_back();
   return directory + kSuffix;
 }
@@ -846,7 +896,7 @@ jint Attach(JavaVM* vm, char* options) {
   }
   g_vm = vm;
   g_attach_time = std::chrono::steady_clock::now();
-  g_runtime_dir = NormalizeOptions(options, &g_package_name, &g_startup_agent);
+  g_runtime_dir = NormalizeOptions(options, &g_package_name, &g_startup_agent, &g_at_launch);
   // A startup agent stays in code_cache/startup_agents until it is deleted (a host that crashed
   // cannot), so a stale one must leave the process untouched: no boot dex, no load hook.
   if (g_startup_agent && !StartupAgentIsCurrent()) {
@@ -987,6 +1037,18 @@ jint Attach(JavaVM* vm, char* options) {
   }
   pthread_detach(thread);
   Log(ANDROID_LOG_INFO, "agent attached; initialization continues on a private thread");
+  if (g_at_launch) {
+    // This is the main thread, before any of the app's code. Until 0.5.2 it went straight on, and
+    // on a slow device the app's first requests were made while the runtime was still loading, or
+    // java.net.URL not hooked yet (CI's API 36 emulator). An app that runs already is never held.
+    const auto begin = std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> lock(g_ready_mutex);
+    const bool ready = g_ready_changed.wait_for(lock, kLaunchWait, [] { return g_ready; });
+    Log(ready ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
+        ready ? "held the app's start for " + std::to_string(MillisSince(begin)) + " ms, until requests are captured"
+              : "capture is not ready after " + std::to_string(kLaunchWait.count()) +
+                    " s; the app starts, and its first requests may be missed");
+  }
   return JNI_OK;
 }
 

@@ -3,6 +3,7 @@ package io.trafficpolice.capture.core;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
@@ -270,6 +271,12 @@ public final class RuntimeProtocolTest {
         assertEquals(10, kept.get(6).seq);
     }
 
+    private static Event oneByte(int i) {
+        byte[] frame = Frames.body(1);
+        frame[Frames.BODY_AT] = (byte) i;
+        return new Event.Chunk(i, 1, Frames.DIR_RESPONSE, i, frame);
+    }
+
     /**
      * The ring's budget counts what its frames cost, not only their body bytes: a body read one
      * byte at a time is one 40-byte frame per byte. Until 0.5.1 a 64 KiB budget let 65,536 such
@@ -281,7 +288,7 @@ public final class RuntimeProtocolTest {
         ReplayRing ring = new ReplayRing(1000, budget);
         long seq = 1;
         for (int i = 0; i < 100_000; i++, seq++) {
-            Event chunk = new Event.Chunk(i, 1, Frames.DIR_RESPONSE, i, new byte[] {(byte) i});
+            Event chunk = oneByte(i);
             ring.add(seq, chunk, chunk.encode(seq));
             assertTrue(ring.bytes() <= budget);
         }
@@ -300,11 +307,10 @@ public final class RuntimeProtocolTest {
     public void theQueueBoundsTheMemoryOfOneByteChunks() throws Exception {
         EventQueue q = new EventQueue(64 * 1024);
         for (int i = 0; i < 100_000; i++) {
-            q.offer(new Event.Chunk(i, 1, Frames.DIR_RESPONSE, i, new byte[] {(byte) i}));
+            q.offer(oneByte(i));
             assertTrue(q.bytes() <= 64 * 1024);
         }
-        List<Event> queued = new ArrayList<>();
-        q.drainTo(queued, new ArrayList<Txn.Body>());
+        java.util.ArrayDeque<Event> queued = q.take(new java.util.ArrayDeque<Event>(), new ArrayList<Txn.Body>());
         assertEquals(0, q.bytes());
         assertTrue(queued.size() + " queued", queued.size() <= 64 * 1024 / 65);
         assertEquals(100_000 - queued.size(), q.takeDropped(0).events);
@@ -396,14 +402,45 @@ public final class RuntimeProtocolTest {
         Map<String, String> data = new java.util.LinkedHashMap<>();
         data.put("detail", text);
         assertTrue(new Event.Diag(0, "warn", "x", text, data).size() > 40_000);
-        // an exception whose message cannot be read still counts, and does not throw
-        IOException odd = new IOException() {
+    }
+
+    /** An exception of the app's own class can throw while it is read: the request ends all the same. */
+    @Test
+    public void aFailureThatCannotBeReadStillEndsItsRequest() throws Exception {
+        IOException odd = new IOException("outer", new IOException("the cause")) {
             @Override
             public String getMessage() {
                 throw new IllegalStateException("no message");
             }
         };
-        assertTrue(new Event.Fail(0, 1, "connect", false, false, odd, null, null, null).size() > 0);
+        IOException loop = new IOException("outer") {
+            @Override
+            public synchronized Throwable getCause() {
+                return this;
+            }
+        };
+        try (TestHost host = TestHost.connect(rt)) {
+            for (IOException e : new IOException[] {odd, loop}) {
+                Recorder.RequestInfo r = new Recorder.RequestInfo();
+                r.call = rt.recorder().newCallId();
+                r.clientKind = "huc";
+                r.method = "GET";
+                r.url = "https://example.com/odd";
+                Txn t = rt.recorder().start(r);
+                t.fail("connect", false, e, null);
+                TestHost.Msg m = host.await(x -> "fail".equals(x.t()) && x.txn == t.id, 5_000);
+                Map<String, Object> error = m.obj("error");
+                assertEquals(e.getClass().getName(), error.get("class"));
+                List<?> causes = (List<?>) error.get("causes");
+                if (e == odd) {
+                    assertNull(error.get("message"));
+                    assertEquals("the cause", ((Map<?, ?>) causes.get(0)).get("message"));
+                } else {
+                    assertEquals("outer", error.get("message"));
+                    assertEquals(0, causes.size());
+                }
+            }
+        }
     }
 
     @Test

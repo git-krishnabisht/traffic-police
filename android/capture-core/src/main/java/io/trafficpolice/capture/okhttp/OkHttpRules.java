@@ -1,13 +1,12 @@
 package io.trafficpolice.capture.okhttp;
 
 import io.trafficpolice.capture.core.CaptureRuntime;
+import io.trafficpolice.capture.core.OriginalBody;
 import io.trafficpolice.capture.core.RuleRun;
 import io.trafficpolice.capture.core.Txn;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.SequenceInputStream;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -18,7 +17,6 @@ import okhttp3.MediaType;
 import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
-import okio.Buffer;
 import okio.BufferedSource;
 import okio.Okio;
 
@@ -56,93 +54,99 @@ final class OkHttpRules {
     /**
      * Applies the response actions. When {@code txn} is not null its {@code resp} is already
      * recorded; this records the body and completes it (or hands the body to the tee), and the
-     * rule reports what changed.
+     * rule reports what changed. Whatever fails, the app gets a response with all of its body, or
+     * as much of it as the network gave (the app's own read then fails where the network did).
      */
-    static Response apply(RuleRun rules, Request request, Response response, Txn txn, Call call, boolean marks)
-            throws IOException {
+    static Response apply(RuleRun rules, Request request, Response response, Txn txn, Call call, boolean marks) {
         boolean promisesBody = CaptureInterceptor.promisesBody(request, response);
         ResponseBody body = response.body();
-        byte[] original = null;
-        boolean read = false;
-        ResponseBody streaming = body;
-        if (rules.editsBody()) {
-            if (body == null || !promisesBody) {
-                original = new byte[0];
-            } else {
-                InputStream in = body.byteStream();
-                byte[] head = readUpTo(in, RuleRun.BODY_LIMIT + 1);
-                if (head.length <= RuleRun.BODY_LIMIT) {
-                    original = head;
-                    read = true;
-                    body.close();
-                } else {
-                    // too large to rewrite: the original streams on, from where it was
-                    streaming = new StreamBody(body, new SequenceInputStream(new ByteArrayInputStream(head), in));
-                }
-            }
+        if (!rules.editsBody()) {
+            return apply(rules, response, null, false, promisesBody, txn, call, marks);
         }
-        if (txn != null && read) {
-            if (marks) {
-                txn.mark("resp_body_start");
-            }
-            txn.response.write(original, 0, original.length);
-            txn.response.end("complete");
-            if (marks) {
-                txn.mark("resp_body_end");
-            }
+        if (body == null || !promisesBody) {
+            return apply(rules, response, new byte[0], false, promisesBody, txn, call, marks);
         }
-        RuleRun.Delivered d;
+        // read or not, the app gets the original through this: made before the first read
+        OriginalBody from = new OriginalBody(body.byteStream());
+        Response asItCame = response.newBuilder().body(new StreamBody(body, from)).build();
         try {
-            d = rules.editResponse(response.code(), response.message(), OkHttpCompat.headers(response.headers()),
-                    original, txn);
+            byte[] original = rules.read(from);
+            return apply(rules, asItCame, original, original != null, promisesBody, txn, call, marks);
         } catch (Throwable t) {
-            // ours: the app gets the response as it came (its body as read, when it was)
-            CaptureRuntime rt = CaptureRuntime.current();
-            if (rt != null) {
-                rt.internalError("okhttp.rules.edit", t);
-            }
-            d = null;
+            // with no memory at all even a catch below can fail (the name it reports is made on
+            // its first use): this one needs none
+            return asItCame;
         }
+    }
+
+    /**
+     * {@code original} is the body when it was {@code read} whole, empty when the response has
+     * none, or null: then body actions are skipped (or there are none), and the app streams it.
+     */
+    private static Response apply(RuleRun rules, Response response, byte[] original, boolean read,
+            boolean promisesBody, Txn txn, Call call, boolean marks) {
         Response out = response;
-        if (d != null) {
-            Response.Builder b = response.newBuilder().code(d.code).message(d.message == null ? "" : d.message);
-            for (String[] op : d.headerOps) {
-                if ("set".equals(op[0])) {
-                    b.header(op[1], op[2]);
-                } else if ("add".equals(op[0])) {
-                    b.addHeader(op[1], op[2]);
-                } else {
-                    b.removeHeader(op[1]);
+        if (txn != null && read) {
+            try {
+                if (marks) {
+                    txn.mark("resp_body_start");
                 }
+                txn.response.whole(original);
+                if (marks) {
+                    txn.mark("resp_body_end");
+                }
+            } catch (Throwable t) {
+                internal("okhttp.rules.record", t);
             }
-            if (d.body != null) {
-                b.body(new BytesBody(mediaType(d.headers), d.body));
-            } else if (read) {
-                b.body(new BytesBody(body.contentType(), original));
-            } else if (streaming != body) {
-                b.body(streaming);
+        }
+        try {
+            RuleRun.Delivered d = rules.editResponse(response.code(), response.message(),
+                    OkHttpCompat.headers(response.headers()), original, txn);
+            if (d != null) {
+                out = edited(out, d);
             }
-            out = b.build();
-        } else if (read) {
-            // a replace found nothing: the original bytes, as they came
-            out = response.newBuilder().body(new BytesBody(body.contentType(), original)).build();
-        } else if (streaming != body) {
-            out = response.newBuilder().body(streaming).build();
+        } catch (Throwable t) {
+            internal("okhttp.rules.edit", t); // the app gets the response as it came
         }
         if (txn != null) {
-            if (read || original != null) {
+            try {
+                if (original == null && out.body() != null && promisesBody && out.body().contentLength() != 0) {
+                    return out.newBuilder().body(new TeeResponseBody(out.body(), txn, call, marks)).build();
+                }
                 if (!read) {
                     txn.response.end("none");
                 }
                 txn.done();
-            } else if (out.body() != null && promisesBody && out.body().contentLength() != 0) {
-                out = out.newBuilder().body(new TeeResponseBody(out.body(), txn, call, marks)).build();
-            } else {
-                txn.response.end("none");
-                txn.done();
+            } catch (Throwable t) {
+                internal("okhttp.rules.end", t);
             }
         }
         return out;
+    }
+
+    /** {@code site} is a constant: with no memory left, a name put together here would throw. */
+    private static void internal(String site, Throwable t) {
+        CaptureRuntime rt = CaptureRuntime.current();
+        if (rt != null) {
+            rt.internalError(site, t);
+        }
+    }
+
+    private static Response edited(Response response, RuleRun.Delivered d) {
+        Response.Builder b = response.newBuilder().code(d.code).message(d.message == null ? "" : d.message);
+        for (String[] op : d.headerOps) {
+            if ("set".equals(op[0])) {
+                b.header(op[1], op[2]);
+            } else if ("add".equals(op[0])) {
+                b.addHeader(op[1], op[2]);
+            } else {
+                b.removeHeader(op[1]);
+            }
+        }
+        if (d.body != null) {
+            b.body(new BytesBody(mediaType(d.headers), d.body));
+        }
+        return b.build();
     }
 
     private static MediaType mediaType(String[] headers) {
@@ -156,17 +160,6 @@ final class OkHttpRules {
             }
         }
         return null;
-    }
-
-    /** Up to {@code max} bytes, or fewer at the end of the stream. */
-    private static byte[] readUpTo(InputStream in, int max) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(max, 64 * 1024));
-        byte[] buf = new byte[16 * 1024];
-        int n;
-        while (out.size() < max && (n = in.read(buf, 0, Math.min(buf.length, max - out.size()))) != -1) {
-            out.write(buf, 0, n);
-        }
-        return out.toByteArray();
     }
 
     /** A body from bytes in memory. */
@@ -193,13 +186,14 @@ final class OkHttpRules {
         @Override
         public synchronized BufferedSource source() {
             if (source == null) {
-                source = new Buffer().write(bytes);
+                // read from the array as the app reads: a buffer would hold all of it once more
+                source = Okio.buffer(Okio.source(new ByteArrayInputStream(bytes)));
             }
             return source;
         }
     }
 
-    /** The original body continued from a stream (after the first bytes were read). */
+    /** The original body, from the stream that has what was read of it. */
     static final class StreamBody extends ResponseBody {
         private final ResponseBody original;
         private final InputStream in;

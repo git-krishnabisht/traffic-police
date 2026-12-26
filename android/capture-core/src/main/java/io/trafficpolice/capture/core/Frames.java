@@ -10,6 +10,8 @@ final class Frames {
     static final int TYPE_JSON = 1;
     static final int TYPE_BODY = 2;
     static final int BODY_HEADER = 34;
+    /** Where the body's bytes begin in a body frame. */
+    static final int BODY_AT = 5 + BODY_HEADER;
     /** Most body bytes in one chunk frame. */
     static final int MAX_CHUNK = 64 * 1024;
 
@@ -31,9 +33,14 @@ final class Frames {
         return json(j.toBytes());
     }
 
-    static byte[] body(long seq, long txn, int dir, long ts, long offset, byte[] data, int off, int len) {
-        byte[] f = new byte[5 + BODY_HEADER + len];
-        putInt(f, 0, 1 + BODY_HEADER + len);
+    /** A frame for {@code len} body bytes, which go in at {@link #BODY_AT}; then {@link #bodyHeader}. */
+    static byte[] body(int len) {
+        return new byte[BODY_AT + len];
+    }
+
+    /** Writes what comes before the bytes into {@code f} (from {@link #body(int)}). */
+    static void bodyHeader(byte[] f, long seq, long txn, int dir, long ts, long offset) {
+        putInt(f, 0, f.length - 4);
         f[4] = (byte) TYPE_BODY;
         putLong(f, 5, seq);
         putLong(f, 13, txn);
@@ -41,8 +48,6 @@ final class Frames {
         f[22] = 0; // flags
         putLong(f, 23, ts);
         putLong(f, 31, offset);
-        System.arraycopy(data, off, f, 5 + BODY_HEADER, len);
-        return f;
     }
 
     static void putInt(byte[] b, int at, int v) {

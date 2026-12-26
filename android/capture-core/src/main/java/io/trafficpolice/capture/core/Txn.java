@@ -58,8 +58,11 @@ public final class Txn {
     /** Completes the transaction with its trailers and a gRPC status (either may be null). */
     public void done(String[] trailers, GrpcStatus grpc) {
         if (finished.compareAndSet(false, true)) {
-            flushBodies();
-            rec.emit(new Event.Done(rec.now(), id, trailers, grpc));
+            try {
+                flushBodies();
+            } finally { // out of memory for that, its end may still go out
+                rec.emit(new Event.Done(rec.now(), id, trailers, grpc));
+            }
         }
     }
 
@@ -71,8 +74,11 @@ public final class Txn {
     /** Fails the transaction (once), with the trailers and gRPC status known (either may be null). */
     public void fail(String phase, boolean canceled, Throwable error, ConnInfo conn, String[] trailers, GrpcStatus grpc) {
         if (finished.compareAndSet(false, true)) {
-            flushBodies();
-            rec.emit(new Event.Fail(rec.now(), id, phase, canceled, false, error, conn, trailers, grpc));
+            try {
+                flushBodies();
+            } finally {
+                rec.emit(new Event.Fail(rec.now(), id, phase, canceled, false, error, conn, trailers, grpc));
+            }
         }
     }
 
@@ -150,6 +156,12 @@ public final class Txn {
      * shorter than a chunk's own header are gathered into one chunk (see {@link #GATHER_BELOW}).
      */
     public static final class Body {
+        /** Where bytes to capture are, for a client that has them in no array (OkHttp): they are copied once. */
+        public interface Source {
+            /** Copies the next {@code len} bytes into {@code to}, from {@code at} on. */
+            void copy(byte[] to, int at, int len);
+        }
+
         private static final long PROG_INTERVAL_NS = 100_000_000L; // at most 10 prog events per second
         /**
          * Writes shorter than this (a chunk's header) are gathered with the ones around them:
@@ -242,23 +254,41 @@ public final class Txn {
 
         /** Bytes the app wrote (request) or read (response). */
         public synchronized void write(byte[] b, int off, int len) {
+            write(b, off, null, len);
+        }
+
+        /** The same for bytes that {@code from} has: those that are captured are copied out of it. */
+        public synchronized void write(Source from, int len) {
+            write(null, 0, from, len);
+        }
+
+        /** {@code len} bytes, of {@code b} from {@code off} on or, without {@code b}, of {@code from}. */
+        private void write(byte[] b, int off, Source from, int len) {
             if (ended || len <= 0) {
                 return;
             }
             long now = txn.rec.now();
             started = true;
+            // counted first: when what follows fails (out of memory), the body is still as long as it was
+            total += len;
             if (capture && captured < cap) {
                 int take = (int) Math.min(len, cap - captured);
                 if (take < GATHER_BELOW) {
-                    gather(b, off, take, now);
+                    gather(b, off, from, take, now);
                 } else {
                     sendHeld();
+                    long start = captured;
+                    // and captured, so that what was not sent is a gap before the bytes that follow
+                    captured += take;
                     for (int done = 0; done < take; ) {
                         int n = Math.min(Frames.MAX_CHUNK, take - done);
-                        byte[] copy = new byte[n];
-                        System.arraycopy(b, off + done, copy, 0, n);
-                        txn.rec.emit(new Event.Chunk(now, txn.id, dir, captured, copy));
-                        captured += n;
+                        byte[] frame = Frames.body(n);
+                        if (b != null) {
+                            System.arraycopy(b, off + done, frame, Frames.BODY_AT, n);
+                        } else {
+                            from.copy(frame, Frames.BODY_AT, n);
+                        }
+                        txn.rec.emit(new Event.Chunk(now, txn.id, dir, start + done, frame));
                         done += n;
                     }
                 }
@@ -272,13 +302,24 @@ public final class Txn {
                 // past the cap: a write that met it exactly did not pass it (byte by byte, none does)
                 capReached();
             }
-            total += len;
             // bytes not sent as chunks (over the cap, or capture off) are still reported, so sizes
             // and the captured-traffic graph stay right
             if (total > captured && now - lastProg >= PROG_INTERVAL_NS) {
                 sendHeld();
                 lastProg = now;
                 txn.rec.emit(new Event.Prog(now, txn.id, dir, total));
+            }
+        }
+
+        /**
+         * A whole body and its end. When memory runs out over the bytes, those that were not
+         * recorded are a gap, and the body still ends.
+         */
+        public void whole(byte[] b) {
+            try {
+                write(b, 0, b.length);
+            } finally {
+                end("complete");
             }
         }
 
@@ -292,7 +333,7 @@ public final class Txn {
         }
 
         /** Adds a short write to the gathered bytes, sending them first when it would not fit or they are old. */
-        private void gather(byte[] b, int off, int len, long now) {
+        private void gather(byte[] b, int off, Source from, int len, long now) {
             if (heldLen > 0 && (heldLen + len > GATHER_MAX || now - heldTs >= GATHER_NS)) {
                 sendHeld();
             }
@@ -304,7 +345,11 @@ public final class Txn {
             if (heldLen == 0) {
                 heldTs = now;
             }
-            System.arraycopy(b, off, held, heldLen, len);
+            if (b != null) {
+                System.arraycopy(b, off, held, heldLen, len);
+            } else {
+                from.copy(held, heldLen, len);
+            }
             heldLen += len;
             captured += len;
             if (heldLen == GATHER_MAX) {
@@ -317,9 +362,12 @@ public final class Txn {
 
         /** The gathered bytes as one chunk, at the time the first of them came. */
         private void sendHeld() {
-            if (heldLen > 0) {
-                txn.rec.emit(new Event.Chunk(heldTs, txn.id, dir, captured - heldLen, Arrays.copyOf(held, heldLen)));
+            int n = heldLen;
+            if (n > 0) {
                 heldLen = 0;
+                byte[] frame = Frames.body(n);
+                System.arraycopy(held, 0, frame, Frames.BODY_AT, n);
+                txn.rec.emit(new Event.Chunk(heldTs, txn.id, dir, captured - n, frame));
             }
         }
 

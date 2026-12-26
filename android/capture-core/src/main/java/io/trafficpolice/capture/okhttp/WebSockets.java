@@ -6,6 +6,7 @@ import io.trafficpolice.capture.core.ThreadStack;
 import io.trafficpolice.capture.core.Txn;
 import java.lang.reflect.Field;
 import java.nio.charset.Charset;
+import okhttp3.Call;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -19,8 +20,8 @@ import okio.ByteString;
  * received on it. OkHttp sends the handshake past network interceptors and event listeners, so
  * the socket itself is wrapped: the app's {@link WebSocketListener} (for what arrives) and the
  * {@link WebSocket} the app sends with. Library mode: {@code TrafficPolice.newWebSocket}. Attach
- * mode: the exit of {@code OkHttpClient.newWebSocket}, which swaps the socket's listener for
- * ours and returns our wrapper.
+ * mode: the start of {@code RealWebSocket.connect}, where the socket's listener is swapped for
+ * ours, and the exit of {@code OkHttpClient.newWebSocket}, which returns our wrapper.
  */
 public final class WebSockets {
     private static final Charset UTF_8 = Charset.forName("UTF-8");
@@ -41,7 +42,13 @@ public final class WebSockets {
         if (session == null) {
             return client.newWebSocket(request, listener);
         }
-        WebSocket real = client.newWebSocket(request, new CaptureListener(session));
+        WebSocket real;
+        try {
+            real = client.newWebSocket(request, new CaptureListener(session));
+        } catch (RuntimeException e) {
+            session.failed(e, null); // a request OkHttp refuses, such as a POST: no socket will say so
+            throw e;
+        }
         // the attach hook of a runtime in the same process may have wrapped it already
         if (real.getClass().getName().equals(CaptureWebSocket.class.getName())) {
             return real;
@@ -49,35 +56,58 @@ public final class WebSockets {
         return session.wrapper(real);
     }
 
+    /**
+     * Attach mode: {@code real} is about to start its handshake. Its listener is ours from here on,
+     * so nothing of the socket can come before it. Until 0.5.2 only {@link #hooked} swapped it, and
+     * a handshake answered before {@code newWebSocket} returned went past us: its 101, and all the
+     * app sent through the socket its {@code onOpen} got.
+     */
+    static void connecting(WebSocket real) {
+        session(real);
+    }
+
     /** Attach mode: what {@code OkHttpClient.newWebSocket} returned, captured from now on. */
-    public static WebSocket hooked(WebSocket real) {
+    static WebSocket hooked(WebSocket real) {
+        Session session = session(real);
+        return session != null ? session.wrapper(real) : real;
+    }
+
+    /** The session of a socket in attach mode, begun if need be; null for one that is not captured. */
+    private static Session session(WebSocket real) {
         CaptureRuntime rt = CaptureRuntime.current();
-        if (rt == null || real == null || !rt.recorder().recording()) {
-            return real;
-        }
-        if (real.getClass().getName().equals(CaptureWebSocket.class.getName())) {
-            return real;
+        if (rt == null || real == null || real.getClass().getName().equals(CaptureWebSocket.class.getName())) {
+            return null;
         }
         try {
             Field f = listenerField(real.getClass());
+            WebSocketListener app = f != null ? (WebSocketListener) f.get(real) : null;
+            if (app instanceof CaptureListener) {
+                return ((CaptureListener) app).s;
+            }
+            if (!rt.recorder().recording()) {
+                return null;
+            }
             if (f == null) {
                 rt.diagOnceKeyed("websocket_listener", "warn", "websocket_unhooked",
                         "a WebSocket's listener field was not found (a minified OkHttp?); its messages are not captured",
                         null);
-                return real;
+                return null;
             }
-            WebSocketListener app = (WebSocketListener) f.get(real);
             if (app == null || app.getClass().getName().equals(LISTENER)) {
-                // the library's own TrafficPolice.newWebSocket made it
-                return real;
+                return null; // made by TrafficPolice.newWebSocket of the library, which the app has too
             }
             Session session = new Session(rt, real.request(), app);
             f.set(real, new CaptureListener(session));
-            return session.wrapper(real);
+            return session;
         } catch (Throwable t) {
             rt.internalError("okhttp.websocket.hook", t);
-            return real;
+            return null;
         }
+    }
+
+    /** Whether {@code call} is the handshake OkHttp makes for a socket (or an app by hand). */
+    static boolean isHandshake(Call call) {
+        return call.request().header("Sec-WebSocket-Key") != null;
     }
 
     private static Field listenerField(Class<?> c) {
@@ -142,9 +172,25 @@ public final class WebSockets {
             txn.fail(open ? "response_body" : (response != null ? "response_headers" : "connect"), false, t, null);
         }
 
-        void message(boolean out, String op, byte[] payload, boolean text, int code, String reason) {
+        void text(boolean out, String text) {
             try {
-                txn.wsMessage(out, op, payload, text, code, reason);
+                txn.wsMessage(out, "text", text.getBytes(UTF_8), true, -1, null);
+            } catch (Throwable t) {
+                rt.internalError("okhttp.websocket.message", t);
+            }
+        }
+
+        void binary(boolean out, ByteString bytes) {
+            try {
+                txn.wsMessage(out, "binary", bytes.toByteArray(), false, -1, null);
+            } catch (Throwable t) {
+                rt.internalError("okhttp.websocket.message", t);
+            }
+        }
+
+        void closing(boolean out, int code, String reason) {
+            try {
+                txn.wsMessage(out, "close", null, false, code, reason);
             } catch (Throwable t) {
                 rt.internalError("okhttp.websocket.message", t);
             }
@@ -175,7 +221,7 @@ public final class WebSockets {
         public boolean send(String text) {
             boolean sent = real.send(text);
             if (sent) {
-                s.message(true, "text", text.getBytes(UTF_8), true, -1, null);
+                s.text(true, text);
             }
             return sent;
         }
@@ -184,7 +230,7 @@ public final class WebSockets {
         public boolean send(ByteString bytes) {
             boolean sent = real.send(bytes);
             if (sent) {
-                s.message(true, "binary", bytes.toByteArray(), false, -1, null);
+                s.binary(true, bytes);
             }
             return sent;
         }
@@ -193,7 +239,7 @@ public final class WebSockets {
         public boolean close(int code, String reason) {
             boolean closing = real.close(code, reason);
             if (closing) {
-                s.message(true, "close", null, false, code, reason);
+                s.closing(true, code, reason);
             }
             return closing;
         }
@@ -224,19 +270,19 @@ public final class WebSockets {
 
         @Override
         public void onMessage(WebSocket webSocket, String text) {
-            s.message(false, "text", text.getBytes(UTF_8), true, -1, null);
+            s.text(false, text);
             s.app.onMessage(s.wrapper(webSocket), text);
         }
 
         @Override
         public void onMessage(WebSocket webSocket, ByteString bytes) {
-            s.message(false, "binary", bytes.toByteArray(), false, -1, null);
+            s.binary(false, bytes);
             s.app.onMessage(s.wrapper(webSocket), bytes);
         }
 
         @Override
         public void onClosing(WebSocket webSocket, int code, String reason) {
-            s.message(false, "close", null, false, code, reason);
+            s.closing(false, code, reason);
             s.app.onClosing(s.wrapper(webSocket), code, reason);
         }
 

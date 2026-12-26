@@ -1,6 +1,7 @@
 package io.trafficpolice.capture.core;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -8,17 +9,31 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 /**
  * The single writer thread (ARCHITECTURE.md §4.5): assigns {@code seq}, encodes, appends to the
  * replay ring, and writes to the attached host. Everything that writes to an attached client
- * runs here, so frames never interleave.
+ * runs here, so frames never interleave. Nothing that fails here ends it: out of memory, it loses
+ * the event it was at, counted as dropped, and goes on.
  */
 final class EventWriter implements Runnable {
+    /**
+     * After a batch, the writer rests this long so the rest of a burst (a request makes about 20
+     * events within milliseconds) arrives without waking it event by event.
+     */
+    private static final long GATHER_MS = 2;
+    /** And after a failure this long, so that one that lasts does not keep the processor busy. */
+    private static final long RECOVER_MS = 50;
+    /** A deque that held more events than this is not kept: its array would stay as large. */
+    private static final int KEEP = 4096;
+
     private final CaptureRuntime rt;
     private final EventQueue queue;
     private final ReplayRing ring;
     private final ConcurrentLinkedQueue<Runnable> tasks = new ConcurrentLinkedQueue<>();
     private volatile boolean running = true;
     private long nextSeq = 1;
-    /** The live client; touched on this thread only. */
-    private ClientSession client;
+    /** Events taken from the queue and not written yet, and bodies with bytes to send (this thread only). */
+    private ArrayDeque<Event> taken = new ArrayDeque<>();
+    private final List<Txn.Body> due = new ArrayList<>();
+    /** The live client; changed on this thread only. */
+    private volatile ClientSession client;
 
     EventWriter(CaptureRuntime rt, EventQueue queue, ReplayRing ring) {
         this.rt = rt;
@@ -26,56 +41,65 @@ final class EventWriter implements Runnable {
         this.ring = ring;
     }
 
-    /**
-     * After a batch, the writer rests this long so the rest of a burst (a request makes about 20
-     * events within milliseconds) arrives without waking it event by event.
-     */
-    private static final long GATHER_MS = 2;
-
     @Override
     public void run() {
-        List<Event> batch = new ArrayList<>();
-        List<Txn.Body> due = new ArrayList<>();
         while (running) {
-            runTasks();
             try {
-                // a timeout only while bodies hold gathered bytes (until they are due): every offer,
-                // and every task posted (attach, detach, control, stop), wakes it
-                queue.drainTo(batch, due);
-            } catch (InterruptedException ie) {
-                break;
-            }
-            sendGathered(due);
-            Event.Dropped dropped = queue.takeDropped(rt.platform.nanoTime());
-            if (dropped != null) {
-                emit(dropped);
-            }
-            for (Event e : batch) {
-                emit(e);
-            }
-            boolean worked = dropped != null || !batch.isEmpty();
-            batch.clear();
-            if (!worked) {
-                continue;
-            }
-            if (client != null) {
                 try {
-                    client.flush();
-                } catch (IOException ex) {
-                    dropClient();
+                    round();
+                } catch (InterruptedException e) {
+                    throw e;
+                } catch (Throwable t) {
+                    // out of memory, most likely. Until 0.5.2 this ended the thread, and on Android
+                    // a thread that ends so takes the app with it
+                    rt.internalError("writer", t);
+                    Thread.sleep(RECOVER_MS);
                 }
-            }
-            try {
-                Thread.sleep(GATHER_MS);
-            } catch (InterruptedException ie) {
+            } catch (InterruptedException e) {
                 break;
             }
         }
         runTasks();
     }
 
+    /** Waits for work and does it: tasks, then everything queued. */
+    private void round() throws InterruptedException {
+        runTasks();
+        if (taken.isEmpty()) { // else a round that failed left some, and they come first
+            // a timeout only while bodies hold gathered bytes (until they are due): every offer,
+            // and every task posted (attach, detach, control, stop), wakes it
+            taken = queue.take(taken, due);
+        }
+        sendGathered();
+        Event.Dropped dropped = queue.takeDropped(rt.platform.nanoTime());
+        int events = taken.size();
+        if (dropped != null && !emit(dropped)) {
+            queue.notReported(dropped);
+        }
+        // each event is let go once it is written: its bytes are in its frame
+        for (Event e; (e = taken.pollFirst()) != null; ) {
+            if (!emit(e)) {
+                queue.lost(e);
+            }
+        }
+        if (events > KEEP) {
+            taken = new ArrayDeque<>();
+        }
+        if (events == 0 && dropped == null) {
+            return;
+        }
+        if (client != null) {
+            try {
+                client.flush();
+            } catch (IOException ex) {
+                dropClient();
+            }
+        }
+        Thread.sleep(GATHER_MS);
+    }
+
     /** The bytes bodies gathered that have waited long enough; their chunks go in the next round. */
-    private void sendGathered(List<Txn.Body> due) {
+    private void sendGathered() {
         for (Txn.Body body : due) {
             try {
                 body.sendDue();
@@ -97,29 +121,41 @@ final class EventWriter implements Runnable {
         }
     }
 
-    private void emit(Event e) {
+    /** Encodes, keeps and sends one event; false when it could not be encoded. */
+    private boolean emit(Event e) {
         byte[] frame;
         try {
             frame = e.encode(nextSeq);
         } catch (Throwable t) {
             rt.internalError("encode", t);
-            return;
+            return false;
         }
         long seq = nextSeq++;
-        ring.add(seq, e, frame);
-        if (client != null) {
+        try {
+            ring.add(seq, e, frame);
+        } catch (Throwable t) {
+            rt.internalError("ring", t); // a host that connects later misses it
+        }
+        ClientSession c = client;
+        if (c != null) {
             try {
-                client.write(frame);
+                c.write(frame);
             } catch (IOException ex) {
+                dropClient();
+            } catch (Throwable t) {
+                // the frame may be out in part: the host connects again and resumes
+                rt.internalError("writer.send", t);
                 dropClient();
             }
         }
+        return true;
     }
 
     private void dropClient() {
-        if (client != null) {
-            client.close();
+        ClientSession c = client;
+        if (c != null) {
             client = null;
+            c.close();
         }
     }
 
@@ -133,8 +169,8 @@ final class EventWriter implements Runnable {
                     client.close();
                     client = null;
                 }
-                List<ReplayRing.Entry> backlog = ring.after(resumeAfterSeq);
                 try {
+                    List<ReplayRing.Entry> backlog = ring.after(resumeAfterSeq);
                     Json begin = new Json().obj().kv("t", "replay").kv("phase", "begin");
                     if (!backlog.isEmpty()) {
                         begin.kv("from_seq", backlog.get(0).seq).kv("to_seq", backlog.get(backlog.size() - 1).seq);
@@ -148,6 +184,10 @@ final class EventWriter implements Runnable {
                     client = session;
                 } catch (IOException ex) {
                     session.close();
+                } catch (Throwable t) {
+                    // no memory for the backlog, say: the host sees the connection end and tries again
+                    session.close();
+                    rt.internalError("writer.attach", t);
                 }
             }
         });

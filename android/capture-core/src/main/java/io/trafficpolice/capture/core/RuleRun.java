@@ -26,8 +26,12 @@ import java.util.zip.InflaterInputStream;
  * application is reported as a {@code rule} event when the request is being recorded.
  */
 public final class RuleRun {
-    /** Bodies larger than this are not rewritten; the original then streams through. */
-    public static final int BODY_LIMIT = 32 * 1024 * 1024;
+    /**
+     * Bodies larger than this are not rewritten; the original then streams through. Editing a text
+     * takes about seven times its size for a moment, so in a small heap less is let in (32 MiB
+     * from 256 MB on, what a phone gives an app).
+     */
+    static final int BODY_LIMIT = (int) Math.min(32L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 8);
     private static final Charset UTF_8 = Charset.forName("UTF-8");
     private static final long SLEEP_SLICE_MS = 50;
 
@@ -124,6 +128,8 @@ public final class RuleRun {
 
     private final CaptureRuntime rt;
     private final List<RuleSet.Rule> rules;
+    /** Why {@link #read} did not get the whole body. */
+    private String unread;
 
     private RuleRun(CaptureRuntime rt, List<RuleSet.Rule> rules) {
         this.rt = rt;
@@ -298,9 +304,35 @@ public final class RuleRun {
     }
 
     /**
+     * Reads a response's whole body, for {@link #editResponse}; null when it is too large for
+     * that, there is no memory for it, or it breaks off (its body actions are then skipped, and
+     * say why). Whatever comes of it, the app reads its body from {@code body}.
+     */
+    public byte[] read(OriginalBody body) {
+        try {
+            byte[] whole = body.load(BODY_LIMIT);
+            if (whole == null) {
+                unread = "the response body is over " + size(BODY_LIMIT);
+            }
+            return whole;
+        } catch (OutOfMemoryError e) {
+            unread = NO_MEMORY;
+        } catch (IOException | RuntimeException | Error e) {
+            unread = "the response body could not be read whole: " + e;
+        }
+        return null;
+    }
+
+    private static final String NO_MEMORY = "the app has no memory left to edit the response body";
+
+    private static String size(int bytes) {
+        return bytes >= 1 << 20 ? (bytes >> 20) + " MiB" : (bytes >> 10) + " KiB";
+    }
+
+    /**
      * Applies the response actions to the response the network gave. {@code original} is its
-     * whole body, as received (still Content-Encoded), when {@link #editsBody()}, or null when it
-     * was larger than {@link #BODY_LIMIT} (body actions are then skipped). Records the rule event
+     * whole body, as received (still Content-Encoded), when {@link #editsBody()}, or null when
+     * {@link #read} did not get it (body actions are then skipped). Records the rule event
      * (and a new body as {@code dir = 2}) on {@code txn}. Returns null when nothing changed.
      */
     public Delivered editResponse(int code, String message, String[] headers, byte[] original, Txn txn) {
@@ -312,7 +344,6 @@ public final class RuleRun {
         boolean statusChanged = false;
         boolean headersChanged = false;
         byte[] body = null;
-        boolean bodyTooLarge = original == null && editsBody();
         for (RuleSet.Rule r : rules) {
             for (RuleSet.Action a : r.actions) {
                 switch (a.type) {
@@ -338,8 +369,8 @@ public final class RuleRun {
                         break;
                     }
                     case "body": {
-                        if (bodyTooLarge) {
-                            skipped(r, "the response body is over " + (BODY_LIMIT >> 20) + " MiB");
+                        if (original == null) {
+                            skipped(r, unread);
                             break;
                         }
                         body = a.body;
@@ -356,66 +387,27 @@ public final class RuleRun {
                         break;
                     }
                     case "replace": {
-                        if (bodyTooLarge) {
-                            skipped(r, "the response body is over " + (BODY_LIMIT >> 20) + " MiB");
+                        if (original == null) {
+                            skipped(r, unread);
                             break;
                         }
-                        byte[] current = body;
-                        if (current == null) {
-                            String encoding = first(h, "Content-Encoding");
-                            try {
-                                current = decode(original, encoding);
-                            } catch (IOException e) {
-                                skipped(r, "the body could not be decoded (" + encoding + "): " + e.getMessage());
-                                break;
-                            }
-                            if (current == null) {
-                                skipped(r, "Content-Encoding " + encoding + " cannot be decoded on the device");
-                                break;
-                            }
-                        }
-                        Charset cs = charset(first(h, "Content-Type"));
-                        String text = new String(current, cs);
-                        long n = 0;
-                        String edited;
-                        if (a.regex != null) {
-                            Matcher m = a.regex.matcher(text);
-                            StringBuffer sb = new StringBuffer(text.length());
-                            try {
-                                while (m.find()) {
-                                    n++;
-                                    m.appendReplacement(sb, a.with);
-                                }
-                            } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
-                                // "$" without a group after it, or a group the pattern does not have
-                                skipped(r, "its replacement does not fit the pattern: " + e.getMessage());
-                                break;
-                            } catch (StackOverflowError e) {
-                                // java.util.regex recurses, e.g. (a|b)* once per character
-                                skipped(r, "the pattern needs more stack than the app's thread has on this body");
-                                break;
-                            }
-                            m.appendTail(sb);
-                            edited = sb.toString();
-                        } else {
-                            StringBuilder sb = new StringBuilder(text.length());
-                            int from = 0;
-                            int at;
-                            while ((at = text.indexOf(a.find, from)) >= 0) {
-                                sb.append(text, from, at).append(a.with);
-                                from = at + a.find.length();
-                                n++;
-                            }
-                            sb.append(text, from, text.length());
-                            edited = sb.toString();
-                        }
                         Change c = new Change("body_edit");
-                        c.matches = n;
+                        try {
+                            byte[] edited = replace(a, body == null ? original : body,
+                                    body == null ? first(h, "Content-Encoding") : null,
+                                    charset(first(h, "Content-Type")), c);
+                            if (edited != null) {
+                                body = edited;
+                            }
+                        } catch (Skipped e) {
+                            skipped(r, e.getMessage());
+                            break;
+                        } catch (OutOfMemoryError e) {
+                            skipped(r, NO_MEMORY);
+                            break;
+                        }
                         changes.add(c);
                         acted.add(r);
-                        if (n > 0) {
-                            body = edited.getBytes(cs);
-                        }
                         break;
                     }
                     default:
@@ -463,6 +455,65 @@ public final class RuleRun {
             }
         }
         return d;
+    }
+
+    /** Why an action cannot be applied to this body. */
+    private static final class Skipped extends Exception {
+        private static final long serialVersionUID = 1;
+
+        Skipped(String why) {
+            super(why, null, false, false);
+        }
+    }
+
+    /**
+     * A replace action on a body's text; null when it finds nothing. How often it found something
+     * goes into {@code c}.
+     */
+    private static byte[] replace(RuleSet.Action a, byte[] body, String encoding, Charset cs, Change c) throws Skipped {
+        byte[] decoded;
+        try {
+            decoded = decode(body, encoding);
+        } catch (IOException e) {
+            throw new Skipped("the body could not be decoded (" + encoding + "): " + e.getMessage());
+        }
+        if (decoded == null) {
+            throw new Skipped("Content-Encoding " + encoding + " cannot be decoded on the device");
+        }
+        String text = new String(decoded, cs);
+        long n = 0;
+        String edited;
+        if (a.regex != null) {
+            Matcher m = a.regex.matcher(text);
+            StringBuffer sb = new StringBuffer(text.length());
+            try {
+                while (m.find()) {
+                    n++;
+                    m.appendReplacement(sb, a.with);
+                }
+            } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+                // "$" without a group after it, or a group the pattern does not have
+                throw new Skipped("its replacement does not fit the pattern: " + e.getMessage());
+            } catch (StackOverflowError e) {
+                // java.util.regex recurses, e.g. (a|b)* once per character
+                throw new Skipped("the pattern needs more stack than the app's thread has on this body");
+            }
+            m.appendTail(sb);
+            edited = sb.toString();
+        } else {
+            StringBuilder sb = new StringBuilder(text.length());
+            int from = 0;
+            int at;
+            while ((at = text.indexOf(a.find, from)) >= 0) {
+                sb.append(text, from, at).append(a.with);
+                from = at + a.find.length();
+                n++;
+            }
+            sb.append(text, from, text.length());
+            edited = sb.toString();
+        }
+        c.matches = n;
+        return n > 0 ? edited.getBytes(cs) : null;
     }
 
     /** Unless every rule that changed something opted out with {@code cache_rewrites}. */
@@ -575,29 +626,15 @@ public final class RuleRun {
                 return null;
             }
             try {
-                bytes = readAll(in, BODY_LIMIT);
+                bytes = new OriginalBody(in).load(BODY_LIMIT);
             } finally {
                 in.close();
             }
             if (bytes == null) {
-                throw new IOException("decoded body over " + (BODY_LIMIT >> 20) + " MiB");
+                throw new IOException("decoded body over " + size(BODY_LIMIT));
             }
         }
         return bytes;
-    }
-
-    /** Reads to the end, or returns null past {@code limit} bytes. */
-    static byte[] readAll(InputStream in, int limit) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buf = new byte[16 * 1024];
-        int n;
-        while ((n = in.read(buf)) != -1) {
-            if (out.size() + n > limit) {
-                return null;
-            }
-            out.write(buf, 0, n);
-        }
-        return out.toByteArray();
     }
 
     /** The usual reason phrase for a status code ("" for others). */

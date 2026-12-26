@@ -8,6 +8,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** The capture runtime of one app process: wiring, configuration, diagnostics, {@code hello}. */
 public final class CaptureRuntime {
@@ -29,11 +31,17 @@ public final class CaptureRuntime {
          */
         public Clients lateClients;
         public boolean okhttp;
-        /** The replay ring (PROTOCOL.md §6): this many transactions at most, in this much memory. */
+        /**
+         * The replay ring (PROTOCOL.md §6): this many transactions at most, in this much memory
+         * (32 MB, or a quarter of the most the app's heap may grow to where that is less).
+         */
         public int ringTxns = 1000;
-        public long ringBytes = 32L * 1024 * 1024;
-        /** Memory the events waiting for the writer may take (their estimated size). */
-        public long queueBytes = 8L * 1024 * 1024;
+        public long ringBytes = Math.min(32L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 4);
+        /**
+         * Memory the events waiting for the writer may take, by their estimated size (8 MB, or a
+         * sixteenth of that heap).
+         */
+        public long queueBytes = Math.min(8L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 16);
         public CaptureConfig config = CaptureConfig.defaults();
         /** Fixed instance id (tests); random when null. */
         public String instance;
@@ -63,6 +71,9 @@ public final class CaptureRuntime {
     private final TrafficSampler sampler;
     private final List<String> capabilities = new ArrayList<>();
     private final Set<String> reported = Collections.synchronizedSet(new HashSet<String>());
+    /** Our own errors by site; the first {@link #LOGGED_ERRORS} of each are logged. */
+    private final ConcurrentHashMap<String, AtomicInteger> errors = new ConcurrentHashMap<>();
+    private static final int LOGGED_ERRORS = 10;
     private volatile CaptureConfig config;
     /** The connected host's rules; they apply only while that host is connected. */
     private volatile RuleSet rules = RuleSet.EMPTY;
@@ -87,8 +98,7 @@ public final class CaptureRuntime {
         if (traffic) {
             capabilities.add("traffic");
         }
-        this.writerThread = new Thread(writer, "traffic-police-writer");
-        this.writerThread.setDaemon(true);
+        this.writerThread = thread(writer, "traffic-police-writer");
         this.sampler = traffic ? new TrafficSampler(this, options.trafficIntervalMillis) : null;
     }
 
@@ -198,9 +208,23 @@ public final class CaptureRuntime {
 
     /** Serves one authorized host connection on a new thread. */
     public void serve(Transport transport) {
-        Thread t = new Thread(new ClientSession(this, transport), "traffic-police-client");
+        thread(new ClientSession(this, transport), "traffic-police-client").start();
+    }
+
+    /**
+     * A thread of ours. What escapes it is reported and ends that thread only: the app's handler,
+     * which on Android ends the process, does not hear of it.
+     */
+    public Thread thread(Runnable body, final String name) {
+        Thread t = new Thread(body, name);
         t.setDaemon(true);
-        t.start();
+        t.setUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread thread, Throwable e) {
+                internalError(name, e);
+            }
+        });
+        return t;
     }
 
     /** Whether a host is attached and receiving events. */
@@ -226,15 +250,38 @@ public final class CaptureRuntime {
     }
 
     /**
-     * A bug in our own code. Logged, reported once per site as a diagnostic, and never thrown into
-     * the app.
+     * A bug in our own code, or no memory left for it. Logged, reported once per site as a
+     * diagnostic, and never thrown into the app: every hook calls this from its {@code catch}, on
+     * the app's threads. Until 0.5.2 it threw when the app was out of memory, as writing the log
+     * line needs some, and that ended the app.
      */
     public void internalError(String site, Throwable t) {
-        platform.log(Platform.LOG_WARN, "traffic-police internal error in " + site, t);
-        if (reported.add("internal:" + site)) {
-            Map<String, String> data = new LinkedHashMap<>();
-            data.put("site", site);
-            diag("warn", "internal_error", site + ": " + t, data);
+        try {
+            if (t instanceof OutOfMemoryError) {
+                ring.clear(); // the app needs it more
+            }
+            AtomicInteger count = errors.get(site);
+            if (count == null) {
+                AtomicInteger first = new AtomicInteger();
+                count = errors.putIfAbsent(site, first);
+                if (count == null) {
+                    count = first;
+                }
+            }
+            int n = count.incrementAndGet();
+            if (n <= LOGGED_ERRORS) {
+                platform.log(Platform.LOG_WARN, "traffic-police internal error in " + site
+                        + (n == LOGGED_ERRORS ? " (the last of these that is logged)" : ""), t);
+            }
+            String key = "internal:" + site;
+            if (!reported.contains(key)) {
+                Map<String, String> data = new LinkedHashMap<>();
+                data.put("site", site);
+                diag("warn", "internal_error", site + ": " + t, data);
+                reported.add(key);
+            }
+        } catch (Throwable ignored) {
+            // no memory to say so either; the site's next error may find some
         }
     }
 

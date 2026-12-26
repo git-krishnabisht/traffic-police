@@ -74,7 +74,7 @@ final class TeeResponseBody extends ResponseBody {
     }
 
     private final class TeeSource extends ForwardingSource {
-        private final Buffer scratch = new Buffer();
+        private final Copied copied = new Copied();
         private boolean first = true;
 
         TeeSource(Source delegate) {
@@ -109,9 +109,8 @@ final class TeeResponseBody extends ResponseBody {
                         }
                     }
                     if (txn.response.wantsBytes()) {
-                        sink.copyTo(scratch, sink.size() - n, n);
-                        byte[] bytes = scratch.readByteArray();
-                        txn.response.write(bytes, 0, bytes.length);
+                        txn.response.write(copied.of(sink, sink.size() - n), (int) n);
+                        copied.done();
                     } else {
                         txn.response.skip(n);
                     }
