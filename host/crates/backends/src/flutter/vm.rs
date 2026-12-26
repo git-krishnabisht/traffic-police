@@ -1,16 +1,18 @@
-//! The Dart VM service's JSON-RPC 2.0 over [`super::ws`]: calls with string ids, and the
-//! `streamNotify` events that arrive between replies, kept for the caller.
+//! The Dart VM service's JSON-RPC 2.0 over [`super::ws`]: calls with string ids, their replies in
+//! whatever order they come (an isolate paused in a debugger answers when it runs again, the
+//! others at once), and the `streamNotify` events between them.
 //!
 //! A message is first read for what it is (its method, id and error, the rest skipped), and only
-//! a call's own reply is read whole, by the caller's reader: a reply can hold a body of tens of
-//! megabytes as an array of numbers, which as JSON values (with `preserve_order`, about 80
-//! bytes each) would take gigabytes.
+//! a reply somebody waits for is read whole, by that caller's reader: a reply can hold a body of
+//! tens of megabytes as an array of numbers, which as JSON values (with `preserve_order`, about
+//! 80 bytes each) would take gigabytes.
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
 
 use super::ws::{Connected, WebSocket};
 
@@ -48,24 +50,55 @@ struct Envelope {
     error: Option<Value>,
 }
 
-impl Envelope {
-    fn is_event(&self) -> bool {
-        self.method.as_deref() == Some("streamNotify")
-    }
-}
-
 /// A reply's result, read as `T`.
 #[derive(Deserialize)]
-struct Reply<T> {
+struct Outcome<T> {
     #[serde(default = "Option::default")]
     result: Option<T>,
+}
+
+/// What the VM service sent.
+#[derive(Debug)]
+pub enum Message {
+    /// A `streamNotify`.
+    Event(Value),
+    /// The reply to the call with this number ([`Vm::send`]).
+    Reply(u64, Reply),
+}
+
+/// A reply, not read yet: the whole message, `{"jsonrpc", "id", "result"}` or an error.
+#[derive(Debug)]
+pub struct Reply {
+    text: String,
+    error: Option<Value>,
+}
+
+impl Reply {
+    /// Its result as JSON.
+    pub fn json(&self) -> Result<Value, RpcError> {
+        self.read(|text| serde_json::from_str::<Outcome<Value>>(text).map(|r| r.result.unwrap_or(Value::Null)))
+    }
+
+    /// Its result, from the whole message, with `read`.
+    pub fn read<T>(&self, read: impl FnOnce(&str) -> serde_json::Result<T>) -> Result<T, RpcError> {
+        if let Some(e) = &self.error {
+            return Err(RpcError::Rpc(
+                e["code"].as_i64().unwrap_or(0),
+                e["message"].as_str().unwrap_or("error").to_string(),
+                e["data"]["details"].as_str().map(str::to_string),
+            ));
+        }
+        // JSON-RPC's code for a reply that does not parse
+        read(&self.text).map_err(|e| RpcError::Rpc(-32700, format!("the reply did not read: {e}"), None))
+    }
 }
 
 /// One connection to the VM service (or to DDS in front of it).
 pub struct Vm {
     ws: WebSocket,
-    next_id: u64,
-    events: VecDeque<Value>,
+    last_id: u64,
+    /// What came while [`Vm::call`] waited for its reply.
+    queue: VecDeque<Message>,
 }
 
 /// Where a connection attempt went.
@@ -97,89 +130,67 @@ pub fn ws_target(uri: &str) -> Option<(String, u16, String)> {
 }
 
 impl Vm {
-    /// Opens the VM service at `host:port` with its auth-code path (`/<token>/ws`).
-    pub async fn open(host: &str, port: u16, path: &str) -> Result<Open, RpcError> {
-        let attempt = tokio::time::timeout(Duration::from_secs(5), super::ws::connect(host, port, path)).await;
+    /// Opens the VM service that `stream` reaches, with its auth-code path (`/<token>/ws`).
+    pub async fn open(stream: TcpStream, authority: &str, path: &str) -> Result<Open, RpcError> {
+        let attempt = tokio::time::timeout(Duration::from_secs(5), super::ws::connect(stream, authority, path)).await;
         match attempt {
             Err(_) => Err(RpcError::Timeout),
             Ok(Err(e)) => Err(RpcError::Io(e.to_string())),
             Ok(Ok(Connected::Redirect(l))) => Ok(Open::Redirect(l)),
-            Ok(Ok(Connected::Open(ws))) => Ok(Open::Vm(Vm { ws, next_id: 1, events: VecDeque::new() })),
+            Ok(Ok(Connected::Open(ws))) => Ok(Open::Vm(Vm { ws, last_id: 0, queue: VecDeque::new() })),
         }
     }
 
-    /// Calls `method`; events that arrive meanwhile are kept (see [`Vm::take_events`]).
-    pub async fn call(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, RpcError> {
-        self.call_with(method, params, timeout, |reply| {
-            serde_json::from_str::<Reply<Value>>(reply).map(|r| r.result.unwrap_or(Value::Null))
-        })
-        .await
+    /// Calls `method` without waiting: its reply comes from [`Vm::recv`], with the number
+    /// returned here. A call for a paused isolate is answered once the isolate runs again.
+    pub async fn send(&mut self, method: &str, params: Value) -> Result<u64, RpcError> {
+        self.last_id += 1;
+        let request =
+            json!({ "jsonrpc": "2.0", "id": format!("tp{}", self.last_id), "method": method, "params": params });
+        self.ws.send_text(&request.to_string()).await.map_err(|e| RpcError::Io(e.to_string()))?;
+        Ok(self.last_id)
     }
 
-    /// Calls `method`, reading its reply (the whole message, `{"jsonrpc", "id", "result"}`)
-    /// with `read`; events that arrive meanwhile are kept.
-    pub async fn call_with<T>(
-        &mut self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-        read: impl FnOnce(&str) -> serde_json::Result<T>,
-    ) -> Result<T, RpcError> {
-        let id = format!("tp{}", self.next_id);
-        self.next_id += 1;
-        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        self.ws.send_text(&request.to_string()).await.map_err(|e| RpcError::Io(e.to_string()))?;
-        let deadline = tokio::time::Instant::now() + timeout;
+    /// The next message; `Err(Closed)` when the connection ended. Cancel-safe.
+    pub async fn recv(&mut self) -> Result<Message, RpcError> {
+        match self.queue.pop_front() {
+            Some(m) => Ok(m),
+            None => self.read().await,
+        }
+    }
+
+    async fn read(&mut self) -> Result<Message, RpcError> {
         loop {
-            let text = match tokio::time::timeout_at(deadline, self.ws.recv_text()).await {
-                Err(_) => return Err(RpcError::Timeout),
-                Ok(Err(e)) => return Err(RpcError::Io(e.to_string())),
-                Ok(Ok(None)) => return Err(RpcError::Closed),
-                Ok(Ok(Some(t))) => t,
+            let text = match self.ws.recv_text().await {
+                Err(e) => return Err(RpcError::Io(e.to_string())),
+                Ok(None) => return Err(RpcError::Closed),
+                Ok(Some(t)) => t,
             };
             let Ok(m) = serde_json::from_str::<Envelope>(&text) else { continue };
-            if m.is_event() {
+            if m.method.as_deref() == Some("streamNotify") {
                 if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                    self.events.push_back(v);
+                    return Ok(Message::Event(v));
                 }
-                continue;
+            } else if let Some(id) =
+                m.id.as_ref().and_then(Value::as_str).and_then(|i| i.strip_prefix("tp")?.parse().ok())
+            {
+                return Ok(Message::Reply(id, Reply { text, error: m.error }));
             }
-            // a late reply to a call that timed out is dropped
-            if m.id.as_ref().and_then(Value::as_str) != Some(id.as_str()) {
-                continue;
-            }
-            if let Some(e) = m.error {
-                return Err(RpcError::Rpc(
-                    e["code"].as_i64().unwrap_or(0),
-                    e["message"].as_str().unwrap_or("error").to_string(),
-                    e["data"]["details"].as_str().map(str::to_string),
-                ));
-            }
-            // JSON-RPC's code for a reply that does not parse
-            return read(&text).map_err(|e| RpcError::Rpc(-32700, format!("the reply did not read: {e}"), None));
         }
     }
 
-    /// Waits up to `d` for an event; `Err(Closed)` when the connection ended. Cancel-safe.
-    pub async fn next_event(&mut self, d: Duration) -> Result<Option<Value>, RpcError> {
-        if let Some(e) = self.events.pop_front() {
-            return Ok(Some(e));
+    /// Calls `method` and waits for its result; what else arrives meanwhile is kept.
+    pub async fn call(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, RpcError> {
+        let id = self.send(method, params).await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match tokio::time::timeout_at(deadline, self.read()).await {
+                Err(_) => return Err(RpcError::Timeout),
+                Ok(Err(e)) => return Err(e),
+                Ok(Ok(Message::Reply(i, reply))) if i == id => return reply.json(),
+                Ok(Ok(m)) => self.queue.push_back(m),
+            }
         }
-        match tokio::time::timeout(d, self.ws.recv_text()).await {
-            Err(_) => Ok(None),
-            Ok(Err(e)) => Err(RpcError::Io(e.to_string())),
-            Ok(Ok(None)) => Err(RpcError::Closed),
-            // anything else is a late reply, read no further
-            Ok(Ok(Some(t))) => match serde_json::from_str::<Envelope>(&t) {
-                Ok(m) if m.is_event() => Ok(serde_json::from_str::<Value>(&t).ok()),
-                _ => Ok(None),
-            },
-        }
-    }
-
-    /// Events that arrived during calls.
-    pub fn take_events(&mut self) -> Vec<Value> {
-        self.events.drain(..).collect()
     }
 
     pub async fn close(mut self) {

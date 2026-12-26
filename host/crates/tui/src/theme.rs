@@ -357,6 +357,14 @@ impl Theme {
         self.c((mix(color.0), mix(color.1), mix(color.2)))
     }
 
+    /// A color behind a box over the screen: half way to the ground.
+    pub fn behind(&self, color: Color) -> Color {
+        match color {
+            Color::Rgb(r, g, b) => self.faded((r, g, b), 0.55),
+            other => other,
+        }
+    }
+
     pub fn recv_rgb(&self) -> (u8, u8, u8) {
         self.rgb.recv
     }
@@ -397,6 +405,14 @@ impl Theme {
     pub fn title(&self) -> Style {
         self.text().add_modifier(Modifier::BOLD)
     }
+    /// A box's title and its active tab: bold, in the accent while the box has the focus.
+    pub fn heading(&self, focused: bool) -> Style {
+        if focused { self.accent().add_modifier(Modifier::BOLD) } else { self.title() }
+    }
+    /// A tab on a box's border.
+    pub fn tab(&self, active: bool, focused: bool) -> Style {
+        if active { self.heading(focused) } else { self.dim() }
+    }
     pub fn border(&self, focused: bool) -> Style {
         if focused { self.accent() } else { self.fg(self.rgb.border) }
     }
@@ -407,8 +423,15 @@ impl Theme {
             Style::default().bg(self.c(self.rgb.sel_bg))
         }
     }
-    pub fn selected_bg(&self) -> Option<Color> {
-        (!self.mono()).then(|| self.c(self.rgb.sel_bg))
+    /// The selected row of a list: on a softer ground while another box has the focus, its text
+    /// as bright as ever. (Until 0.5.2 the text was dimmed instead, which left the open request's
+    /// row the hardest one to read.)
+    pub fn selected_row(&self, focused: bool) -> Style {
+        match (focused, self.mono()) {
+            (true, _) => self.selected(),
+            (false, true) => self.selected().add_modifier(Modifier::DIM),
+            (false, false) => Style::default().bg(self.faded(self.rgb.sel_bg, 0.45)),
+        }
     }
     pub fn graph_selection_bg(&self) -> Option<Color> {
         (!self.mono()).then(|| self.c(self.rgb.graph_sel))

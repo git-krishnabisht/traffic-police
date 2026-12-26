@@ -5,6 +5,7 @@
 //! leaves the rest of it as it was (comments, blank lines, the other rules); `$EDITOR` stays one
 //! key away.
 
+use std::ops::Range;
 use std::path::PathBuf;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -14,16 +15,22 @@ use ratatui::style::Modifier;
 use ratatui::text::Span;
 use traffic_police_core::project::DIR;
 use traffic_police_core::ruleform::{
-    self, ACTION_TYPES, ActionDraft, ActionSlot, BodySource, EXCEPTIONS, Field, HEADER_OPS, METHODS, PatternDraft,
-    PatternKind, RuleDraft,
+    self, ACTION_TYPES, ActionDraft, ActionSlot, BodySource, EXCEPTIONS, Field, HEADER_OPS, METHODS, Matcher,
+    PatternDraft, PatternKind, RuleDraft,
 };
 use traffic_police_core::rules::{self, RulesFile};
 use tui_input::Input;
 use tui_input::backend::crossterm::EventHandler;
 
-use crate::actions::Action;
-use crate::app::{App, Overlay, Target, View};
+use crate::actions::{Action, Keymap};
+use crate::app::{App, Focus, Overlay, Target, View};
+use crate::cells::{cols, truncate};
+use crate::input;
+use crate::rules::gone;
+use crate::scroll::Scroll;
 use crate::share::{Menu, MenuAction, MenuItem};
+use crate::theme::Theme;
+use crate::ui::tick;
 
 /// A field of an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,8 +115,8 @@ pub struct RuleForm {
     pub problems: Vec<(Field, String)>,
     /// How many captured requests the match selects, or why it cannot be tried here.
     pub matches: Result<(usize, usize), String>,
-    /// The first line shown.
-    pub top: usize,
+    /// The part of its lines on screen.
+    pub list: Scroll,
     /// Where `.traffic-police/` is (body files are read from there).
     base: PathBuf,
     /// The ids of the file's other rules.
@@ -132,7 +139,7 @@ impl RuleForm {
             editing: None,
             problems: Vec::new(),
             matches: Ok((0, 0)),
-            top: 0,
+            list: Scroll::default(),
             base,
             others,
         };
@@ -248,6 +255,95 @@ impl RuleForm {
         }
     }
 
+    /// How the text of a line matches (the host, the path and a query parameter's value), shown
+    /// before it.
+    fn pattern_kind(&self, row: Row) -> Option<PatternKind> {
+        let d = &self.draft;
+        match row {
+            Row::Host => Some(d.host.kind),
+            Row::Path => Some(d.path.kind),
+            Row::QueryValue(i) => d.query.get(i).map(|q| q.1.kind),
+            _ => None,
+        }
+    }
+
+    /// What left and right go through on a line; `None` where they do nothing.
+    fn choices(&self, row: Row) -> Option<&'static str> {
+        Some(match row {
+            Row::Methods => "the methods",
+            Row::Scheme => "any, http, https",
+            Row::Host | Row::Path | Row::QueryValue(_) => "exact, glob, regex",
+            Row::Action(_) => "another type",
+            Row::ActionField(_, Key::Exception) => "another one",
+            Row::ActionField(_, Key::Op) => "set, add, remove",
+            Row::ActionField(_, Key::Source) => "text, a file in .traffic-police/, base64",
+            _ => return None,
+        })
+    }
+
+    /// The keys that do something where the cursor is, and what (for the footer).
+    pub(crate) fn hints(&self) -> Vec<(&'static [Action], &'static str)> {
+        use Action as A;
+        let row = self.row();
+        let mut hints: Vec<(&'static [Action], &'static str)> = vec![(&[A::Up, A::Down], "move")];
+        if self.choices(row).is_some() {
+            hints.push((&[A::Left, A::Right], "choose"));
+        }
+        let enter = match row {
+            Row::AddQuery | Row::AddAction => "add",
+            Row::Matches => "list them",
+            Row::Enabled | Row::CacheRewrites | Row::Methods | Row::ActionField(_, Key::Regex) => "on/off",
+            r if self.multi_line(r) => "",
+            r if self.text_of(r).is_some() => "edit",
+            _ => "",
+        };
+        if !enter.is_empty() {
+            hints.push((&[A::Activate], enter));
+        }
+        hints.extend([(&[A::SaveRule] as &[_], "save"), (&[A::Back], "leave"), (&[A::AddItem], "add an action")]);
+        if matches!(row, Row::Action(_) | Row::ActionField(..)) {
+            hints.extend([(&[A::RemoveItem] as &[_], "remove"), (&[A::MoveUp, A::MoveDown], "move the action")]);
+        } else if matches!(row, Row::QueryName(_) | Row::QueryValue(_)) {
+            hints.push((&[A::RemoveItem], "remove"));
+        }
+        hints.extend([(&[A::EditFile] as &[_], "$EDITOR"), (&[A::Help], "help")]);
+        hints
+    }
+
+    /// The text being typed goes into its field.
+    fn typed(&mut self) {
+        let row = self.row();
+        if let Some(v) = self.editing.as_ref().map(|(input, _)| input.value().to_string()) {
+            self.set_text(row, v);
+        }
+    }
+
+    /// The cursor on line `i`; typing in another line ends, its text kept.
+    pub fn click(&mut self, i: usize) {
+        if i != self.cursor {
+            self.editing = None;
+        }
+        if self.rows().get(i).is_some_and(|r| r.selectable()) {
+            self.cursor = i;
+        }
+    }
+
+    /// The wheel: the cursor goes `by` lines, and the view with it. Not while a field is typed
+    /// in.
+    pub(crate) fn wheel(&mut self, by: isize) {
+        if self.editing.is_none() {
+            self.move_cursor(by.signum(), by.unsigned_abs());
+        }
+    }
+
+    /// The cursor on a line that can be chosen, after lines went: where it is, or the last one
+    /// before it.
+    fn settle(&mut self) {
+        let rows = self.rows();
+        let last = self.cursor.min(rows.len().saturating_sub(1));
+        self.cursor = (0..=last).rev().find(|&i| rows[i].selectable()).unwrap_or(0);
+    }
+
     /// A text that cannot be typed into on one line (a body with line breaks): `$EDITOR` it is.
     fn multi_line(&self, row: Row) -> bool {
         self.text_of(row).is_some_and(|t| t.contains('\n'))
@@ -324,30 +420,15 @@ impl RuleForm {
     }
 
     /// The checks again, and the match tried on the captured requests.
-    fn recheck(&mut self, store: &traffic_police_core::store::SessionStore) {
+    pub(crate) fn recheck(&mut self, store: &traffic_police_core::store::SessionStore) {
         let others: Vec<&str> = self.others.iter().map(String::as_str).collect();
         self.problems = self.draft.problems(&others, &self.base);
-        self.matches = match self.draft.wire_match() {
-            None => Err("the match has a problem".into()),
-            Some(m) => {
-                let mut n = 0;
-                let mut err = None;
-                for t in store.txns() {
-                    match ruleform::matches_request(&m, t) {
-                        Ok(true) => n += 1,
-                        Ok(false) => {}
-                        Err(e) => {
-                            err = Some(e);
-                            break;
-                        }
-                    }
-                }
-                match err {
-                    Some(e) => Err(e),
-                    None => Ok((n, store.len())),
-                }
-            }
-        };
+        self.matches = self.matcher().map(|m| (store.txns().iter().filter(|t| m.matches(t)).count(), store.len()));
+    }
+
+    /// The match as it is now, or why it cannot be tried here.
+    fn matcher(&self) -> Result<Matcher, String> {
+        self.draft.wire_match().ok_or_else(|| "the match has a problem".to_string()).and_then(|m| Matcher::new(&m))
     }
 
     fn move_cursor(&mut self, dir: isize, steps: usize) {
@@ -446,7 +527,20 @@ impl App {
         let file = self.rules_path().map(|p| rules::load(&p)).unwrap_or_default();
         let draft = RuleDraft::for_request(&file, self.view_store().txn(txn));
         self.open_form(draft, None);
-        self.flash("a rule that matches the request: add what it does (a), then save (Ctrl+S)");
+        self.flash(format!(
+            "a rule that matches the request{}{}",
+            self.keymap.note(Action::AddItem, "adds what it does"),
+            self.keymap.note(Action::SaveRule, "saves it"),
+        ));
+    }
+
+    /// A paste while a field of the form is typed in goes into it.
+    pub(crate) fn form_paste(&mut self, text: &str) {
+        let Some(form) = &mut self.form else { return };
+        let Some((input, _)) = &mut form.editing else { return };
+        input::insert(input, text);
+        form.typed();
+        self.form_recheck();
     }
 
     /// Keys while the form is open in the Rules view (the caller checked); true when used.
@@ -468,30 +562,44 @@ impl App {
                 }
                 _ => {
                     input.handle_event(&Event::Key(k));
-                    let v = input.value().to_string();
-                    form.set_text(row, v);
+                    form.typed();
                 }
             }
-            let store = self.view_store().clone();
-            if let Some(form) = &mut self.form {
-                form.recheck(&store);
-            }
+            self.form_recheck();
             return true;
         }
         // Space toggles, as in any checklist
         if k.code == KeyCode::Char(' ') && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
-            let row = form.row();
             if form.toggle(row) {
-                let store = self.view_store().clone();
-                if let Some(form) = &mut self.form {
-                    form.recheck(&store);
-                }
+                self.form_recheck();
             }
             return true;
         }
         let Some(a) = self.keymap.action(&k) else { return true };
         self.form_action(a);
         true
+    }
+
+    /// A click on a line: the cursor goes there, and on the line it is on already the click does
+    /// what Enter does.
+    pub(crate) fn form_click(&mut self, i: usize) {
+        self.focus = Focus::List;
+        let Some(form) = &mut self.form else { return };
+        let again = form.cursor == i && form.editing.is_none();
+        form.click(i);
+        if again {
+            self.form_action(Action::Activate);
+        }
+    }
+
+    /// A click on a method: ticked, or not any more.
+    pub(crate) fn form_click_method(&mut self, method: usize) {
+        self.focus = Focus::List;
+        let Some(form) = &mut self.form else { return };
+        form.editing = None;
+        form.go_to(|r| r == Row::Methods);
+        form.chip = method;
+        self.form_action(Action::Pause);
     }
 
     fn form_action(&mut self, a: Action) {
@@ -526,7 +634,8 @@ impl App {
                 Row::AddAction => return self.form_choose_action(),
                 Row::Matches => return self.form_show_matches(),
                 r if form.multi_line(r) => {
-                    self.flash("this text has line breaks: E edits it in $EDITOR");
+                    let edits = self.keymap.note(Action::EditFile, "edits it in $EDITOR");
+                    self.flash(format!("this text has line breaks{edits}"));
                     return;
                 }
                 r => match form.text_of(r) {
@@ -539,11 +648,14 @@ impl App {
             Action::RemoveItem => match row {
                 Row::Action(i) | Row::ActionField(i, _) => {
                     form.draft.actions.remove(i);
-                    form.cursor = form.cursor.min(form.rows().len().saturating_sub(1));
+                    // on the action that took its place, or the one before it
+                    let i = i.min(form.draft.actions.len().saturating_sub(1));
+                    form.go_to(|r| r == Row::Action(i) || r == Row::AddAction);
                     changed = true;
                 }
                 Row::QueryName(i) | Row::QueryValue(i) => {
                     form.draft.query.remove(i);
+                    form.settle();
                     changed = true;
                 }
                 _ => {}
@@ -561,7 +673,12 @@ impl App {
             Action::SaveRule => return self.form_save(),
             Action::EditFile => {
                 if form.changed() {
-                    self.flash("save the form first (Ctrl+S), or leave it (Esc), then E edits the file");
+                    let keys = &self.keymap;
+                    self.flash(format!(
+                        "the form has changes the file does not{}{}",
+                        keys.note(Action::SaveRule, "saves them"),
+                        keys.note(Action::Back, "leaves the form"),
+                    ));
                     return;
                 }
                 let line =
@@ -578,14 +695,11 @@ impl App {
             }
             Action::Back | Action::Quit => return self.form_leave(),
             Action::Help | Action::Palette => return self.run(a),
-            Action::ViewConnections | Action::ViewThreads => return self.run(a),
+            Action::ViewConnections | Action::ViewThreads | Action::ViewLogdawg => return self.run(a),
             _ => {}
         }
         if changed {
-            let store = self.view_store().clone();
-            if let Some(form) = &mut self.form {
-                form.recheck(&store);
-            }
+            self.form_recheck();
         }
     }
 
@@ -605,13 +719,12 @@ impl App {
                 MenuItem { key, label: what.to_string(), action: MenuAction::AddRuleAction(t) }
             })
             .collect();
-        self.menu = Some(Menu { title: "add an action".into(), items, cursor: 0 });
+        self.menu = Some(Menu::new("Add an action", items));
         self.overlay = Overlay::Menu;
     }
 
     /// The menu's choice: a new action of that type, after the one the cursor is on.
     pub(crate) fn form_add_action(&mut self, kind: &str) {
-        let store = self.view_store().clone();
         let Some(form) = &mut self.form else { return };
         let at = match form.row() {
             Row::Action(i) | Row::ActionField(i, _) => i + 1,
@@ -621,21 +734,25 @@ impl App {
         form.go_to(|r| r == Row::Action(at));
         // straight to its first value
         form.move_cursor(1, 1);
-        form.recheck(&store);
+        self.form_recheck();
     }
 
     /// Enter on the match line: the Connection View lists just what the match selects.
     fn form_show_matches(&mut self) {
         let Some(form) = &self.form else { return };
-        let Some(m) = form.draft.wire_match() else {
-            self.flash("the match has a problem; fix it to see what it selects");
-            return;
+        let m = match form.matcher() {
+            Ok(m) => m,
+            Err(e) => return self.flash(format!("{e}: no requests to list")),
         };
         let label = format!("(the rule form's match: {})", form.draft.id);
         let filter = traffic_police_core::filter::Filter::rule_match(&label, m);
-        self.set_filter_object(filter);
+        self.set_filter(Some(std::sync::Arc::new(filter)));
         self.set_view(View::Connections);
-        self.flash("the requests the rule's match selects (/ to change the filter; 3 back to the form)");
+        self.flash(format!(
+            "the requests the rule's match selects{}{}",
+            self.keymap.note(Action::ViewRules, "goes back to the form"),
+            self.keymap.note(Action::Find, "filters by something else"),
+        ));
     }
 
     fn form_leave(&mut self) {
@@ -664,32 +781,30 @@ impl App {
             return;
         }
         let Some(dir) = self.rules_dir_or_create() else { return };
-        let path = dir.join(rules::FILE);
-        let Some(form) = &self.form else { return };
-        let current = rules::load(&path);
-        // the file may have changed since the form opened (an edit in $EDITOR): find the rule by
-        // the id it had then
-        let index = form.index.and_then(|i| {
-            let id = &form.opened.id;
-            current.entries.iter().position(|e| e.id == *id).or((i < current.entries.len()).then_some(i))
+        let Some(form) = self.form.clone() else { return };
+        let leaves = self.keymap.note(Action::Back, "leaves the form");
+        let opens = self.keymap.note(Action::EditFile, "opens it in $EDITOR");
+        let saved = self.change_rules(&dir.join(rules::FILE), |now| {
+            // the file may have changed since the form opened (an edit in $EDITOR): the rule is the
+            // one with the id it had then, or, renamed there, the one in its place that is new
+            let index = form.index.and_then(|i| {
+                let renamed = || now.entries.get(i).filter(|e| !form.others.contains(&e.id)).map(|_| i);
+                now.entries.iter().position(|e| e.id == form.opened.id).or_else(renamed)
+            });
+            if form.index.is_some() && index.is_none() && now.is_valid() {
+                return Err(format!("{}{leaves}", gone(now)));
+            }
+            let text = form.draft.save_into(&now.text, index);
+            let text = text.map_err(|e| format!("rules.toml does not read ({e}){opens}"))?;
+            match rules::parse(&text, &dir).problems.first() {
+                Some(p) => Err(format!("not saved: {p}")),
+                None => Ok(text),
+            }
         });
-        if form.index.is_some() && index.is_none() {
-            self.flash("the rule is no longer in rules.toml; Esc leaves the form");
-            return;
+        if let Err(why) = saved {
+            return self.flash(why);
         }
-        let text = match form.draft.save_into(&current.text, index) {
-            Ok(t) => t,
-            Err(e) => return self.flash(format!("rules.toml does not read ({e}); E opens it in $EDITOR")),
-        };
-        let check = rules::parse(&text, &dir);
-        if let Some(p) = check.problems.first() {
-            return self.flash(format!("not saved: {p}"));
-        }
-        let id = form.draft.id.clone();
-        if let Err(e) = std::fs::write(&path, text) {
-            return self.flash(format!("cannot write {}: {e}", path.display()));
-        }
-        self.rules_reloaded(rules::load(&path));
+        let id = form.draft.id;
         if let Some(i) = self.rules_file.as_ref().and_then(|f| f.entries.iter().position(|e| e.id == id)) {
             self.rules_cursor = i;
         }
@@ -707,171 +822,164 @@ impl App {
         let n = f.entries.len();
         let from = self.rules_cursor.min(n.saturating_sub(1));
         let Some(to) = (if up { from.checked_sub(1) } else { Some(from + 1).filter(|t| *t < n) }) else { return };
-        let path = f.path.clone();
-        match ruleform::move_rule(&f.text, from, to) {
-            Ok(text) => match std::fs::write(&path, text) {
-                Ok(()) => {
-                    let id = f.entries[from].id.clone();
-                    self.rules_reloaded(rules::load(&path));
-                    self.rules_cursor = to;
-                    self.flash(format!(
-                        "rule {id} moved {} (rules apply in this order)",
-                        if up { "up" } else { "down" }
-                    ));
-                }
-                Err(e) => self.flash(format!("cannot write {}: {e}", path.display())),
-            },
-            Err(e) => self.flash(format!("rules.toml does not read ({e})")),
+        let (path, id, other) = (f.path.clone(), f.entries[from].id.clone(), f.entries[to].id.clone());
+        // past the same neighbor, wherever the two are in the file by now
+        let place = |now: &RulesFile, id: &str| now.entries.iter().position(|e| e.id == *id).ok_or_else(|| gone(now));
+        let moved = self.change_rules(&path, |now| {
+            ruleform::move_rule(&now.text, place(now, &id)?, place(now, &other)?)
+                .map_err(|e| format!("rules.toml does not read ({e})"))
+        });
+        if let Err(why) = moved {
+            return self.flash(why);
         }
+        if let Some(i) = self.rules_file.as_ref().and_then(|f| place(f, &id).ok()) {
+            self.rules_cursor = i;
+        }
+        self.flash(format!("rule {id} moved {} (rules apply in this order)", if up { "up" } else { "down" }));
     }
 }
 
 // --- drawing ---------------------------------------------------------------------------------
 
-/// The form in the Rules view's box.
-pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
+/// The labels' columns.
+const LABEL_W: u16 = 18;
+/// The columns of how a text matches, before it (`glob  `).
+const KIND_W: usize = 6;
+
+/// The columns a line has for its value.
+fn field_width(box_w: u16) -> usize {
+    usize::from(box_w.saturating_sub(LABEL_W + 2))
+}
+
+/// What the bottom border says of the form: its problems, or that it was changed, and how many
+/// captured requests the match selects; then that part alone, for when both have no room.
+pub(crate) fn notes(form: &RuleForm, t: &Theme) -> [Vec<Span<'static>>; 2] {
+    let n = form.problems.len();
+    let state = match n {
+        0 if form.changed() && !form.is_new() => vec![Span::styled("changed", t.accent())],
+        0 => Vec::new(),
+        n => vec![Span::styled(format!("{n} problem{}", if n == 1 { "" } else { "s" }), t.error())],
+    };
+    let matches = match &form.matches {
+        Ok((_, 0)) => Span::styled("no requests captured yet to try the match on", t.dim()),
+        Ok((0, of)) => Span::styled(format!("the match selects none of the {of} captured requests"), t.dim()),
+        Ok((n, of)) => Span::styled(format!("the match selects {n} of the {of} captured requests"), t.text()),
+        Err(e) => Span::styled(e.clone(), t.warn()),
+    };
+    if state.is_empty() {
+        return [vec![matches], Vec::new()];
+    }
+    [[state.clone(), vec![Span::styled(" · ", t.dim()), matches]].concat(), state]
+}
+
+/// The form in the Rules view's box; returns the part of it that shows.
+pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) -> Range<f64> {
     let t = app.theme.clone();
-    let Some(form) = &mut app.form else { return };
+    let Some(form) = &mut app.form else { return 0.0..1.0 };
     let rows = form.rows();
     form.cursor = form.cursor.min(rows.len().saturating_sub(1));
-    let label_w: u16 = 18;
-    let foot_h: u16 = 2;
-    let body_h = usize::from(r.height.saturating_sub(foot_h)).max(1);
+    let width = field_width(r.width);
     // problems show on the line after their field's, so a field and its problem stay together
     let mut lines: Vec<(Option<usize>, Vec<Span<'static>>)> = Vec::new();
     let mut cursor_line = 0;
     for (i, row) in rows.iter().enumerate() {
-        if i == form.cursor {
+        let selected = i == form.cursor;
+        if selected {
             cursor_line = lines.len();
         }
-        let selected = i == form.cursor;
-        lines.push((Some(i), row_spans(form, *row, selected, &t, usize::from(r.width.saturating_sub(label_w + 2)))));
-        if let Some(field) = row.field() {
-            for (_, p) in form.problems.iter().filter(|(f, _)| *f == field) {
-                lines.push((
-                    None,
-                    vec![Span::raw(" ".repeat(usize::from(label_w))), Span::styled(format!("✗ {p}"), t.error())],
-                ));
-            }
-        }
-        if *row == Row::Id {
-            for (_, p) in form.problems.iter().filter(|(f, _)| *f == Field::Rule) {
-                lines.push((None, vec![Span::raw("  "), Span::styled(format!("✗ {p}"), t.error())]));
-            }
+        lines.push((Some(i), row_spans(form, *row, selected, &t, &app.keymap, width)));
+        let own = row.field().filter(|_| !form.problems.is_empty());
+        for (_, p) in form.problems.iter().filter(|(f, _)| Some(*f) == own || (*row == Row::Id && *f == Field::Rule)) {
+            let at = " ".repeat(usize::from(LABEL_W));
+            lines.push((None, vec![Span::raw(at), Span::styled(format!("✗ {p}"), t.error())]));
         }
     }
     // keep the cursor in view
-    if cursor_line < form.top {
-        form.top = cursor_line;
-    } else if cursor_line >= form.top + body_h {
-        form.top = cursor_line + 1 - body_h;
-    }
-    form.top = form.top.min(lines.len().saturating_sub(1));
+    let top = form.list.fit(cursor_line, lines.len(), usize::from(r.height).max(1));
     let mut hits = Vec::new();
-    for (k, (row, spans)) in lines.iter().skip(form.top).take(body_h).enumerate() {
-        let y = r.y + k as u16;
-        if row.is_some_and(|i| i == form.cursor)
-            && let Some(bg) = t.selected_bg()
-        {
-            crate::ui::fill(buf, Rect { x: r.x, y, width: r.width, height: 1 }, t.selected().bg(bg));
+    for (y, (row, spans)) in (r.top()..r.bottom()).zip(lines.into_iter().skip(top)) {
+        if row == Some(form.cursor) {
+            crate::ui::row_ground(buf, r, y, t.selected_row(app.focus == Focus::List));
         }
-        crate::ui::text(buf, r.x, y, r.width, spans.clone());
-        if let Some(i) = row {
-            hits.push((Rect { x: r.x, y, width: r.width, height: 1 }, Target::FormRow(*i)));
+        crate::ui::text(buf, r.x, y, r.width, spans);
+        let Some(i) = row else { continue };
+        hits.push((crate::ui::whole_row(r, y), Target::FormRow(i)));
+        if rows[i] == Row::Methods {
+            let mut x = r.x + LABEL_W;
+            for (k, m) in method_chips(&form.draft).iter().enumerate() {
+                let w = cols(&chip(m, false)) as u16;
+                if x + w > r.right() {
+                    break;
+                }
+                hits.push((Rect { x, y, width: w, height: 1 }, Target::FormMethod(k)));
+                x += w + CHIP_GAP.len() as u16;
+            }
         }
     }
+    let shown = form.list.shown();
     // the cursor of the field being typed
-    let editing_cursor = form.editing.as_ref().map(|(input, _)| {
-        let shown_from = input.visual_scroll(usize::from(r.width.saturating_sub(label_w + 4)));
-        (input.visual_cursor().saturating_sub(shown_from) as u16, cursor_line)
+    let kind_w = if form.pattern_kind(form.row()).is_some() { KIND_W } else { 0 };
+    let typing = form.editing.as_ref().map(|(input, _)| {
+        let (_, x) = input::window(input, width.saturating_sub(kind_w));
+        (r.x + LABEL_W + (kind_w + x) as u16, r.y + (cursor_line - top) as u16)
     });
-    // the bottom: what the match selects, and the keys
-    let status = match &form.matches {
-        Ok((0, 0)) => Span::styled("no requests captured yet to try the match on".to_string(), t.dim()),
-        Ok((n, of)) => Span::styled(
-            format!("the match selects {n} of the {of} captured requests (Enter on the last line lists them)"),
-            if *n > 0 { t.accent() } else { t.dim() },
-        ),
-        Err(e) => Span::styled(e.clone(), t.warn()),
-    };
-    let foot_y = r.y + r.height.saturating_sub(foot_h);
-    crate::ui::text(buf, r.x, foot_y, r.width, vec![status]);
-    let problems = form.problems.len();
-    let state = match (form.is_new(), form.changed(), problems) {
-        (_, _, n) if n > 0 => Span::styled(format!("{n} problem{} · ", if n == 1 { "" } else { "s" }), t.error()),
-        (true, ..) => Span::styled("new rule · ".to_string(), t.accent()),
-        (false, true, _) => Span::styled("changed · ".to_string(), t.accent()),
-        _ => Span::styled(String::new(), t.dim()),
-    };
-    let key = |a: Action| app.keymap.key_label(a);
-    let keys = format!(
-        "{} save · {} leave · {} add action · {} remove · {}/{} move · {} $EDITOR",
-        key(Action::SaveRule),
-        key(Action::Back),
-        key(Action::AddItem),
-        key(Action::RemoveItem),
-        key(Action::MoveUp),
-        key(Action::MoveDown),
-        key(Action::EditFile)
-    );
-    crate::ui::text(buf, r.x, foot_y + 1, r.width, vec![state, Span::styled(keys, t.faint())]);
     for (rect, target) in hits {
         app.hits.add(rect, target);
     }
-    if let Some((x, line)) = editing_cursor
-        && line >= app.form.as_ref().map_or(0, |f| f.top)
-    {
-        let top = app.form.as_ref().map_or(0, |f| f.top);
-        let y = r.y + (line - top) as u16;
-        if y < foot_y {
-            app.cursor_position = Some((r.x + label_w + x, y));
-        }
+    if typing.is_some() {
+        app.cursor_position = typing;
     }
+    shown
 }
 
-fn row_spans(form: &RuleForm, row: Row, selected: bool, t: &crate::theme::Theme, width: usize) -> Vec<Span<'static>> {
+/// Between two methods of the checklist.
+const CHIP_GAP: &str = "  ";
+
+/// A method on the checklist.
+fn chip(method: &str, on: bool) -> String {
+    format!("{} {method}", tick(on))
+}
+
+fn row_spans(
+    form: &RuleForm,
+    row: Row,
+    selected: bool,
+    t: &Theme,
+    keymap: &Keymap,
+    width: usize,
+) -> Vec<Span<'static>> {
     let d = &form.draft;
-    let label = |s: &str| {
-        Span::styled(format!("  {:<16}", crate::ui::truncate(s, 15)), if selected { t.accent() } else { t.dim() })
-    };
-    let value = |s: String| Span::styled(crate::ui::truncate(&s, width), t.text());
+    let label_style = if selected { t.accent() } else { t.dim() };
+    let label = |s: &str| Span::styled(format!("  {:<16}", truncate(s, 15)), label_style);
+    let value = |s: String| Span::styled(truncate(&s, width), t.text());
     let faint = |s: &str| Span::styled(s.to_string(), t.faint());
-    let pattern = |p: &PatternDraft| -> Vec<Span<'static>> {
-        if p.text.is_empty() && !(selected && form.editing.is_some()) {
-            return vec![faint("any"), faint(&format!("  ({} · ←→ exact, glob, regex)", p.kind.name()))];
-        }
-        vec![Span::styled(format!("{:<6}", p.kind.name()), t.accent()), value(p.text.clone())]
+    // an on/off line, as the methods are
+    let ticked = |on: bool, what: &str| {
+        let style = if on { t.text() } else { t.dim() };
+        vec![Span::styled(format!("{} {}", tick(on), if on { "yes" } else { "no" }), style), faint(what)]
     };
-    let editing = || -> Option<Vec<Span<'static>>> {
-        if !selected {
-            return None;
+    let pattern = |p: &PatternDraft| -> Vec<Span<'static>> {
+        let kind = Span::styled(format!("{:<KIND_W$}", p.kind.name()), t.accent());
+        match p.text.is_empty() {
+            // the kind matters once there is a text
+            true if !selected => vec![faint("any")],
+            true => vec![kind, faint("any")],
+            false => vec![kind, Span::styled(truncate(&p.text, width.saturating_sub(KIND_W)), t.text())],
         }
-        let (input, _) = form.editing.as_ref()?;
-        let shown_from = input.visual_scroll(width.saturating_sub(2));
-        let v: String = input.value().chars().skip(shown_from).collect();
-        Some(vec![Span::styled(crate::ui::truncate(&v, width), t.text().add_modifier(Modifier::UNDERLINED))])
     };
     let mut spans = match row {
         Row::Section(s) => return vec![Span::styled(s.to_string(), t.title())],
         Row::Blank => return vec![],
         Row::Id => vec![label("id"), value(d.id.clone())],
         Row::Name => vec![label("name"), if d.name.is_empty() { faint("(none)") } else { value(d.name.clone()) }],
-        Row::Enabled => vec![
-            label("on"),
-            Span::styled(
-                if d.enabled { "● yes" } else { "○ no" }.to_string(),
-                if d.enabled { t.accent() } else { t.dim() },
-            ),
-        ],
-        Row::CacheRewrites => vec![
-            label("cache rewrites"),
-            value(if d.cache_rewrites { "yes" } else { "no" }.into()),
-            faint(if d.cache_rewrites {
-                "  (the app's HTTP cache may keep what a rule changed)"
-            } else {
-                "  (a changed response gets Cache-Control: no-store)"
-            }),
-        ],
+        Row::Enabled => [vec![label("on")], ticked(d.enabled, "")].concat(),
+        Row::CacheRewrites => {
+            let what = match d.cache_rewrites {
+                true => "  (the app's HTTP cache may keep what a rule changed)",
+                false => "  (a changed response gets Cache-Control: no-store)",
+            };
+            [vec![label("cache rewrites")], ticked(d.cache_rewrites, what)].concat()
+        }
         Row::Methods => {
             let mut s = vec![label("methods")];
             for (i, m) in method_chips(d).iter().enumerate() {
@@ -883,8 +991,8 @@ fn row_spans(form: &RuleForm, row: Row, selected: bool, t: &crate::theme::Theme,
                 } else {
                     t.faint()
                 };
-                s.push(Span::styled(format!("{} {m}", if on { "[x]" } else { "[ ]" }), style));
-                s.push(Span::raw("  "));
+                s.push(Span::styled(chip(m, on), style));
+                s.push(Span::raw(CHIP_GAP));
             }
             if d.methods.is_empty() {
                 s.push(faint("(none ticked: any method)"));
@@ -902,22 +1010,16 @@ fn row_spans(form: &RuleForm, row: Row, selected: bool, t: &crate::theme::Theme,
             let p = d.query.get(i).map(|q| q.1.clone()).unwrap_or_default();
             [vec![label("  its value")], pattern(&p)].concat()
         }
-        Row::AddQuery => vec![faint("  + a query parameter (Enter)")],
+        Row::AddQuery => vec![Span::styled("  + a query parameter", if selected { t.accent() } else { t.faint() })],
         Row::Action(i) => {
             let kind = d.actions.get(i).map(|a| a.action.kind()).unwrap_or("");
-            vec![
-                Span::styled(format!("  {:<16}", format!("{}.", i + 1)), if selected { t.accent() } else { t.dim() }),
-                Span::styled(kind.to_string(), t.title()),
-                faint("  (←→ another type)"),
-            ]
+            vec![label(&format!("{}.", i + 1)), Span::styled(kind.to_string(), t.title())]
         }
         Row::ActionField(i, k) => {
             let a = d.actions.get(i).map(|s| s.action.clone());
             let (name, shown): (&str, Vec<Span<'static>>) = match (a, k) {
                 (Some(ActionDraft::Delay { ms }), Key::Ms) => ("ms", vec![value(ms)]),
-                (Some(ActionDraft::Fail { exception, .. }), Key::Exception) => {
-                    ("exception", vec![value(exception), faint("  (←→)")])
-                }
+                (Some(ActionDraft::Fail { exception, .. }), Key::Exception) => ("exception", vec![value(exception)]),
                 (Some(ActionDraft::Fail { message, .. }), Key::Message) => {
                     ("message", vec![if message.is_empty() { faint("(the exception's own)") } else { value(message) }])
                 }
@@ -925,21 +1027,21 @@ fn row_spans(form: &RuleForm, row: Row, selected: bool, t: &crate::theme::Theme,
                 (Some(ActionDraft::Status { reason, .. }), Key::Reason) => {
                     ("reason", vec![if reason.is_empty() { faint("(the code's usual)") } else { value(reason) }])
                 }
-                (Some(ActionDraft::Header { op, .. }), Key::Op) => {
-                    ("op", vec![value(op), faint("  (←→ set, add, remove)")])
-                }
+                (Some(ActionDraft::Header { op, .. }), Key::Op) => ("op", vec![value(op)]),
                 (Some(ActionDraft::Header { name, .. }), Key::Name) => ("header", vec![value(name)]),
                 (Some(ActionDraft::Header { value: v, .. }), Key::Value) => ("value", vec![value(v)]),
-                (Some(ActionDraft::Body { source, .. }), Key::Source) => {
-                    ("from", vec![value(source.key().into()), faint("  (←→ text, a file in .traffic-police/, base64)")])
-                }
+                (Some(ActionDraft::Body { source, .. }), Key::Source) => ("from", vec![value(source.key().into())]),
                 (Some(ActionDraft::Body { value: v, source, .. }), Key::Body) => {
-                    let shown = if v.contains('\n') {
-                        format!("{} … ({} lines: E edits it)", v.lines().next().unwrap_or(""), v.lines().count())
-                    } else {
-                        v
-                    };
-                    (source.key(), vec![value(shown)])
+                    let mut lines = v.lines();
+                    match (lines.next(), lines.count()) {
+                        (Some(first), more) if v.contains('\n') => {
+                            let edits = keymap.note(Action::EditFile, "edits it in $EDITOR");
+                            let more = format!("  … {} lines{edits}", more + 1);
+                            let first = truncate(first, width.saturating_sub(cols(&more)));
+                            (source.key(), vec![Span::styled(first, t.text()), faint(&more)])
+                        }
+                        _ => (source.key(), vec![value(v)]),
+                    }
                 }
                 (Some(ActionDraft::Body { content_type, .. }), Key::ContentType) => (
                     "content type",
@@ -948,33 +1050,31 @@ fn row_spans(form: &RuleForm, row: Row, selected: bool, t: &crate::theme::Theme,
                 (Some(ActionDraft::Replace { find, .. }), Key::Find) => ("find", vec![value(find)]),
                 (Some(ActionDraft::Replace { with, .. }), Key::With) => ("with", vec![value(with)]),
                 (Some(ActionDraft::Replace { regex, .. }), Key::Regex) => {
-                    ("as a regex", vec![value(if regex { "yes" } else { "no (literal text)" }.into())])
+                    ("as a regex", ticked(regex, if regex { "" } else { "  (the text as it is)" }))
                 }
                 _ => ("", vec![]),
             };
-            [vec![Span::styled(format!("    {:<14}", name), if selected { t.accent() } else { t.dim() })], shown]
-                .concat()
+            [vec![Span::styled(format!("    {name:<14}"), label_style)], shown].concat()
         }
-        Row::AddAction => vec![faint("  + an action (Enter, or a)")],
-        Row::Matches => vec![Span::styled(
-            "  try the match: list the captured requests it selects (Enter)".to_string(),
-            if selected { t.accent() } else { t.dim() },
-        )],
+        Row::AddAction => vec![Span::styled("  + an action", if selected { t.accent() } else { t.faint() })],
+        Row::Matches => vec![Span::styled("  ▸ the captured requests the match selects", label_style)],
     };
-    if let Some(e) = editing()
+    // what left and right go through, where the cursor is
+    if let Some(choices) = form.choices(row).filter(|_| selected && row != Row::Methods && form.editing.is_none()) {
+        let (left, right) = (keymap.key_label(Action::Left), keymap.key_label(Action::Right));
+        spans.push(faint(&format!("  ({})", format!("{left}{right} {choices}").trim_start())));
+    }
+    if let Some((input, _)) = form.editing.as_ref().filter(|_| selected)
         && form.text_of(row).is_some()
     {
         spans.truncate(1);
-        if matches!(row, Row::Host | Row::Path | Row::QueryValue(_)) {
-            let kind = match row {
-                Row::Host => d.host.kind,
-                Row::Path => d.path.kind,
-                Row::QueryValue(i) => d.query.get(i).map(|q| q.1.kind).unwrap_or_default(),
-                _ => PatternKind::Glob,
-            };
-            spans.push(Span::styled(format!("{:<6}", kind.name()), t.accent()));
+        let mut width = width;
+        if let Some(kind) = form.pattern_kind(row) {
+            spans.push(Span::styled(format!("{:<KIND_W$}", kind.name()), t.accent()));
+            width = width.saturating_sub(KIND_W);
         }
-        spans.extend(e);
+        let (shown, _) = input::window(input, width);
+        spans.push(Span::styled(input.value()[shown].to_string(), t.text().add_modifier(Modifier::UNDERLINED)));
     }
     spans
 }

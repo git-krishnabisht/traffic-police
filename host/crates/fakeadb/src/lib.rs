@@ -5,6 +5,8 @@
 //! begin at 1 again). [`FakeRuntime`] plays the capture runtime in an app process: `hello`, the
 //! handshake, replay from `resume_after_seq`, events as they happen, pings, and its process dying.
 
+mod jdwp;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -73,7 +75,7 @@ struct Dev {
     records: Vec<traffic_police_adb::logcat::Record>,
     /// Bumped to end the log streams open now (as when logd restarts).
     log_epoch: u64,
-    /// Installed packages' uids (`pm list packages -U`).
+    /// Installed packages' uids (`cmd package list packages -U`).
     uids: HashMap<String, u32>,
     /// Device TCP ports and the host address that serves each (`forward tcp:0 tcp:<port>`).
     tcp: HashMap<u16, std::net::SocketAddr>,
@@ -82,12 +84,43 @@ struct Dev {
     run_as_refused: HashSet<String>,
     /// `ro.boot.disable_runas` is 1: `run-as` works for no package.
     run_as_disabled: bool,
+    /// No process is debuggable (`jdwp:<pid>` is refused).
+    no_debuggers: bool,
+    /// How far the device's wall clock was set from where it was, in seconds.
+    clock_set: i64,
+    /// Since when its clocks run.
+    clock_runs: Option<std::time::Instant>,
+    /// Shell commands with this in them are not answered yet.
+    stalled: Option<String>,
+    /// Which shell commands end without an exit code, by their place in `commands`.
+    cut: std::ops::Range<usize>,
+    /// Files pushed, by path.
+    files: HashMap<String, Vec<u8>>,
+    /// Runtimes that start when the agent is attached to their process.
+    agents: Vec<FakeRuntime>,
+    /// What `am start` does.
+    on_start: Option<OnStart>,
 }
+
+/// Called for every `am start`, with whether it stops the app first (`-S`).
+type OnStart = Arc<dyn Fn(&FakeAdb, bool) + Send + Sync>;
 
 #[derive(Clone)]
 struct Process {
     pid: u32,
     name: String,
+    /// What a debugger sees of it.
+    classes: jdwp::Classes,
+    /// Another debugger has it.
+    held: bool,
+    /// Android froze it (a cached app).
+    frozen: bool,
+}
+
+impl Process {
+    fn new(pid: u32, name: &str) -> Process {
+        Process { pid, name: name.to_string(), classes: jdwp::Classes::new(), held: false, frozen: false }
+    }
 }
 
 impl FakeAdb {
@@ -146,6 +179,14 @@ impl FakeAdb {
                 tcp: HashMap::new(),
                 run_as_refused: HashSet::new(),
                 run_as_disabled: false,
+                no_debuggers: false,
+                clock_set: 0,
+                clock_runs: None,
+                stalled: None,
+                cut: 0..0,
+                files: HashMap::new(),
+                agents: Vec::new(),
+                on_start: None,
             });
             id
         };
@@ -176,7 +217,58 @@ impl FakeAdb {
 
     /// A debuggable app process (it shows in `track-jdwp`).
     pub fn start_process(&self, serial: &str, pid: u32, name: &str) {
-        self.with_device(serial, |d| d.processes.push(Process { pid, name: name.to_string() }));
+        self.with_device(serial, |d| d.processes.push(Process::new(pid, name)));
+    }
+
+    /// The process has loaded `class`, with a static `String` field (null when `None`), as a
+    /// debugger sees it.
+    pub fn set_static(&self, serial: &str, pid: u32, class: &str, field: &str, value: Option<&str>) {
+        self.with_device(serial, |d| {
+            let p = d.processes.iter_mut().find(|p| p.pid == pid).expect("the process runs");
+            p.classes.entry(class.to_string()).or_default().insert(field.to_string(), value.map(str::to_string));
+        });
+    }
+
+    /// Whether another debugger has the process: it talks to one at a time.
+    pub fn hold_debugger(&self, serial: &str, pid: u32, held: bool) {
+        self.with_device(serial, |d| {
+            d.processes.iter_mut().find(|p| p.pid == pid).expect("the process runs").held = held;
+        });
+    }
+
+    /// Android freezes the process, or lets it run again: `cgroup.events` says so. What answers
+    /// for the process stops only where the test makes it.
+    pub fn freeze(&self, serial: &str, pid: u32, frozen: bool) {
+        self.with_device(serial, |d| {
+            d.processes.iter_mut().find(|p| p.pid == pid).expect("the process runs").frozen = frozen;
+        });
+    }
+
+    /// The device's clocks run from now on. Until then they stand still at 1790000000 s, 8283.09 s
+    /// after the boot.
+    pub fn run_clocks(&self, serial: &str) {
+        self.with_device(serial, |d| d.clock_runs = Some(std::time::Instant::now()));
+    }
+
+    /// The device's wall clock is set `seconds` from where it began. Records keep the times they
+    /// are given.
+    pub fn set_clock(&self, serial: &str, seconds: i64) {
+        self.with_device(serial, |d| d.clock_set = seconds);
+    }
+
+    /// Shell commands with `text` in them get their answers once this is set back to `None`.
+    pub fn stall_commands(&self, serial: &str, text: Option<&str>) {
+        self.with_device(serial, |d| d.stalled = text.map(str::to_string));
+    }
+
+    /// None of the device's processes is debuggable: adbd passes no debugger on.
+    pub fn refuse_debuggers(&self, serial: &str) {
+        self.with_device(serial, |d| d.no_debuggers = true);
+    }
+
+    /// What the process logged is gone (`logcat -c`, or a small buffer that turned over).
+    pub fn clear_log(&self, serial: &str) {
+        self.with_device(serial, |d| (d.logs.clear(), d.records.clear()));
     }
 
     /// A line the process logs (what `logcat -d --pid=<pid>` shows).
@@ -216,6 +308,30 @@ impl FakeAdb {
         self.with_device(serial, |d| d.run_as_disabled = true);
     }
 
+    /// The shell commands at these places in [`FakeAdb::commands`] run, but their output and exit
+    /// code never arrive (an adb hiccup; Android 8's adbd does it now and then).
+    pub fn cut_commands(&self, serial: &str, which: std::ops::Range<usize>) {
+        self.with_device(serial, |d| d.cut = which);
+    }
+
+    /// Files pushed to the device and not removed since, by path.
+    pub fn files(&self, serial: &str) -> Vec<String> {
+        self.with_device(serial, |d| d.files.keys().cloned().collect())
+    }
+
+    /// A debuggable process without capture; its runtime starts when the agent is attached.
+    pub fn start_plain_app(&self, serial: &str, runtime: &FakeRuntime) {
+        self.with_device(serial, |d| {
+            d.processes.push(Process::new(runtime.pid(), runtime.process()));
+            d.agents.push(runtime.clone());
+        });
+    }
+
+    /// What `am start` does, given whether it stops the app first (`-S`).
+    pub fn on_start(&self, serial: &str, f: impl Fn(&FakeAdb, bool) + Send + Sync + 'static) {
+        self.with_device(serial, |d| d.on_start = Some(Arc::new(f)));
+    }
+
     /// A TCP port on the device, served by `to` on this computer (a Flutter app's VM service).
     pub fn listen_tcp(&self, serial: &str, port: u16, to: std::net::SocketAddr) {
         self.with_device(serial, |d| {
@@ -227,8 +343,15 @@ impl FakeAdb {
     pub fn start_app(&self, serial: &str, runtime: &FakeRuntime) {
         let name = runtime.socket_name();
         self.with_device(serial, |d| {
-            d.processes.push(Process { pid: runtime.pid(), name: runtime.process().to_string() });
+            d.processes.push(Process::new(runtime.pid(), runtime.process()));
             d.sockets.insert(name, runtime.clone());
+        });
+    }
+
+    /// The runtime in a process that runs already opens its socket.
+    pub fn open_socket(&self, serial: &str, runtime: &FakeRuntime) {
+        self.with_device(serial, |d| {
+            d.sockets.insert(runtime.socket_name(), runtime.clone());
         });
     }
 
@@ -530,16 +653,27 @@ async fn device_service(inner: &Arc<Inner>, mut s: TcpStream, serial: &str, serv
         if !okay(&mut s).await {
             return;
         }
-        // the client closes stdin first (packet 4)
-        let mut head = [0u8; 5];
-        let _ = tokio::time::timeout(Duration::from_secs(1), s.read_exact(&mut head)).await;
-        let (out, err, exit) = {
+        let ((out, err, exit), cut, start) = {
             let mut st = inner.state.lock().unwrap();
-            match st.devices.iter_mut().find(|d| d.serial == serial) {
-                Some(d) => run_shell(d, command),
-                None => (String::new(), "device gone\n".into(), 255),
-            }
+            let Some(d) = st.devices.iter_mut().find(|d| d.serial == serial) else { return };
+            let ran = run_shell(d, command);
+            let cut = d.cut.contains(&(d.commands.len() - 1));
+            (ran, cut, d.on_start.clone().filter(|_| command.starts_with("am start ")))
         };
+        if let Some(start) = start {
+            start(&FakeAdb { inner: inner.clone() }, command.starts_with("am start -S "));
+        }
+        if cut {
+            return;
+        }
+        let stalled = || {
+            let st = inner.state.lock().unwrap();
+            let d = st.devices.iter().find(|d| d.serial == serial);
+            d.and_then(|d| d.stalled.as_ref()).is_some_and(|text| command.contains(text))
+        };
+        while stalled() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let mut packets = Vec::new();
         for (id, data) in [(1u8, out.as_bytes()), (2u8, err.as_bytes())] {
             if !data.is_empty() {
@@ -556,6 +690,70 @@ async fn device_service(inner: &Arc<Inner>, mut s: TcpStream, serial: &str, serv
         && command.starts_with("logcat ")
     {
         serve_logcat(inner, s, serial, command).await;
+    } else if service == "sync:" {
+        if !okay(&mut s).await {
+            return;
+        }
+        let (mut path, mut data) = (String::new(), Vec::new());
+        loop {
+            let mut head = [0u8; 8];
+            if s.read_exact(&mut head).await.is_err() {
+                return;
+            }
+            let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+            if &head[..4] == b"DONE" {
+                break; // `len` is the file's time
+            }
+            let mut body = vec![0u8; len];
+            if s.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            if &head[..4] == b"SEND" {
+                let to = String::from_utf8_lossy(&body).into_owned();
+                path = to.rsplit_once(',').map_or(to.clone(), |(p, _)| p.to_string());
+            } else {
+                data.extend_from_slice(&body);
+            }
+        }
+        {
+            let mut st = inner.state.lock().unwrap();
+            if let Some(d) = st.devices.iter_mut().find(|d| d.serial == serial) {
+                d.files.insert(path, data);
+            }
+        }
+        let _ = s.write_all(b"OKAY\0\0\0\0").await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), s.read_to_end(&mut Vec::new())).await;
+    } else if let Some(port) = service.strip_prefix("tcp:") {
+        // a port of the device's own, as a forward to it reaches it
+        let to = {
+            let st = inner.state.lock().unwrap();
+            let d = st.devices.iter().find(|d| d.serial == serial);
+            d.and_then(|d| d.tcp.get(&port.parse().ok()?).copied())
+        };
+        let there = match to {
+            Some(to) => TcpStream::connect(to).await.ok(),
+            None => None,
+        };
+        let Some(mut there) = there else { return fail(&mut s, "closed").await };
+        if okay(&mut s).await {
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut there).await;
+        }
+    } else if let Some(pid) = service.strip_prefix("jdwp:") {
+        let process = {
+            let st = inner.state.lock().unwrap();
+            let d = st.devices.iter().find(|d| d.serial == serial && !d.no_debuggers);
+            d.and_then(|d| Some((d.processes.iter().find(|p| Some(p.pid) == pid.parse().ok())?.clone(), d.api)))
+        };
+        let Some((process, api)) = process else { return fail(&mut s, "closed").await };
+        if !okay(&mut s).await {
+            return;
+        }
+        if !process.held {
+            let _ = jdwp::serve(s, process.classes).await;
+        } else if api >= 28 {
+            // Android 9 and newer let a second debugger wait; Android 8 hangs up
+            let _ = s.read_to_end(&mut Vec::new()).await;
+        }
     } else if service == "track-jdwp" {
         let pids: String = {
             let st = inner.state.lock().unwrap();
@@ -579,23 +777,24 @@ async fn device_service(inner: &Arc<Inner>, mut s: TcpStream, serial: &str, serv
 /// the client closes.
 async fn serve_logcat(inner: &Arc<Inner>, mut s: TcpStream, serial: &str, command: &str) {
     let start = command.split_whitespace().skip_while(|w| *w != "-T").nth(1).map(str::to_string);
+    let since = start.as_deref().and_then(|t| t.split_once('.')).map(|(sec, ms)| {
+        sec.parse::<i128>().unwrap_or(0) * 1_000_000_000 + ms.parse::<i128>().unwrap_or(0) * 1_000_000
+    });
     let found = {
         let mut st = inner.state.lock().unwrap();
         st.devices.iter_mut().find(|d| d.serial == serial).map(|d| {
             d.commands.push(command.to_string());
-            let from = match start.as_deref().map(|t| (t, t.split_once('.'))) {
-                None => 0,
-                Some((_, Some((sec, ms)))) => {
-                    let at =
-                        sec.parse::<i128>().unwrap_or(0) * 1_000_000_000 + ms.parse::<i128>().unwrap_or(0) * 1_000_000;
-                    d.records.iter().position(|r| r.wall_ns() >= at).unwrap_or(d.records.len())
-                }
-                Some((count, None)) => d.records.len().saturating_sub(count.parse().unwrap_or(1)),
+            let count = d.records.len();
+            let from = match (since, &start) {
+                (Some(at), _) if d.api > 30 => d.records.iter().position(|r| r.wall_ns() >= at).unwrap_or(count),
+                (Some(at), _) => later_than(&d.records, at - 1),
+                (None, Some(latest)) => count.saturating_sub(latest.parse().unwrap_or(1)),
+                (None, None) => 0,
             };
-            (from, d.log_epoch)
+            (from, d.log_epoch, d.api)
         })
     };
-    let Some((mut sent, epoch)) = found else {
+    let Some((mut from, epoch, api)) = found else {
         fail(&mut s, "device gone").await;
         return;
     };
@@ -603,14 +802,24 @@ async fn serve_logcat(inner: &Arc<Inner>, mut s: TcpStream, serial: &str, comman
     if !okay(&mut s).await {
         return;
     }
+    // how many records were looked at, and the last one's time that was sent
+    let (mut had, mut last) = (0, since.unwrap_or(i128::MIN));
     loop {
         let (bytes, open) = {
             let st = inner.state.lock().unwrap();
             match st.devices.iter().find(|d| d.serial == serial) {
                 Some(d) if d.state == "device" && d.log_epoch == epoch => {
-                    let bytes: Vec<u8> =
-                        d.records[sent..].iter().flat_map(traffic_police_adb::logcat::encode).collect();
-                    sent = d.records.len();
+                    let mut bytes: Vec<u8> = Vec::new();
+                    if d.records.len() > had {
+                        for r in &d.records[from..] {
+                            // Android 12's logd leaves out what is older than the start, for good
+                            if api <= 30 || since.is_none_or(|at| r.wall_ns() > at) {
+                                bytes.extend(traffic_police_adb::logcat::encode(r));
+                                last = r.wall_ns();
+                            }
+                        }
+                        had = d.records.len();
+                    }
                     (bytes, true)
                 }
                 _ => (Vec::new(), false),
@@ -622,7 +831,41 @@ async fn serve_logcat(inner: &Arc<Inner>, mut s: TcpStream, serial: &str, comman
         if !open || changed.changed().await.is_err() {
             return;
         }
+        let st = inner.state.lock().unwrap();
+        if let Some(d) = st.devices.iter().find(|d| d.serial == serial) {
+            // what comes next: by place, or up to Android 11 by time
+            from = if api > 30 { had } else { later_than(&d.records, last) };
+        }
     }
+}
+
+/// Where logd goes on after a time, up to Android 11: back from the end over all that is later,
+/// until a record from 3 s before it. (After the clock was set back that is nothing, or, once
+/// newer records came, also the ones from before the change: seen on API 26.)
+fn later_than(records: &[traffic_police_adb::logcat::Record], at: i128) -> usize {
+    let mut from = records.len();
+    for (i, r) in records.iter().enumerate().rev() {
+        if r.wall_ns() > at {
+            from = i;
+        } else if r.wall_ns() < at - 3_000_000_000 {
+            break;
+        }
+    }
+    from
+}
+
+/// `/proc/uptime` and `date`, now or at the next second's start (`tick`): both in the same steps
+/// of a hundredth. Android 8's date has no nanoseconds.
+fn clocks(d: &Dev, tick: bool) -> String {
+    let run = d.clock_runs.map_or(0, |since| since.elapsed().as_millis() as i64 / 10);
+    let run = if tick { (run + 99) / 100 * 100 } else { run };
+    let (up, wall) = (828_309 + run, (1_790_000_000 + d.clock_set) * 100 + run);
+    let date = match (tick, d.api < 28) {
+        (true, _) => (wall / 100).to_string(),
+        (false, true) => format!("{}N", wall / 100),
+        (false, false) => format!("{}{:02}0000000", wall / 100, wall % 100),
+    };
+    format!("{}.{:02} 18565.22\n{date}\n", up / 100, up % 100)
 }
 
 /// The device's answer to a shell command: the commands traffic-police sends, against the model.
@@ -652,13 +895,24 @@ fn run_shell(d: &mut Dev, command: &str) -> (String, String, u8) {
         }
         return (out, String::new(), 0);
     }
-    if command.contains("cgroup.events") {
-        return (String::new(), String::new(), 0);
+    if command.contains("cgroup.events")
+        && let Some(list) = command.strip_prefix("for p in ").and_then(|rest| rest.split_once("; do"))
+    {
+        let asked: Vec<u32> = list.0.split_whitespace().filter_map(|p| p.parse().ok()).collect();
+        let frozen = d.processes.iter().filter(|p| p.frozen && asked.contains(&p.pid));
+        return (frozen.map(|p| format!("{}\n", p.pid)).collect(), String::new(), 0);
     }
-    if let Some(rest) = command.strip_prefix("logcat -d -v brief --pid=") {
-        let pid: u32 = rest.trim().parse().unwrap_or(0);
-        let out: String = d.logs.iter().filter(|(p, _)| *p == pid).map(|(_, l)| format!("{l}\n")).collect();
-        return (out, String::new(), 0);
+    if command.starts_with("logcat -d ")
+        && let Some((options, rest)) = command.split_once("--pid=")
+    {
+        let (pid, grep) = rest.split_once(" | grep -F ").unwrap_or((rest, "''"));
+        let (pid, with): (u32, String) = (pid.trim().parse().unwrap_or(0), unquote(grep.trim()));
+        // `-s <tag>`: only that tag's lines (`I/<tag>: …`)
+        let tag = options.split_once("-s ").map_or(String::new(), |(_, tag)| format!("/{}", tag.trim()));
+        let lines = d.logs.iter().filter(|(p, l)| *p == pid && l.contains(&with) && l.contains(&tag));
+        let out: String = lines.map(|(_, l)| format!("{l}\n")).collect();
+        let exit = u8::from(out.is_empty() && !with.is_empty());
+        return (out, String::new(), exit);
     }
     if let Some(rest) = command.strip_prefix("test -d /proc/") {
         let pid: u32 = rest.split_whitespace().next().and_then(|p| p.parse().ok()).unwrap_or(0);
@@ -685,21 +939,48 @@ fn run_shell(d: &mut Dev, command: &str) -> (String, String, u8) {
             .collect();
         return (out, String::new(), 0);
     }
+    if let Some((package, what)) = command.strip_prefix("run-as ").and_then(|rest| rest.split_once(' ')) {
+        let package = unquote(package);
+        return if d.run_as_disabled {
+            (String::new(), "run-as: run-as is disabled from the kernel commandline\n".into(), 1)
+        } else if d.run_as_refused.contains(&package) {
+            (String::new(), format!("run-as: package not debuggable: {package}\n"), 1)
+        } else if what.starts_with("sh -c ") {
+            // the install script prints the data directory first
+            (format!("/data/user/0/{package}\n"), String::new(), 0)
+        } else {
+            (String::new(), String::new(), 0)
+        };
+    }
+    if let Some(rest) = command.strip_prefix("cmd activity attach-agent ") {
+        let pid: u32 = rest.split_whitespace().next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        if !d.processes.iter().any(|p| p.pid == pid) {
+            let text = format!("Exception occurred while executing: Unknown process: {pid}\n");
+            return (String::new(), text, 255);
+        }
+        // the agent is one per process: a second attach changes nothing
+        if let Some(r) = d.agents.iter().find(|r| r.pid() == pid) {
+            d.sockets.insert(r.socket_name(), r.clone());
+        }
+        return (String::new(), String::new(), 0);
+    }
+    if let Some(dir) = command.strip_prefix("rm -rf ") {
+        d.files.retain(|path, _| !path.starts_with(dir));
+        return (String::new(), String::new(), 0);
+    }
+    if command.starts_with("umask 022; mkdir -p ") || command.starts_with("am start ") {
+        return (String::new(), String::new(), 0);
+    }
+    if command.starts_with("dumpsys package ") {
+        return (String::new(), String::new(), 1); // no native code: grep finds no line
+    }
+    if let Some(package) = command.strip_prefix("cmd package resolve-activity ").and_then(|r| r.split(' ').next_back())
+    {
+        return (format!("priority=0 preferredOrder=0\n{}/.MainActivity\n", unquote(package)), String::new(), 0);
+    }
     if command.starts_with("getprop ") {
         let mut out = String::new();
         for part in command.split(';') {
-            // the clocks, read with the properties (the Flutter backend's offset)
-            match part.trim() {
-                "cat /proc/uptime" => {
-                    out.push_str("8283.09 18565.22\n");
-                    continue;
-                }
-                "date +%s%N" => {
-                    out.push_str("1790000000000000000\n");
-                    continue;
-                }
-                _ => {}
-            }
             let key = part.trim().strip_prefix("getprop ").unwrap_or("").trim();
             let value = match key {
                 "ro.build.version.sdk" => d.api.to_string(),
@@ -714,12 +995,19 @@ fn run_shell(d: &mut Dev, command: &str) -> (String, String, u8) {
         }
         return (out, String::new(), 0);
     }
+    // the clocks: at once, and at the next second's start
     if command == "cat /proc/uptime; date +%s%N" {
-        // the clocks Logdawg's reader maps the log's wall-clock times with
-        return ("8283.09 18565.22\n1790000000000000000\n".into(), String::new(), 0);
+        return (clocks(d, false), String::new(), 0);
     }
-    if let Some(name) = command.strip_prefix("pm list packages -U ") {
-        // every package whose name contains the text, as pm lists them
+    if command == "date +%s" {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        return (format!("{}\n", now.as_secs()), String::new(), 0);
+    }
+    if command.starts_with("a=$(date +%s); while ") {
+        return (clocks(d, true), String::new(), 0);
+    }
+    if let Some(name) = command.strip_prefix("cmd package list packages -U ") {
+        // every package whose name contains the text, as Android lists them
         let name = name.trim();
         let name = name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')).unwrap_or(name);
         let mut found: Vec<(&String, &u32)> = d.uids.iter().filter(|(p, _)| p.contains(name)).collect();
@@ -762,6 +1050,8 @@ struct Rt {
     events: Mutex<Vec<Value>>,
     added: watch::Sender<usize>,
     alive: watch::Sender<bool>,
+    /// Bumped to close the connections (the process runs on).
+    hung_up: watch::Sender<u64>,
     next_txn: AtomicU64,
     started: Instant,
     /// The `hello_ack`s received, for tests to look at.
@@ -775,6 +1065,7 @@ impl FakeRuntime {
     pub fn new(package: &str, process: &str, pid: u32) -> FakeRuntime {
         let (added, _) = watch::channel(0);
         let (alive, _) = watch::channel(true);
+        let (hung_up, _) = watch::channel(0);
         FakeRuntime {
             inner: Arc::new(Rt {
                 package: package.to_string(),
@@ -785,6 +1076,7 @@ impl FakeRuntime {
                 events: Mutex::new(Vec::new()),
                 added,
                 alive,
+                hung_up,
                 next_txn: AtomicU64::new(1),
                 started: Instant::now(),
                 acks: Mutex::new(Vec::new()),
@@ -850,6 +1142,11 @@ impl FakeRuntime {
         self.inner.alive.send_replace(false);
     }
 
+    /// Its connections close while the process runs on, as when a cable has a bad moment.
+    pub fn hang_up(&self) {
+        self.inner.hung_up.send_modify(|n| *n += 1);
+    }
+
     fn hello(&self) -> Value {
         json!({"t": "hello", "protocol": self.inner.protocol.load(Ordering::Relaxed),
             "runtime": {"version": "0.1.0", "build": "fake", "mode": "library"},
@@ -867,6 +1164,7 @@ impl FakeRuntime {
 
     async fn serve(&self, mut s: TcpStream) {
         let mut alive = self.inner.alive.subscribe();
+        let mut hung_up = self.inner.hung_up.subscribe();
         if !*alive.borrow() {
             return;
         }
@@ -910,6 +1208,7 @@ impl FakeRuntime {
             }
             tokio::select! {
                 _ = added.changed() => {}
+                _ = hung_up.changed() => return,
                 _ = alive.changed() => {
                     if !*alive.borrow() {
                         return;

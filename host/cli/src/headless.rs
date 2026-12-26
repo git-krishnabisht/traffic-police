@@ -62,8 +62,11 @@ pub fn stop_on_signals() {
 
 /// A status line on stderr. Unlike `eprintln!` it never panics: once the terminal is closed
 /// writing fails, and the command still has to say goodbye and finish its files. (Tests use
-/// `eprintln!`, which the test harness captures.)
+/// `eprintln!`, which the test harness captures.) What the app or the device said can be in it,
+/// so it goes out as a terminal can show it.
 pub fn note(text: impl std::fmt::Display) {
+    let text = text.to_string();
+    let text = traffic_police_core::decode::doc::shown(&text);
     #[cfg(not(test))]
     let _ = writeln!(std::io::stderr(), "traffic-police: {text}");
     #[cfg(test)]

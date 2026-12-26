@@ -243,4 +243,67 @@ public final class HucRulesTest {
             // as the platform does
         }
     }
+
+    /** Wherever recording fails in a request that a rule edits, the app gets a whole response. */
+    @Test
+    public void a_failure_of_ours_never_costs_the_app_its_body() throws Exception {
+        rules("[" + rule("r", "{}", "[{\"type\":\"replace\",\"find\":\"old\",\"with\":\"newer\"}]") + "]");
+        int n = 0;
+        do {
+            n++;
+            server.enqueue(new MockResponse().setBody("the old text"));
+            platform.failReading(n);
+            HttpURLConnection c = open("/" + n);
+            String got = readAll(c.getInputStream());
+            assertTrue("reading " + n + ": " + got, "the newer text".equals(got) || "the old text".equals(got));
+            assertEquals("reading " + n, got.length(), c.getContentLength());
+        } while (platform.failed());
+        assertTrue("several places failed: " + n, n > 5);
+        platform.failReading(0);
+        // and capture goes on
+        server.enqueue(new MockResponse().setBody("the old text"));
+        assertEquals("the newer text", readAll(open("/after").getInputStream()));
+        assertEquals("done", end(reqFor("/after").txn).t());
+    }
+
+    /** A server that pauses for longer than the app waits: the app's read times out where it paused. */
+    @Test
+    public void a_read_that_times_out_under_a_rule_times_out_for_the_app() throws Exception {
+        rules("[" + rule("r", "{}", "[{\"type\":\"replace\",\"find\":\"1\",\"with\":\"2\"}]") + "]");
+        // a second between 4 bytes and the next 4
+        server.enqueue(new MockResponse().setBody("11112222").throttleBody(4, 1, TimeUnit.SECONDS));
+        HttpURLConnection c = open("/slow");
+        c.setReadTimeout(300);
+        assertEquals(200, c.getResponseCode());
+        Thread.sleep(1_200); // the rest is there by now
+        InputStream in = c.getInputStream();
+        byte[] got = new byte[4];
+        for (int at = 0; at < 4; ) {
+            at += in.read(got, at, 4 - at);
+        }
+        assertEquals("from its start", "1111", new String(got, UTF_8));
+        try {
+            fail("read on after the timeout: " + in.read());
+        } catch (SocketTimeoutException expected) {
+            // what the rule's reading met
+        }
+        TestHost.Msg end = end(reqFor("/slow").txn);
+        assertEquals("fail", end.t());
+        assertEquals("response_body", end.str("phase"));
+    }
+
+    /** One body, however often the app asks for its stream, as the platform's connection has. */
+    @Test
+    public void the_stream_goes_on_where_it_was_when_asked_for_again() throws Exception {
+        rules("[" + rule("r", "{\"path\":{\"exact\":\"/edited\"}}", "[{\"type\":\"replace\",\"find\":\"1\",\"with\":\"2\"}]") + ","
+                + rule("n", "{\"path\":{\"exact\":\"/nothing\"}}", "[{\"type\":\"replace\",\"find\":\"9\",\"with\":\"2\"}]") + ","
+                + rule("s", "{\"path\":{\"exact\":\"/streams\"}}", "[{\"type\":\"status\",\"code\":201}]") + "]");
+        String[][] cases = {{"/plain", "1234"}, {"/edited", "2234"}, {"/nothing", "1234"}, {"/streams", "1234"}};
+        for (String[] k : cases) {
+            server.enqueue(new MockResponse().setBody("1234"));
+            HttpURLConnection c = open(k[0]);
+            assertEquals(k[0], k[1].charAt(0), c.getInputStream().read());
+            assertEquals(k[0], k[1].substring(1), readAll(c.getInputStream()));
+        }
+    }
 }

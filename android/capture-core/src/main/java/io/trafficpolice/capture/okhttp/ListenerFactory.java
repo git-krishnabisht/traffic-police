@@ -20,7 +20,10 @@ public final class ListenerFactory implements EventListener.Factory {
     public EventListener create(Call call) {
         EventListener appListener = app != null ? app.create(call) : null;
         CaptureRuntime rt = CaptureRuntime.current();
-        if (rt == null) {
+        // a WebSocket's handshake is the socket's own transaction (WebSockets). OkHttp gives its
+        // call no listener, but attach mode's hook has every client ask here, and until 0.5.2 a
+        // handshake that failed was recorded twice
+        if (rt == null || WebSockets.isHandshake(call)) {
             return appListener != null ? appListener : EventListener.NONE;
         }
         try {

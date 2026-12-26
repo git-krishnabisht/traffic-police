@@ -15,29 +15,29 @@ expression: "frame(40.0, MEDIUM, \"3j\")"
 │ 8.0 KB/s                                 ┊            ▔▔▔                                                                                │
 │              00:10.000            00:15.000             00:20.000            00:25.000            00:30.000            00:35.000         │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭─ Requests 60 ─ Connection ─ Thread ─ Rules ─ Logdawg ────────────────────────────────────────────────────────────────────────────────────╮
-│      id              name                      hits  state                   Checkout endpoint down                                      │
-│  [x] force-paid      Force payment captured       1  on                      off                                                         │
-│  [ ] checkout-down   Checkout endpoint down       0  off                                                                                 │
-│                                                                              Match                                                       │
-│                                                                                methods  POST                                             │
-│                                                                                host     any                                              │
-│                                                                                path     /api/v1/checkout                                 │
-│                                                                                                                                          │
-│                                                                              Actions                                                     │
-│                                                                                fail with timeout                                         │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
+╭─ Rules 2 ─ Connection ─ Thread ─ Rules ─ Logdawg ────────────────────────────────────────────────────────────────────────────────────────╮
+│     Rule           Name                                      Hits  State  │ Checkout endpoint down                                       │
+│ [x] force-paid     Force payment captured                       1  on     │ off                                                          │
+│ [ ] checkout-down  Checkout endpoint down                       0  off    │                                                              │
+│                                                                           │ Match                                                        │
+│                                                                           │   methods  POST                                              │
+│                                                                           │   host     any                                               │
+│                                                                           │   path     /api/v1/checkout                                  │
+│                                                                           │                                                              │
+│                                                                           │ Actions                                                      │
+│                                                                           │   fail with timeout                                          │
+│                                                                           │                                                              │
+│                                                                           │                                                              │
+│                                                                           │                                                              │
+│                                                                           │                                                              │
+│                                                                           │                                                              │
+│                                                                           │                                                              │
+│                                                                           │                                                              │
+│                                                                           │                                                              │
+│                                                                           │                                                              │
+│                                                                           │                                                              │
+│                                                                           │                                                              │
+│                                                                           │                                                              │
 │                                                                                                                                          │
 │ The demo's built-in rules (a project's come from .traffic-police/rules.toml).                                                            │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

@@ -4,16 +4,17 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use tui_input::Input;
 use tui_input::backend::crossterm::EventHandler;
-use unicode_width::UnicodeWidthStr;
 
 use crate::actions::{ACTIONS, Action};
 use crate::app::{App, Overlay};
-use crate::detail::draw_line;
+use crate::cells::{cols, draw_line, truncate};
 use crate::graph::GraphStyle;
+use crate::scroll::Scroll;
+use crate::{dialog, input};
 
 /// What a palette entry does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,8 @@ pub struct Palette {
     /// Indexes into `items` that match, best first.
     pub shown: Vec<usize>,
     pub cursor: usize,
+    /// The part of them on screen.
+    pub list: Scroll,
 }
 
 /// Actions that make no sense from a list: moving around, and the palette itself.
@@ -173,16 +176,15 @@ impl Palette {
                 keys: String::new(),
             });
         }
-        let mut p = Palette { input: Input::default(), shown: (0..items.len()).collect(), items, cursor: 0 };
+        let shown = (0..items.len()).collect();
+        let mut p = Palette { input: Input::default(), shown, items, cursor: 0, list: Scroll::default() };
         p.refilter();
         p
     }
 
     /// Types `s` into the query (a paste).
     pub fn insert(&mut self, s: &str) {
-        for c in s.chars().filter(|c| !c.is_control()) {
-            self.input.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
-        }
+        crate::input::insert(&mut self.input, s);
         self.cursor = 0;
         self.refilter();
     }
@@ -218,6 +220,21 @@ impl App {
         self.overlay = Overlay::Palette;
     }
 
+    /// Runs the command the cursor is on.
+    pub(crate) fn run_palette(&mut self) {
+        let Some(p) = self.palette.take() else { return };
+        self.overlay = Overlay::None;
+        match p.shown.get(p.cursor).map(|&i| p.items[i].command) {
+            Some(Command::Action(a)) => self.run(a),
+            Some(Command::GraphStyle(g)) => {
+                self.graph_style = g;
+                self.flash(format!("graph style: {}", g.name()));
+            }
+            None if is_quit_command(p.input.value()) => self.flash(self.keymap.quit_hint()),
+            None => self.flash("no command matches"),
+        }
+    }
+
     pub fn palette_key(&mut self, k: KeyEvent) {
         let Some(p) = &mut self.palette else {
             self.overlay = Overlay::None;
@@ -233,29 +250,12 @@ impl App {
         match k.code {
             KeyCode::Char('p') if ctrl => p.cursor = p.cursor.saturating_sub(1),
             KeyCode::Char('n') if ctrl => p.cursor = (p.cursor + 1).min(last),
-            _ if k.code == KeyCode::Esc || action == Some(Action::Back) => {
-                self.overlay = Overlay::None;
-                self.palette = None;
-            }
-            _ if k.code == KeyCode::Enter || action == Some(Action::Activate) => {
-                let chosen = p.shown.get(p.cursor).map(|&i| p.items[i].command);
-                let quit_command = is_quit_command(p.input.value());
-                self.overlay = Overlay::None;
-                self.palette = None;
-                match chosen {
-                    Some(Command::Action(a)) => self.run(a),
-                    Some(Command::GraphStyle(g)) => {
-                        self.graph_style = g;
-                        self.flash(format!("graph style: {}", g.name()));
-                    }
-                    None if quit_command => self.flash(self.keymap.quit_hint()),
-                    None => self.flash("no command matches"),
-                }
-            }
+            _ if k.code == KeyCode::Esc || action == Some(Action::Back) => self.close_dialog(),
+            _ if k.code == KeyCode::Enter || action == Some(Action::Activate) => self.run_palette(),
             _ if action == Some(Action::Up) => p.cursor = p.cursor.saturating_sub(1),
             _ if action == Some(Action::Down) => p.cursor = (p.cursor + 1).min(last),
-            _ if action == Some(Action::PageUp) => p.cursor = p.cursor.saturating_sub(10),
-            _ if action == Some(Action::PageDown) => p.cursor = (p.cursor + 10).min(last),
+            _ if action == Some(Action::PageUp) => p.cursor = p.cursor.saturating_sub(p.list.page()),
+            _ if action == Some(Action::PageDown) => p.cursor = (p.cursor + p.list.page()).min(last),
             _ => {
                 let before = p.input.value().to_string();
                 p.input.handle_event(&Event::Key(k));
@@ -268,50 +268,53 @@ impl App {
     }
 }
 
-/// The palette: a box near the top with the typed text and the matching commands.
+/// The palette: a box near the top with the typed text and the matching commands, as tall as
+/// all of them, so that it stands still while its list gets shorter.
 pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
-    let Some(p) = &app.palette else { return };
-    let t = &app.theme;
+    let Some(mut p) = app.palette.take() else { return };
+    let t = app.theme.clone();
     let w = area.width.saturating_sub(8).min(96);
-    let rows = p.shown.len().clamp(1, (area.height as usize).saturating_sub(10).max(3));
-    let h = rows as u16 + 4;
-    let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + 3, width: w, height: h.min(area.height - 4) };
+    let h = (p.items.len() + 4).min(usize::from(area.height.saturating_sub(6))) as u16;
+    let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + 3, width: w, height: h };
     let buf = f.buffer_mut();
-    crate::ui::draw_box(buf, r, "commands", t);
-    let inner = Rect { x: r.x + 2, y: r.y + 1, width: r.width.saturating_sub(4), height: r.height - 2 };
-    let prompt = Line::from(vec![
-        Span::styled(": ", t.accent().add_modifier(Modifier::BOLD)),
-        Span::styled(p.input.value().to_string(), t.text()),
+    let inner = dialog::open(app, buf, r, "Commands");
+    let prompt = ": ";
+    let room = usize::from(inner.width).saturating_sub(prompt.len());
+    let (typed, x) = input::window(&p.input, room);
+    let line = Line::from(vec![
+        Span::styled(prompt, t.heading(true)),
+        Span::styled(p.input.value()[typed].to_string(), t.text()),
     ]);
-    draw_line(buf, inner.x, inner.y, inner.width, &prompt, 0, Style::default());
-    let list_y = inner.y + 2;
-    let visible = (inner.height as usize).saturating_sub(2);
-    let first = p.cursor.saturating_sub(visible.saturating_sub(1));
+    draw_line(buf, inner.x, inner.y, inner.width, &line, Style::default());
+    let list = Rect { y: inner.y + 2, height: inner.height.saturating_sub(2), ..inner };
     if p.shown.is_empty() {
         // `:q` turned off in `[keymap]`: what quits instead
         let none =
-            if is_quit_command(p.input.value()) { app.keymap.quit_hint() } else { "no command matches".to_string() };
-        draw_line(buf, inner.x, list_y, inner.width, &Line::from(Span::styled(none, t.faint())), 0, Style::default());
+            if is_quit_command(p.input.value()) { app.keymap.quit_hint() } else { "No command matches.".to_string() };
+        draw_line(buf, list.x, list.y, list.width, &Line::styled(none, t.dim()), Style::default());
     }
-    for (row, &i) in p.shown.iter().enumerate().skip(first).take(visible) {
+    p.list.to_cursor();
+    let top = p.list.fit(p.cursor, p.shown.len(), usize::from(list.height));
+    for (y, (row, &i)) in (list.top()..list.bottom()).zip(p.shown.iter().enumerate().skip(top)) {
         let it = &p.items[i];
-        let y = list_y + (row - first) as u16;
-        let selected = row == p.cursor;
-        let base = if selected { t.selected() } else { Style::default() };
-        if selected {
-            crate::ui::fill(buf, Rect { x: r.x + 1, y, width: r.width - 2, height: 1 }, base);
+        let ground = dialog::choice(app, buf, inner, y, row, row == p.cursor);
+        let keys_w = cols(&it.keys) as u16;
+        // its name after it, for `[keymap]`, where there is the room
+        let room = list.width.saturating_sub(keys_w + 2);
+        let mut left = vec![Span::styled(truncate(&it.title, usize::from(room)), t.text().patch(ground))];
+        if cols(&it.title) + 2 + cols(&it.name) <= usize::from(room) {
+            left.push(Span::styled(format!("  {}", it.name), t.faint().patch(ground)));
         }
-        let keys_w = it.keys.width() as u16;
-        let left = Line::from(vec![
-            Span::styled(it.title.clone(), t.text().patch(base)),
-            Span::styled(format!("  {}", it.name), t.faint().patch(base)),
-        ]);
-        draw_line(buf, inner.x, y, inner.width.saturating_sub(keys_w + 2), &left, 0, Style::default());
-        let keys = Line::from(Span::styled(it.keys.clone(), t.accent().patch(base)));
-        draw_line(buf, inner.x + inner.width - keys_w, y, keys_w, &keys, 0, Style::default());
+        draw_line(buf, list.x, y, room, &Line::from(left), ground);
+        let keys = Line::styled(it.keys.clone(), t.accent().patch(ground));
+        draw_line(buf, list.x + list.width - keys_w, y, keys_w, &keys, ground);
     }
-    let x = inner.x + 2 + p.input.visual_cursor() as u16;
-    f.set_cursor_position(Position::new(x.min(inner.x + inner.width), inner.y));
+    dialog::note(buf, r, &t, format!("{} of {}", p.shown.len(), p.items.len()));
+    // beside the list, below the line typed
+    let beside = Rect { y: list.y - 1, height: list.height + 2, ..r };
+    crate::ui::scroll_bar(buf, beside, &t, true, p.list.shown());
+    app.palette = Some(p);
+    f.set_cursor_position(Position::new(inner.x + (prompt.len() + x) as u16, inner.y));
 }
 
 #[cfg(test)]

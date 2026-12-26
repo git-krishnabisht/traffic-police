@@ -6,8 +6,9 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use traffic_police_adb::{Adb, AdbError, AppProcess, Device, RuntimeSocket, quote};
-use traffic_police_backends::AgentKit;
 use traffic_police_backends::attach::{self, ABIS};
+use traffic_police_backends::device::THAW;
+use traffic_police_backends::{AgentKit, DeviceTarget, flutter};
 use traffic_police_tui::share::describe;
 use traffic_police_tui::theme::Depth;
 
@@ -22,6 +23,7 @@ pub struct Target {
     pub process: Option<String>,
     pub pid: Option<u32>,
     pub attach: bool,
+    pub flutter: bool,
     /// In attach mode: the agent it would use, or why there is none.
     pub agent: Option<anyhow::Result<Arc<AgentKit>>>,
 }
@@ -320,10 +322,23 @@ pub async fn run(t: &Target, settings: &config::Loaded, adb: &Adb) -> Report {
     let id = device.transport_id;
     r.section(&format!("App {package} on {}", device.label()));
     let q = quote(package);
-    let path = adb.shell(id, &format!("pm path {q}")).await.map(|o| o.stdout_text()).unwrap_or_default();
+    let path = match adb.shell(id, &format!("pm path {q}")).await {
+        Ok(o) => o.stdout_text(),
+        Err(e) => {
+            r.check(
+                Mark::Fail,
+                format!("the device did not say whether it is installed: {e}"),
+                Some("check that the device is still connected (adb devices), then run doctor again"),
+            );
+            r.summary();
+            return r;
+        }
+    };
     if !path.contains("package:") {
         let fix = if t.attach {
             "install a debug build of the app"
+        } else if t.flutter {
+            "install a debug or profile build of the app"
         } else {
             "install a debug build of the app with the traffic-police library"
         };
@@ -351,6 +366,12 @@ pub async fn run(t: &Target, settings: &config::Loaded, adb: &Adb) -> Report {
                         "debuggable, but run-as is disabled on this device (ro.boot.disable_runas)",
                         Some("attach mode copies the agent into the app with run-as: use another device, or library mode"),
                     );
+                } else if t.flutter {
+                    r.check(
+                        Mark::Ok,
+                        "debuggable (run-as is disabled on this device; flutter mode does not use it)",
+                        None,
+                    );
                 } else {
                     r.check(
                         Mark::Warn,
@@ -362,13 +383,19 @@ pub async fn run(t: &Target, settings: &config::Loaded, adb: &Adb) -> Report {
                 r.check(
                     Mark::Fail,
                     format!("not debuggable ({why})"),
-                    Some("install a debug build (android:debuggable); capture never runs in release builds"),
+                    Some(if t.flutter {
+                        "install a debug or profile build; a release build has no Dart VM service"
+                    } else {
+                        "install a debug build (android:debuggable); capture never runs in release builds"
+                    }),
                 );
             }
         }
         Err(e) => r.check(Mark::Warn, format!("run-as did not run: {e}"), None),
     }
     let sockets = match adb.runtime_sockets(id).await {
+        // flutter mode has no socket of ours
+        _ if t.flutter => Vec::new(),
         Ok(s) => {
             r.check(Mark::Ok, "/proc/net/unix is readable", None);
             s
@@ -414,6 +441,8 @@ pub async fn run(t: &Target, settings: &config::Loaded, adb: &Adb) -> Report {
         let run_as_works = run_as.as_ref().is_ok_and(|o| o.exit == 0);
         let running: Vec<&RuntimeSocket> = sockets.iter().filter(|s| s.is_for(package)).collect();
         attach_checks(&mut r, adb, device, api, package, t, &of_package, &running, run_as_works).await;
+    } else if t.flutter {
+        flutter_checks(&mut r, adb, device, package, t).await;
     } else if mine.is_empty() {
         let fix = if of_package.is_empty() {
             "start the app (or use --launch); its debug build needs the traffic-police library (README: Library mode)"
@@ -458,15 +487,36 @@ pub async fn run(t: &Target, settings: &config::Loaded, adb: &Adb) -> Report {
         r.check(Mark::Note, format!("app processes: {}", list.join(", ")), None);
         let pids: Vec<u32> = of_package.iter().map(|p| p.pid).collect();
         for pid in adb.frozen_pids(id, &pids).await.unwrap_or_default() {
-            r.check(
-                Mark::Warn,
-                format!("{} (pid {pid}) is frozen by the system (a cached app)", name_of(pid)),
-                Some("bring the app to the foreground; capture resumes when it thaws"),
-            );
+            let what = format!("{} (pid {pid}) is frozen by Android (a cached app)", name_of(pid));
+            r.check(Mark::Warn, what, Some(THAW));
         }
     }
     r.summary();
     r
+}
+
+/// Flutter mode's checks (ARCHITECTURE.md §5.16): the app's Dart VM service, found and connected
+/// to as a session does it.
+async fn flutter_checks(r: &mut Report, adb: &Adb, device: &Device, package: &str, t: &Target) {
+    let target = DeviceTarget {
+        package: package.to_string(),
+        process: t.process.clone(),
+        pid: t.pid,
+        flutter: true,
+        ..DeviceTarget::default()
+    };
+    match flutter::check(adb, device, &target).await {
+        Ok(Some(s)) => {
+            let tool = if s.through_a_tool { ", through the Flutter tool that runs the app" } else { "" };
+            r.check(Mark::Ok, format!("its Dart VM service answers (Dart {}){tool}", s.dart), None);
+            match s.trouble {
+                None => r.check(Mark::Ok, "its dart:io requests can be read", None),
+                Some(why) => r.check(Mark::Fail, why.what, Some(why.fix)),
+            }
+        }
+        Ok(None) => r.check(Mark::Note, "the app is not running: start it (or use --launch)", None),
+        Err(why) => r.check(Mark::Fail, why.what, Some(why.fix)),
+    }
 }
 
 /// Attach mode's checks on the device (ARCHITECTURE.md §5.12): the process's ABI, the page size,
@@ -496,20 +546,25 @@ async fn attach_checks(
         t.pid,
     )
     .cloned();
-    let abi = attach::process_abi(adb, device, package, target.as_ref().and_then(|p| p.architecture.as_deref())).await;
-    let who = match &target {
-        Some(p) => format!("{} (pid {}) runs as {abi}", p.process_name.as_deref().unwrap_or(package), p.pid),
-        None => format!("the app starts as {abi}"),
-    };
-    match kit.map(|k| k.agent_for_abi(&abi).is_some()) {
-        Some(true) | None if ABIS.contains(&abi.as_str()) => {
-            r.check(Mark::Ok, format!("{who}: the agent is built for it"), None)
+    let isa = target.as_ref().and_then(|p| p.architecture.as_deref());
+    match attach::process_abi(adb, device, package, isa).await {
+        Ok(abi) => {
+            let who = match &target {
+                Some(p) => format!("{} (pid {}) runs as {abi}", p.process_name.as_deref().unwrap_or(package), p.pid),
+                None => format!("the app starts as {abi}"),
+            };
+            match kit.map(|k| k.agent_for_abi(&abi).is_some()) {
+                Some(true) | None if ABIS.contains(&abi.as_str()) => {
+                    r.check(Mark::Ok, format!("{who}: the agent is built for it"), None)
+                }
+                _ => r.check(
+                    Mark::Fail,
+                    format!("{who}: the agent is built for {} only", ABIS.join(", ")),
+                    Some("use a device or emulator image with one of those ABIs, or library mode"),
+                ),
+            }
         }
-        _ => r.check(
-            Mark::Fail,
-            format!("{who}: the agent is built for {} only", ABIS.join(", ")),
-            Some("use a device or emulator image with one of those ABIs, or library mode"),
-        ),
+        Err(e) => r.check(Mark::Warn, format!("the app's ABI did not read: {e}"), None),
     }
     let page = adb
         .shell(id, "getconf PAGE_SIZE 2>/dev/null")

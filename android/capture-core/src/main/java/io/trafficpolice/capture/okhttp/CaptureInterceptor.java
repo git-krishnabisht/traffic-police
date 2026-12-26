@@ -59,8 +59,7 @@ public final class CaptureInterceptor implements Interceptor {
         // without our listener, the only place to see Studio's interceptor (when it runs first)
         StudioDetector.sample(rt);
         if (!rt.recorder().recording()) {
-            // paused: rules still apply (PROTOCOL.md §6); nothing is recorded
-            return rules == null ? chain.proceed(request) : paused(rt, rules, chain, request);
+            return unrecorded(rt, rules, chain, request); // paused
         }
         CallState state = null;
         Txn txn = null;
@@ -79,7 +78,7 @@ public final class CaptureInterceptor implements Interceptor {
         } catch (Throwable t) {
             rt.internalError("okhttp.intercept", t);
             if (txn == null) {
-                return chain.proceed(request);
+                return unrecorded(rt, rules, chain, request);
             }
             wire = request;
         }
@@ -112,15 +111,6 @@ public final class CaptureInterceptor implements Interceptor {
 
         try {
             return capture(rt, state, txn, request, response, chain, rules);
-        } catch (IOException e) {
-            // reading the original body for a rule failed: the app sees it as the network's failure
-            try {
-                response.close();
-            } catch (Throwable ignored) {
-                // failing anyway
-            }
-            fail(rt, state, txn, chain, e);
-            throw e;
         } catch (Throwable t) {
             rt.internalError("okhttp.response", t);
             return response;
@@ -128,12 +118,16 @@ public final class CaptureInterceptor implements Interceptor {
     }
 
     /**
-     * A paused request with rules: their delay or failure, then their response actions, recording
-     * nothing. Only a rule's failure and the network's own exceptions reach the app; a failure of
-     * ours is reported and the request goes on as without rules (as when recording).
+     * A request that is not recorded: while paused, or when its recording failed to start. Rules
+     * still apply (PROTOCOL.md §6): their delay or failure, then their response actions. Only a
+     * rule's failure and the network's own exceptions reach the app; a failure of ours is reported
+     * and the request goes on as without rules (as when recording).
      */
-    private static Response paused(CaptureRuntime rt, RuleRun rules, Chain chain, Request request)
+    private static Response unrecorded(CaptureRuntime rt, RuleRun rules, Chain chain, Request request)
             throws IOException {
+        if (rules == null) {
+            return chain.proceed(request);
+        }
         try {
             rules.beforeRequest(null, OkHttpRules.cancel(chain.call()));
         } catch (IOException e) {
@@ -146,14 +140,6 @@ public final class CaptureInterceptor implements Interceptor {
             return rules.editsResponse() && !isUpgrade(request, response)
                     ? OkHttpRules.apply(rules, request, response, null, chain.call(), false)
                     : response;
-        } catch (IOException e) {
-            // reading the original body for a rule failed: the app sees it as the network's failure
-            try {
-                response.close();
-            } catch (Throwable ignored) {
-                // failing anyway
-            }
-            throw e;
         } catch (Throwable t) {
             rt.internalError("okhttp.response", t);
             return response;
@@ -208,7 +194,7 @@ public final class CaptureInterceptor implements Interceptor {
     }
 
     private static Response capture(CaptureRuntime rt, CallState state, Txn txn, Request request, Response response,
-            Chain chain, RuleRun rules) throws IOException {
+            Chain chain, RuleRun rules) {
         txn.response(response.code(), response.message(), response.protocol().toString(),
                 OkHttpCompat.headers(response.headers()), null);
         RequestBody requestBody = request.body();

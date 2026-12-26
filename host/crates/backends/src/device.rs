@@ -134,10 +134,15 @@ pub(crate) async fn is_frozen(adb: &Adb, device: &Device, pid: u32) -> bool {
     adb.frozen_pids(device.transport_id, &[pid]).await.is_ok_and(|f| f.contains(&pid))
 }
 
+pub(crate) fn frozen(process: &str, pid: u32) -> String {
+    format!("{process} (pid {pid}) is frozen by Android (cached in the background, it runs no code)")
+}
+
+/// What to do about that.
+pub const THAW: &str = "bring the app to the front, and capture goes on";
+
 pub(crate) fn frozen_text(process: &str, pid: u32) -> String {
-    format!(
-        "{process} (pid {pid}) is frozen by Android: it is cached in the background and runs no code. Capture continues when the app runs again."
-    )
+    format!("{}: {THAW}", frozen(process, pid))
 }
 
 /// Publishes a status change (and logs it, for troubleshooting).
@@ -403,22 +408,24 @@ async fn run(
             End::NoRuntime => "the app exited".to_string(),
             End::Lost(reason) => reason,
         };
-        // Is the same process still there? Then this was a connection hiccup: resume it.
-        let alive = match &resume {
-            Some(r) => package_sockets(adb, &device, &target.package, Some(r.pid)).await.is_ok_and(|s| !s.is_empty()),
-            None => false,
+        // Is the same process still there? Then this was a connection hiccup: resume it. A device
+        // that is there but could not answer says nothing about the process, and the loop asks
+        // again (until 0.5.2 it counted as "the app exited", which ends a session without --follow).
+        let process = match &resume {
+            Some(r) => package_sockets(adb, &device, &target.package, Some(r.pid)).await.map(|s| !s.is_empty()),
+            None => Ok(false),
         };
-        if alive {
-            set_status(status, ConnectionStatus::Waiting(format!("{reason}; reconnecting")));
-            if wait_or_quit(&mut commands, &mut wanted, &mut devices, Duration::from_millis(300)).await {
-                return;
-            }
-            continue;
-        }
-        if find_device(adb, target.serial.as_deref()).await.is_err() {
+        if !matches!(process, Ok(true)) && find_device(adb, target.serial.as_deref()).await.is_err() {
             // keep `resume`: when the device returns with the process alive, it continues
             if let Some(r) = resume.as_mut() {
                 close_source(&out, r, "the device was disconnected").await;
+            }
+            continue;
+        }
+        if !matches!(process, Ok(false)) {
+            set_status(status, ConnectionStatus::Waiting(format!("{reason}; reconnecting")));
+            if wait_or_quit(&mut commands, &mut wanted, &mut devices, Duration::from_millis(300)).await {
+                return;
             }
             continue;
         }
@@ -529,7 +536,8 @@ async fn find_socket(
     // choose by process name: the requested one, else the package's main process
     let wanted = target.process.clone().unwrap_or_else(|| target.package.clone());
     let pids: Vec<u32> = candidates.iter().map(|s| s.pid).collect();
-    let names = adb.process_names(device.transport_id, &pids).await.unwrap_or_default();
+    // without the names (adb hiccuped) the newest process would be taken for the main one
+    let names = adb.process_names(device.transport_id, &pids).await?;
     let named = |pid: u32| names.iter().find(|(p, _)| *p == pid).map(|(_, n)| n.as_str());
     if let Some(s) = candidates.iter().find(|s| named(s.pid) == Some(wanted.as_str())) {
         return Ok(Some(s.clone()));

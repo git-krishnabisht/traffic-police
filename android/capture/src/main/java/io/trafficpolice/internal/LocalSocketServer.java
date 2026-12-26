@@ -32,9 +32,7 @@ final class LocalSocketServer implements Runnable {
     }
 
     static void start(CaptureRuntime rt, String name) {
-        Thread t = new Thread(new LocalSocketServer(rt, name), "traffic-police-server");
-        t.setDaemon(true);
-        t.start();
+        rt.thread(new LocalSocketServer(rt, name), "traffic-police-server").start();
     }
 
     @Override
@@ -50,36 +48,44 @@ final class LocalSocketServer implements Runnable {
             return;
         }
         while (true) {
-            LocalSocket socket;
+            LocalSocket socket = null;
             try {
                 socket = server.accept();
-            } catch (IOException e) {
-                Log.w(AndroidRuntime.TAG, "accept failed", e);
+                serve(socket);
+            } catch (Throwable t) {
+                // the socket's own failure, or no memory for the thread that serves it: the server
+                // goes on, and the host tries again
+                if (socket != null) {
+                    close(socket);
+                }
+                rt.internalError("server", t);
                 try {
                     Thread.sleep(250);
                 } catch (InterruptedException ie) {
                     return;
                 }
-                continue;
             }
-            int uid;
-            try {
-                Credentials peer = socket.getPeerCredentials();
-                uid = peer.getUid();
-            } catch (IOException e) {
-                close(socket);
-                continue;
-            }
-            if (uid != ROOT_UID && uid != SHELL_UID) {
-                close(socket);
-                if (!warnedRejected) {
-                    warnedRejected = true;
-                    Log.w(AndroidRuntime.TAG, "refused a connection from uid " + uid + " (only adb and root may connect)");
-                }
-                continue;
-            }
-            rt.serve(new SocketTransport(socket));
         }
+    }
+
+    private void serve(LocalSocket socket) {
+        int uid;
+        try {
+            Credentials peer = socket.getPeerCredentials();
+            uid = peer.getUid();
+        } catch (IOException e) {
+            close(socket);
+            return;
+        }
+        if (uid != ROOT_UID && uid != SHELL_UID) {
+            close(socket);
+            if (!warnedRejected) {
+                warnedRejected = true;
+                Log.w(AndroidRuntime.TAG, "refused a connection from uid " + uid + " (only adb and root may connect)");
+            }
+            return;
+        }
+        rt.serve(new SocketTransport(socket));
     }
 
     private static void close(LocalSocket s) {

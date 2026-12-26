@@ -21,11 +21,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use traffic_police_adb::{Adb, TransportId};
 use traffic_police_backends::{AgentKit, DeviceTarget, Launch, run_device};
 use traffic_police_core::SessionEvent;
-use traffic_police_core::backend::ConnectionStatus;
+use traffic_police_core::backend::{BackendCommand, ConnectionStatus};
 use traffic_police_core::decode::decode_body;
 use traffic_police_core::model::{BodyMeta, BodyState, SourceId, Transaction, TxnState, header};
 use traffic_police_core::store::SessionStore;
@@ -48,12 +49,46 @@ impl Report {
     }
 }
 
+/// The backends under test and what they have captured.
 struct Session {
     store: SessionStore,
     events: mpsc::Receiver<Vec<SessionEvent>>,
+    /// For the next backend; `None` once no more will start, so the last one's end is noticed.
+    event_tx: Option<mpsc::Sender<Vec<SessionEvent>>>,
+    /// What each backend last said about its connection, for a wait that fails.
+    statuses: Vec<(String, watch::Receiver<ConnectionStatus>)>,
 }
 
 impl Session {
+    fn new() -> Session {
+        let (event_tx, events) = mpsc::channel(1024);
+        Session { store: SessionStore::new(), events, event_tx: Some(event_tx), statuses: Vec::new() }
+    }
+
+    /// Starts a backend: it runs until the returned sender is dropped.
+    fn run(&mut self, adb: &Adb, target: DeviceTarget) -> (mpsc::UnboundedSender<BackendCommand>, JoinHandle<()>) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (status_tx, status_rx) = watch::channel(ConnectionStatus::Waiting(String::new()));
+        let n = self.statuses.len() + 1;
+        self.statuses.push((format!("{n} ({})", target.process.as_deref().unwrap_or(&target.package)), status_rx));
+        let events = self.event_tx.clone().expect("more backends start");
+        let task =
+            tokio::spawn(run_device(adb.clone(), target, self.store.source_ids(), events, cmd_rx, status_tx, None));
+        (cmd_tx, task)
+    }
+
+    fn no_more_backends(&mut self) {
+        self.event_tx = None;
+    }
+
+    /// What was captured, and what every backend said last.
+    fn print(&self) {
+        summary(&self.store);
+        for (name, status) in &self.statuses {
+            println!("backend {name}: {:?}", *status.borrow());
+        }
+    }
+
     /// Applies events until `done` holds, or fails after `limit`.
     async fn until(&mut self, what: &str, limit: Duration, done: impl Fn(&SessionStore) -> bool) {
         let deadline = Instant::now() + limit;
@@ -65,11 +100,11 @@ impl Session {
                     }
                 }
                 Ok(None) => {
-                    summary(&self.store);
+                    self.print();
                     panic!("the backends stopped while waiting for {what}");
                 }
                 Err(_) => {
-                    summary(&self.store);
+                    self.print();
                     panic!("timed out after {limit:?} waiting for {what}");
                 }
             }
@@ -388,6 +423,14 @@ fn check_main_run(r: &mut Report, store: &SessionStore, source: SourceId, run: &
         ];
         r.check(got == want, || format!("{run}: /live messages {got:#?}"));
         r.check(app_frame(t, "io.trafficpolice.sample.Scenarios"), || format!("{run}: /live stack {:?}", t.stack));
+        // attach mode takes the socket over as its connect() starts, before a server can answer;
+        // the hook at newWebSocket's exit alone (a class renamed by R8) leaves no such frame
+        if store.source(source).is_some_and(|s| s.mode == "attach") {
+            let first = t.stack.first().map(|f| f.c.as_str());
+            r.check(first == Some("okhttp3.internal.ws.RealWebSocket"), || {
+                format!("{run}: /live was not hooked before its handshake (its stack begins with {first:?})")
+            });
+        }
     }
 
     // gRPC over HTTP/2 (grpc-okhttp): each call one transaction, its messages framed as gRPC
@@ -517,13 +560,10 @@ async fn sample_app_end_to_end() {
     adb.shell(id, &format!("am force-stop {PACKAGE}")).await.unwrap();
 
     // two backends, main process and worker, both following restarts
-    let store = SessionStore::new();
-    let (event_tx, events) = mpsc::channel(1024);
+    let mut session = Session::new();
     let mut quit = Vec::new();
     let mut tasks = Vec::new();
     for process in [PACKAGE, WORKER] {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (status_tx, _status_rx) = watch::channel(ConnectionStatus::Waiting(String::new()));
         let target = DeviceTarget {
             serial: Some(serial.clone()),
             package: PACKAGE.into(),
@@ -536,19 +576,11 @@ async fn sample_app_end_to_end() {
             launch: None,
             flutter: false,
         };
-        tasks.push(tokio::spawn(run_device(
-            adb.clone(),
-            target,
-            store.source_ids(),
-            event_tx.clone(),
-            cmd_rx,
-            status_tx,
-            None,
-        )));
+        let (cmd_tx, task) = session.run(&adb, target);
+        tasks.push(task);
         quit.push(cmd_tx);
     }
-    drop(event_tx);
-    let mut session = Session { store, events };
+    session.no_more_backends();
     let mut report = Report::default();
 
     // run 1
@@ -734,9 +766,7 @@ async fn plain_app_attach_end_to_end() {
     // (first tried on a device, API 28, 2026-10-07), a startup agent from 30
     let launch_from_start = api >= 27;
 
-    let store = SessionStore::new();
-    let (event_tx, events) = mpsc::channel(1024);
-    let mut session = Session { store, events };
+    let mut session = Session::new();
     let mut report = Report::default();
 
     // run 0: the agent arrives as soon as the app's process exists, so the app loads its OkHttp
@@ -744,17 +774,7 @@ async fn plain_app_attach_end_to_end() {
     // stayed unhooked for a moment, and a slow device lost the first requests (the nightly API 36
     // failures of 2026-10-02 to 10-06: init, challenge, attest, enroll and a status poll).
     start_plain(&adb, id, None).await;
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (status_tx, _status_rx) = watch::channel(ConnectionStatus::Waiting(String::new()));
-    let task = tokio::spawn(run_device(
-        adb.clone(),
-        attach_target(&serial, PLAIN, &kit, false, None),
-        session.store.source_ids(),
-        event_tx.clone(),
-        cmd_rx,
-        status_tx,
-        None,
-    ));
+    let (cmd_tx, task) = session.run(&adb, attach_target(&serial, PLAIN, &kit, false, None));
     session.until("the agent in the starting app", Duration::from_secs(30), |s| source_of(s, PLAIN, 0).is_some()).await;
     let early = source_of(&session.store, PLAIN, 0).unwrap();
     let hooks: Vec<String> =
@@ -773,18 +793,8 @@ async fn plain_app_attach_end_to_end() {
     let mut quit = Vec::new();
     let mut tasks = Vec::new();
     for process in [PLAIN, PLAIN_WORKER] {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (status_tx, _status_rx) = watch::channel(ConnectionStatus::Waiting(String::new()));
-        let target = attach_target(&serial, process, &kit, true, None);
-        tasks.push(tokio::spawn(run_device(
-            adb.clone(),
-            target,
-            session.store.source_ids(),
-            event_tx.clone(),
-            cmd_rx,
-            status_tx,
-            None,
-        )));
+        let (cmd_tx, task) = session.run(&adb, attach_target(&serial, process, &kit, true, None));
+        tasks.push(task);
         quit.push(cmd_tx);
     }
     session.until("the agent in the running app", Duration::from_secs(30), |s| source_of(s, PLAIN, 1).is_some()).await;
@@ -841,20 +851,9 @@ async fn plain_app_attach_end_to_end() {
     report.check(left.is_empty(), || format!("forwards left behind: {left:?}"));
 
     // run 3: --launch restarts the app with the agent loading at its start (API 27+)
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (status_tx, _status_rx) = watch::channel(ConnectionStatus::Waiting(String::new()));
     let launch = Launch { extras: vec!["--es".into(), "run".into(), "all".into()] };
-    let target = attach_target(&serial, PLAIN, &kit, false, Some(launch));
-    let task = tokio::spawn(run_device(
-        adb.clone(),
-        target,
-        session.store.source_ids(),
-        event_tx.clone(),
-        cmd_rx,
-        status_tx,
-        None,
-    ));
-    drop(event_tx);
+    let (cmd_tx, task) = session.run(&adb, attach_target(&serial, PLAIN, &kit, false, Some(launch)));
+    session.no_more_backends();
     session
         .until("the launched run to finish", Duration::from_secs(120), |s| has_done(s, source_of(s, PLAIN, 3)))
         .await;
@@ -897,15 +896,15 @@ async fn logdawg_reads_the_devices_log() {
     assert!(installed.stdout_text().contains("base.apk"), "install the sample's debug build on {serial} first");
     adb.shell(id, &format!("am force-stop {PACKAGE}")).await.unwrap();
 
-    let (event_tx, events) = mpsc::channel(1024);
+    let mut session = Session::new();
     let target = LogdawgTarget {
         serial: Some(serial.clone()),
         package: Some(PACKAGE.into()),
         history: Some(100),
         ..LogdawgTarget::default()
     };
+    let event_tx = session.event_tx.take().expect("the only backend");
     let task = tokio::spawn(run_logdawg(adb.clone(), target, LogdawgControl::default(), event_tx));
-    let mut session = Session { store: SessionStore::new(), events };
     session.until("the app's uid", Duration::from_secs(30), |s| s.logs().uid().is_some()).await;
 
     // a line written now, from the shell

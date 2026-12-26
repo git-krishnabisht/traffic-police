@@ -81,6 +81,37 @@ pub fn decode(data: &[u8], encodings: &[String], limit: usize) -> Result<Vec<u8>
     Ok(cur.unwrap_or_else(|| data.to_vec()))
 }
 
+/// The start of what `encodings` hide, at most `limit` bytes of it, from a body's first bytes
+/// (`data`): what a cut stream still gives, and nothing when none of it can be read (zstd: until
+/// its window is full, or the frame ends). For telling what a body is without decoding all of it.
+pub fn decode_start(data: &[u8], encodings: &[String], limit: usize) -> Vec<u8> {
+    // what was read before the data ended (or was found broken) stays in `out`
+    fn start(r: impl Read, limit: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let _ = r.take(limit as u64).read_to_end(&mut out);
+        out
+    }
+    let mut cur = data[..data.len().min(limit)].to_vec();
+    let asked = limit;
+    for (i, enc) in encodings.iter().rev().enumerate() {
+        let input = if i == 0 { data } else { &cur[..] };
+        // what is still encoded is read as far as the data goes: its start is not the text's
+        let limit = if i + 1 == encodings.len() { asked } else { asked.max(data.len()) };
+        cur = match enc.as_str() {
+            "gzip" | "x-gzip" => start(flate2::read::MultiGzDecoder::new(input), limit),
+            "deflate" => match start(flate2::read::ZlibDecoder::new(input), limit) {
+                none if none.is_empty() => start(flate2::read::DeflateDecoder::new(input), limit),
+                some => some,
+            },
+            "br" => start(brotli_decompressor::Decompressor::new(input, 4096), limit),
+            "zstd" => ruzstd::decoding::StreamingDecoder::new_with_max_window_size(input, ZSTD_MAX_WINDOW)
+                .map_or_else(|_| Vec::new(), |r| start(r, limit)),
+            _ => Vec::new(),
+        };
+    }
+    cur
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +141,45 @@ mod tests {
 
         let zst = ruzstd::encoding::compress_to_vec(&body[..], ruzstd::encoding::CompressionLevel::Fastest);
         assert_eq!(decode(&zst, &["zstd".into()], 1 << 20).unwrap(), body);
+    }
+
+    /// The first bytes of a body say what it is, however much of it there is.
+    #[test]
+    fn the_start_of_a_body_is_read_from_its_first_bytes() {
+        // (it does not compress well: the first KB is not the whole of it)
+        let body: String = (0..20_000u64).map(|i| format!("{{\"n\":{}}},", i.wrapping_mul(2_654_435_761))).collect();
+        let body = format!("[{body}");
+        let deflated = |zlib: bool| {
+            if zlib {
+                let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                z.write_all(body.as_bytes()).unwrap();
+                z.finish().unwrap()
+            } else {
+                let mut raw = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                raw.write_all(body.as_bytes()).unwrap();
+                raw.finish().unwrap()
+            }
+        };
+        let mut br = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+        br.write_all(body.as_bytes()).unwrap();
+        let zst = ruzstd::encoding::compress_to_vec(body.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest);
+        for (encodings, data) in [
+            (vec![], body.clone().into_bytes()),
+            (vec!["gzip"], gzip(body.as_bytes())),
+            (vec!["gzip", "gzip"], gzip(&gzip(body.as_bytes()))),
+            (vec!["deflate"], deflated(true)),
+            (vec!["deflate"], deflated(false)),
+            (vec!["br"], br.into_inner()),
+            (vec!["zstd"], zst),
+        ] {
+            let encodings: Vec<String> = encodings.into_iter().map(String::from).collect();
+            let cut = if encodings == ["zstd"] { data.len() } else { data.len() / 2 };
+            let start = decode_start(&data[..cut], &encodings, 100);
+            assert_eq!(String::from_utf8_lossy(&start), body[..100], "{encodings:?}");
+        }
+        assert_eq!(decode_start(b"not gzip", &["gzip".into()], 100), b"");
+        assert_eq!(decode_start(b"x", &["snappy".into()], 100), b"");
+        assert_eq!(decode_start(b"", &["gzip".into()], 100), b"");
     }
 
     #[test]

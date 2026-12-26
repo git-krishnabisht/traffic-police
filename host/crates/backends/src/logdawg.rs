@@ -6,19 +6,31 @@
 //! 30 ms, or 2000 lines) on the session's event channel; each line's wall clock goes onto the
 //! device's boot clock, the network timeline's, through an offset read from `/proc/uptime` and
 //! `date` (and again every minute). After a break (the device gone, adb restarted) the stream
-//! starts again from the last line's time, without repeating it; a pause (`Space` in view 4)
-//! closes the stream, and going on is such a break.
+//! starts again from the last line's time, without repeating what was read; a pause (`Space` in
+//! view 4) closes the stream, and going on is such a break. Process names, the clock and the
+//! app's uid are asked for beside the stream, which does not wait for them.
+//!
+//! The device's clock may be set while its log is read (by the network, or by someone who tests
+//! what happens then). Lines then get the wrong place on the timeline until the clock is asked
+//! for again, which a jump in their times brings on. Set back, it also stops the log: up to
+//! Android 11 logd sends an open stream only what is later than the last line, and later versions
+//! send nothing older than a stream's start (seen on API 26 and 31). The stream then starts
+//! again at a count of lines instead of a time. Up to Android 11 every new line then brings the
+//! ones from before the change once more: a line that was read is skipped wherever it comes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 use traffic_police_adb::logcat::{self, Parser, Record, Start};
-use traffic_police_adb::{Adb, Device};
+use traffic_police_adb::{Adb, AdbError, Device};
 use traffic_police_core::SessionEvent;
 use traffic_police_core::logdawg::{Level, LogInfo, LogLine};
 
+use crate::clock::{DeviceClock, JUMP, MOVED};
 use crate::device::choose_device;
 
 /// What to read.
@@ -86,9 +98,84 @@ async fn changed<T>(rx: &mut Option<watch::Receiver<T>>) {
 
 const FLUSH: Duration = Duration::from_millis(30);
 const BATCH: usize = 2000;
-const NAMES: Duration = Duration::from_secs(1);
+/// How often there may be new processes to ask the names of.
+const NAMES: Duration = Duration::from_millis(200);
 const CLOCK: Duration = Duration::from_secs(60);
+/// A device that logs nothing for this long may have had its clock set back.
+const QUIET: Duration = Duration::from_secs(5);
+/// How long a stream that brings old lines takes between two of them at most.
+const REPLAY: Duration = Duration::from_millis(300);
+/// How often to look whether the app is installed by now.
+const INSTALLED: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(1);
+
+/// How many times to ask again for the name of a process that is not called what it will be yet:
+/// an app until it is told what it runs, and a fork of the zygote (which keeps its own name).
+fn asks_again(name: &str) -> u8 {
+    match name {
+        "<pre-initialized>" => 50,
+        "zygote" | "zygote64" | "usap32" | "usap64" => 10,
+        _ => 0,
+    }
+}
+
+/// Where the reading is, for the next stream to go on from.
+#[derive(Default)]
+struct Position {
+    /// The last line's wall clock.
+    wall: Option<i128>,
+    /// The device's wall clock minus its boot clock when that line was read.
+    offset: i128,
+    /// The lines read last, in order and to look up: the device sends some of them again. (Until
+    /// 0.5.2 what was not later than the last line was skipped, which hid the log of a device
+    /// whose clock was set back until the clock had caught up.)
+    lines: VecDeque<LineId>,
+    read: HashSet<LineId>,
+}
+
+/// What tells a line from the others: its wall clock, pid, tid and length.
+type LineId = (i64, u32, u32, u32);
+
+impl Position {
+    /// About as many as a device's log holds (some 50 bytes each).
+    const LINES: usize = 32_768;
+    /// Lines come a little out of order: the next stream starts this much before the last one.
+    const MARGIN: i128 = 100_000_000;
+
+    /// Takes a line; false when it was read already.
+    fn take(&mut self, r: &Record, wall: i128) -> bool {
+        let line = (wall as i64, r.pid, r.tid, (r.tag.len() + r.message.len()) as u32);
+        if !self.read.insert(line) {
+            return false;
+        }
+        self.wall = Some(wall);
+        if self.lines.len() == Self::LINES
+            && let Some(oldest) = self.lines.pop_front()
+        {
+            self.read.remove(&oldest);
+        }
+        self.lines.push_back(line);
+        true
+    }
+
+    /// Where the next stream starts; `None` when nothing was read.
+    fn next(&self, now: &DeviceClock) -> Option<Start> {
+        let wall = self.wall?;
+        // since then the clock was set back: a time would leave out what came after that
+        if self.offset - now.offset > MOVED {
+            return Some(Start::Latest(Self::LINES as u32));
+        }
+        Some(since(wall - Self::MARGIN))
+    }
+}
+
+/// What was asked of the device beside the stream.
+enum Fact {
+    /// The pids asked about, and the names found.
+    Names(Vec<u32>, Result<Vec<(u32, String)>, AdbError>),
+    Clock(Result<DeviceClock, String>),
+    Uid(Result<Option<u32>, AdbError>),
+}
 
 /// Why a stream ended.
 enum Ended {
@@ -109,9 +196,9 @@ pub async fn run_logdawg(
 ) {
     let mut target = target;
     let mut devices = adb.watch_devices();
-    // the last line read, to start again after it, and the device it was read on (another
-    // device's log starts with its own history)
-    let mut last: Option<i128> = None;
+    // where to go on, and the device it was read on (another device's log starts with its own
+    // history)
+    let mut position = Position::default();
     let mut read_on: Option<String> = None;
     let mut said = String::new();
     loop {
@@ -122,7 +209,7 @@ pub async fn run_logdawg(
             target = t;
         }
         if control.paused() {
-            if !status(&events, &mut said, "paused (Space goes on)".into()).await {
+            if !status(&events, &mut said, "paused".into()).await {
                 return;
             }
             // the UI may go meanwhile: look now and then
@@ -141,15 +228,15 @@ pub async fn run_logdawg(
             }
         };
         if read_on.as_deref() != Some(device.serial.as_str()) {
-            last = None;
+            position = Position::default();
             read_on = Some(device.serial.clone());
         }
-        match read(&adb, &device, &target, &events, &mut last, &mut said, &mut control).await {
+        match read(&adb, &device, &target, &events, &mut position, &mut said, &mut control).await {
             Ended::Closed => return,
             Ended::Changed => {}
             Ended::Lost(why) => {
                 tracing::info!(device = %device.serial, "the log stream ended: {why}");
-                if !status(&events, &mut said, format!("the log stopped ({why}); trying again…")).await {
+                if !status(&events, &mut said, format!("the log stopped ({why}); trying again")).await {
                     return;
                 }
                 tokio::time::sleep(RETRY).await;
@@ -166,49 +253,6 @@ async fn status(events: &mpsc::Sender<Vec<SessionEvent>>, said: &mut String, tex
     *said = text.clone();
     let info = LogInfo { status: Some(text), ..LogInfo::default() };
     events.send(vec![SessionEvent::LogInfo(Box::new(info))]).await.is_ok()
-}
-
-/// Wall clock minus boot clock on the device, in nanoseconds. `/proc/uptime` has hundredths of a
-/// second, so half of one is added to center the error. Android 8's `date` has no `%N` (it prints
-/// a literal N): then the shell waits for the next second to begin and reads the uptime right
-/// away, which puts the wall clock on that second exactly (Android 8 lines were up to a second
-/// off on the timeline before; found on an API 26 emulator).
-async fn clock_offset(adb: &Adb, device: &Device) -> Result<DeviceClock, String> {
-    let shell = |cmd: &'static str| async move {
-        adb.shell(device.transport_id, cmd).await.map(|o| o.stdout_text()).map_err(|e| e.to_string())
-    };
-    match offset_from(&shell("cat /proc/uptime; date +%s%N").await?)? {
-        Some(clock) => Ok(clock),
-        None => offset_from(&shell(TICK).await?)?.ok_or_else(|| "no wall clock".to_string()),
-    }
-}
-
-/// The device's clocks, read at one moment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DeviceClock {
-    /// Wall clock minus boot clock, in nanoseconds.
-    offset: i128,
-    /// The wall clock then.
-    wall: i128,
-}
-
-/// Waits for the device's second to change, then the uptime and that second.
-const TICK: &str = "a=$(date +%s); while [ \"$(date +%s)\" = \"$a\" ]; do :; done; cat /proc/uptime; date +%s";
-
-/// The clocks from `/proc/uptime` and a `date` line: `None` when the date has no nanoseconds
-/// (`1791639342N`). A line of whole seconds (from [`TICK`]) is taken as the second's start.
-fn offset_from(text: &str) -> Result<Option<DeviceClock>, String> {
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let uptime: f64 =
-        lines.next().and_then(|l| l.split_whitespace().next()).and_then(|s| s.parse().ok()).ok_or("no /proc/uptime")?;
-    let date = lines.next().unwrap_or_default();
-    if date.ends_with('N') {
-        return Ok(None);
-    }
-    let n: i128 = date.parse().map_err(|_| format!("no date: {date:?}"))?;
-    let wall_ns = if date.len() >= 18 { n } else { n * 1_000_000_000 };
-    let boot_ns = (uptime * 1e9) as i128 + 5_000_000;
-    Ok(Some(DeviceClock { offset: wall_ns - boot_ns, wall: wall_ns }))
 }
 
 /// logcat's start at a wall-clock time.
@@ -236,23 +280,37 @@ async fn read(
     device: &Device,
     target: &LogdawgTarget,
     events: &mpsc::Sender<Vec<SessionEvent>>,
-    last: &mut Option<i128>,
+    position: &mut Position,
     said: &mut String,
     control: &mut LogdawgControl,
 ) -> Ended {
     let id = device.transport_id;
-    let now = match clock_offset(adb, device).await {
+    let app_uid = |package: Option<String>| {
+        let adb = adb.clone();
+        async move {
+            match package {
+                Some(p) => adb.package_uid(id, &p).await,
+                None => Ok(None),
+            }
+        }
+    };
+    let (now, uid) = tokio::join!(DeviceClock::read(adb, device, None), app_uid(target.package.clone()));
+    let mut now = match now {
         Ok(c) => c,
         Err(e) => return Ended::Lost(format!("the device's clock: {e}")),
     };
-    let mut offset = now.offset;
-    let uid = match &target.package {
-        Some(p) => adb.package_uid(id, p).await.ok().flatten(),
-        None => None,
+    let mut uid = match uid {
+        Ok(u) => u,
+        Err(e) => return Ended::Lost(format!("the app's uid: {e}")),
     };
-    let start = match (*last, target.history) {
+    let mut read_at = Instant::now();
+    let next = position.next(&now);
+    // a stream that goes on at a count of lines begins before the last one that was read, and
+    // may begin before the first: what comes before one that was read is older than the session
+    let mut older: Option<Vec<LogLine>> = matches!(next, Some(Start::Latest(_))).then(Vec::new);
+    let start = match (next, target.history) {
         // after a break or a pause: from the last line read
-        (Some(ns), _) => since(ns),
+        (Some(next), _) => next,
         (None, None) => Start::All,
         // nothing from before: from the device's time now
         (None, Some(0)) => since(now.wall),
@@ -279,98 +337,154 @@ async fn read(
     let mut batch: Vec<LogLine> = Vec::new();
     let mut known: HashSet<u32> = HashSet::new();
     let mut unnamed: Vec<u32> = Vec::new();
-    let resume_after = *last;
-    let mut flush = tokio::time::interval(FLUSH);
-    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut names = tokio::time::interval(NAMES);
-    let mut clock = tokio::time::interval(CLOCK);
-    clock.tick().await;
-    loop {
+    position.offset = now.offset;
+    let mut facts: JoinSet<Fact> = JoinSet::new();
+    let mut asking_names = false;
+    let mut asked: HashMap<u32, u8> = HashMap::new();
+    // a tick that was missed is not made up for: the two below wait for their turn while there is
+    // nothing to ask, and would then ask many times at once
+    let every = |period| {
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval
+    };
+    let mut flush = every(FLUSH);
+    let mut names = every(NAMES);
+    // the clock: whether a line said that it was set, when one came last, when it was asked for
+    let (mut jumped, mut heard, mut asked_clock, mut asking_clock) = (false, read_at, read_at, false);
+    let mut installed = every(INSTALLED);
+    installed.tick().await;
+    let ended = loop {
         tokio::select! {
             n = stream.read(&mut buf) => {
                 let n = match n {
-                    Ok(0) => return Ended::Lost("the device closed it".into()),
+                    Ok(0) => break Ended::Lost("the device closed it".into()),
                     Ok(n) => n,
-                    Err(e) => return Ended::Lost(e.to_string()),
+                    Err(e) => break Ended::Lost(e.to_string()),
                 };
                 parser.push(&buf[..n]);
-                loop {
+                heard = Instant::now();
+                let device_now = now.wall + (heard - read_at).as_nanos() as i128;
+                let broken = loop {
                     let r = match parser.next_record() {
                         Ok(Some(r)) => r,
-                        Ok(None) => break,
-                        Err(e) => return Ended::Lost(e.to_string()),
+                        Ok(None) => break None,
+                        Err(e) => break Some(e.to_string()),
                     };
                     let wall = r.wall_ns();
-                    // after a break, logcat -T repeats the lines of the millisecond it starts at
-                    if resume_after.is_some_and(|after| wall <= after) {
+                    let last = position.wall;
+                    if !position.take(&r, wall) {
+                        older = None;
                         continue;
                     }
-                    *last = Some(wall);
+                    jumped |= wall - device_now > JUMP || last.is_some_and(|last| last - wall > JUMP);
                     if known.insert(r.pid) {
                         unnamed.push(r.pid);
                     }
-                    batch.push(line_of(r, offset));
+                    older.as_mut().unwrap_or(&mut batch).push(line_of(r, now.offset));
+                };
+                if let Some(e) = broken {
+                    break Ended::Lost(e);
                 }
                 if batch.len() >= BATCH && events.send(vec![SessionEvent::Logs(std::mem::take(&mut batch))]).await.is_err() {
                     return Ended::Closed;
                 }
             }
             _ = flush.tick() => {
+                // the device has none of the lines that were read any more: these are all new
+                if let Some(new) = older.take_if(|_| heard.elapsed() >= REPLAY) {
+                    batch.extend(new);
+                }
                 if !batch.is_empty() && events.send(vec![SessionEvent::Logs(std::mem::take(&mut batch))]).await.is_err() {
                     return Ended::Closed;
                 }
                 if events.is_closed() {
                     return Ended::Closed;
                 }
-            }
-            _ = names.tick() => {
-                if unnamed.is_empty() {
-                    continue;
-                }
-                let pids: Vec<u32> = unnamed.drain(..unnamed.len().min(200)).collect();
-                // a process that is gone has no name to find: it is not asked again
-                if let Ok(found) = adb.process_names(id, &pids).await
-                    && !found.is_empty()
-                {
-                    let info = LogInfo { processes: found, ..LogInfo::default() };
-                    if events.send(vec![SessionEvent::LogInfo(Box::new(info))]).await.is_err() {
-                        return Ended::Closed;
+                let since = asked_clock.elapsed();
+                let due = since >= CLOCK;
+                let doubt = (jumped && since >= RETRY) || (heard.elapsed() >= QUIET && since >= QUIET);
+                if (due || doubt) && !asking_clock {
+                    (asking_clock, jumped, asked_clock) = (true, false, Instant::now());
+                    let (adb, device, known) = (adb.clone(), device.clone(), (!due).then_some(now.offset));
+                    facts.spawn(async move { Fact::Clock(DeviceClock::read(&adb, &device, known).await) });
+                    if due {
+                        // an app that was removed and installed again has another uid
+                        let ask = app_uid(target.package.clone());
+                        facts.spawn(async move { Fact::Uid(ask.await) });
                     }
                 }
             }
-            _ = clock.tick() => {
-                // the wall clock can be set (NTP, the user): the next lines use the new offset
-                if let Ok(c) = clock_offset(adb, device).await {
-                    offset = c.offset;
+            _ = names.tick(), if !unnamed.is_empty() && !asking_names => {
+                asking_names = true;
+                let (adb, pids) = (adb.clone(), unnamed.drain(..unnamed.len().min(200)).collect::<Vec<u32>>());
+                facts.spawn(async move {
+                    let found = adb.process_names(id, &pids).await;
+                    Fact::Names(pids, found)
+                });
+            }
+            // not installed so far: then its lines are not known to be its
+            _ = installed.tick(), if uid.is_none() && target.package.is_some() => {
+                let ask = app_uid(target.package.clone());
+                facts.spawn(async move { Fact::Uid(ask.await) });
+            }
+            Some(Ok(fact)) = facts.join_next() => {
+                let learned = match fact {
+                    // a process that is gone has no name to find: it is not asked again
+                    Fact::Names(_, Ok(mut processes)) => {
+                        asking_names = false;
+                        processes.retain(|(pid, name)| {
+                            let times = asked.entry(*pid).or_default();
+                            let again = *times < asks_again(name);
+                            if again {
+                                *times += 1;
+                                unnamed.push(*pid);
+                            }
+                            !again
+                        });
+                        LogInfo { processes, ..LogInfo::default() }
+                    }
+                    Fact::Names(pids, Err(_)) => {
+                        asking_names = false;
+                        unnamed.extend(pids);
+                        continue;
+                    }
+                    Fact::Uid(Ok(Some(u))) if uid != Some(u) => {
+                        uid = Some(u);
+                        LogInfo { package: target.package.clone(), uid, ..LogInfo::default() }
+                    }
+                    Fact::Clock(clock) => {
+                        asking_clock = false;
+                        if let Ok(c) = clock {
+                            if now.offset - c.offset > MOVED {
+                                tracing::info!(device = %device.serial, "the clock was set back: the log starts again");
+                                break Ended::Changed;
+                            }
+                            // the next lines use the new offset
+                            (now, read_at) = (c, Instant::now());
+                            position.offset = c.offset;
+                        }
+                        continue;
+                    }
+                    Fact::Uid(_) => continue,
+                };
+                let empty = learned.processes.is_empty() && learned.uid.is_none();
+                if !empty && events.send(vec![SessionEvent::LogInfo(Box::new(learned))]).await.is_err() {
+                    return Ended::Closed;
                 }
             }
             _ = control.changed() => {
+                // the stream closes when it is dropped
                 if control.paused() || control.target().is_some_and(|t| t != *target) {
-                    // what was read goes to the UI first; the stream closes when it is dropped
-                    if !batch.is_empty() && events.send(vec![SessionEvent::Logs(std::mem::take(&mut batch))]).await.is_err() {
-                        return Ended::Closed;
-                    }
-                    return Ended::Changed;
+                    break Ended::Changed;
                 }
             }
         }
+    };
+    // what was read goes to the UI however the stream ended: the next one starts after it
+    // (until 0.5.2 the last 30 ms before a break were lost)
+    if !batch.is_empty() && events.send(vec![SessionEvent::Logs(batch)]).await.is_err() {
+        return Ended::Closed;
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::offset_from;
-
-    #[test]
-    fn clock_offsets_with_nanoseconds_whole_seconds_and_none() {
-        let c = offset_from("8283.09 18565.22\n1790000000123456789\n").unwrap().unwrap();
-        assert_eq!(c.offset, 1_790_000_000_123_456_789 - 8_283_095_000_000);
-        assert_eq!(c.wall, 1_790_000_000_123_456_789);
-        // Android 8: no %N, so the tick-over command is needed
-        assert_eq!(offset_from("1197.99 4771.40\n1791639342N\n").unwrap(), None);
-        // the tick-over command's answer: the uptime at the start of second 1791639343
-        let c = offset_from("1198.40 4771.80\n1791639343\n").unwrap().unwrap();
-        assert_eq!(c.offset, 1_791_639_343_000_000_000 - 1_198_405_000_000);
-        assert!(offset_from("").is_err());
-    }
+    ended
 }

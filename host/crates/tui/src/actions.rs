@@ -521,6 +521,24 @@ impl Keymap {
         self.labels(action).into_iter().next().unwrap_or_default()
     }
 
+    /// An action's key and what it does there, for the end of a text (` · Esc clears`); nothing
+    /// when the action has no key.
+    pub fn note(&self, action: Action, does: &str) -> String {
+        match self.key_label(action) {
+            key if key.is_empty() => String::new(),
+            key => format!(" · {key} {does}"),
+        }
+    }
+
+    /// What keys do, as a sentence after another (` / changes the filter, Esc clears the range.`):
+    /// of the actions that have a key, and nothing when none has.
+    pub fn ways(&self, does: &[(Action, &str)]) -> String {
+        let keyed = does.iter().map(|&(action, does)| (self.key_label(action), does));
+        let ways: Vec<String> =
+            keyed.filter(|(key, _)| !key.is_empty()).map(|(key, does)| format!("{key} {does}")).collect();
+        if ways.is_empty() { String::new() } else { format!(" {}.", ways.join(", ")) }
+    }
+
     /// What quits, said when `q` or Ctrl+C does not.
     pub fn quit_hint(&self) -> String {
         let keys: Vec<String> = self.keys(Action::Quit).iter().map(ToString::to_string).collect();
@@ -605,6 +623,7 @@ mod tests {
         assert_eq!(m.action(&q), None);
         assert_eq!(m.labels(Action::Quit), [":q"]);
         assert_eq!(m.quit_hint(), "type :q and press Enter to quit");
+        assert_eq!(m.note(Action::Back, "clears"), " · Esc clears");
         // `q` instead
         let m = quit(&["q"]);
         assert_eq!(m.action(&q), Some(Action::Quit));

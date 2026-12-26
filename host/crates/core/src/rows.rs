@@ -231,12 +231,38 @@ impl RowModel {
         self.order.len()
     }
 
+    /// Whether a transaction passes the filter, as the last [`refresh`](Self::refresh) found; one
+    /// whose bodies are still searched does not yet. (The range is not looked at.)
+    pub fn passes(&self, txn: TxnIdx) -> bool {
+        self.filter.is_none() || matches!(self.filtered.get(txn as usize), Some(Some((_, true))))
+    }
+
     /// Index of the row that shows `txn` (a group counts if it contains it).
     pub fn position(&self, txn: TxnIdx) -> Option<usize> {
-        self.rows.iter().position(|r| match r {
+        self.position_near(txn, 0)
+    }
+
+    /// [`position`](Self::position), looking at row `hint` first: where it was the last time,
+    /// and mostly still is.
+    pub fn position_near(&self, txn: TxnIdx, hint: usize) -> Option<usize> {
+        let shows = |r: &Row| match r {
             Row::Txn(i) | Row::Member(i) => *i == txn,
             Row::Group { members, expanded } => !expanded && members.contains(&txn),
-        })
+        };
+        // a group stands for its newest member, also while it is open: the cursor stays on it
+        if self.rows.get(hint).is_some_and(|r| r.txn() == txn || shows(r)) {
+            return Some(hint);
+        }
+        self.rows.iter().position(shows)
+    }
+
+    /// For a store that starts again (the session was cleared): how the list is set up stays (its
+    /// sort, its filter, repeats collapsed), and what is known of the old requests goes.
+    pub fn restart(&mut self) {
+        self.stop_searches();
+        let filter = self.filter.take();
+        *self = RowModel { sort: self.sort, collapse: self.collapse, ..RowModel::default() };
+        self.set_filter(filter);
     }
 
     pub fn invalidate(&mut self) {
@@ -259,7 +285,7 @@ impl RowModel {
 
     pub fn set_filter(&mut self, filter: Option<Arc<Filter>>) {
         let same = match (&self.filter, &filter) {
-            (Some(a), Some(b)) => a.source == b.source,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.same(b),
             (None, None) => true,
             _ => false,
         };
@@ -574,6 +600,56 @@ mod tests {
 
     fn shown(m: &RowModel, s: &SessionStore) -> Vec<String> {
         m.rows().iter().map(|r| s.txn(r.txn()).url.path.clone()).collect()
+    }
+
+    /// A cleared session: the list stays set up as it was, over a store whose indexes start again.
+    #[test]
+    fn a_list_that_starts_again_keeps_its_filter_and_sort() {
+        let mut s = SessionStore::new();
+        let a = request(&mut s, 1, "/a", NS_PER_SEC);
+        respond(&mut s, a, 404, NS_PER_SEC);
+        let mut m = filtered("status:200");
+        let sort = Sort { column: Column::Path, descending: true };
+        m.set_sort(sort);
+        m.set_collapse(true);
+        m.refresh(&s, 2 * NS_PER_SEC);
+        assert!(shown(&m, &s).is_empty());
+        // the same index and revision, and another answer
+        let mut s = SessionStore::new();
+        for (txn, path) in [(1, "/a"), (2, "/b")] {
+            let k = request(&mut s, txn, path, NS_PER_SEC);
+            respond(&mut s, k, 200, NS_PER_SEC);
+        }
+        m.restart();
+        m.refresh(&s, 2 * NS_PER_SEC);
+        assert_eq!(shown(&m, &s), ["/b", "/a"]);
+        assert_eq!((m.sort, m.collapse), (sort, true));
+        assert_eq!(m.filter.as_ref().map(|f| f.source.as_str()), Some("status:200"));
+        assert_eq!((m.position(0), m.position_near(0, 1), m.position_near(1, 1)), (Some(1), Some(1), Some(0)));
+        assert_eq!(m.position_near(7, 1), None);
+    }
+
+    /// A rule's match listed again after it was changed in the form: the label is the same.
+    #[test]
+    fn a_rule_match_replaces_the_one_before_it() {
+        let matching = |path: &str| {
+            let m = traffic_police_proto::msg::RuleMatch {
+                path: Some(traffic_police_proto::msg::Pattern::Exact(path.into())),
+                ..Default::default()
+            };
+            Some(Arc::new(Filter::rule_match("(the match)", crate::ruleform::Matcher::new(&m).unwrap())))
+        };
+        let mut s = SessionStore::new();
+        request(&mut s, 1, "/a", NS_PER_SEC);
+        request(&mut s, 2, "/b", NS_PER_SEC);
+        let mut m = RowModel::new();
+        m.set_filter(matching("/a"));
+        m.refresh(&s, NS_PER_SEC);
+        assert_eq!(shown(&m, &s), ["/a"]);
+        m.set_filter(matching("/b"));
+        m.refresh(&s, NS_PER_SEC);
+        assert_eq!(shown(&m, &s), ["/b"]);
+        assert!(!m.filter.as_ref().unwrap().is_text());
     }
 
     #[test]

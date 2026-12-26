@@ -582,6 +582,221 @@ public final class OkHttpRulesTest {
         host.await(m -> "diag".equals(m.t()) && "rule_skipped".equals(m.str("code")), 5_000);
     }
 
+    private static final int LONG = 300_000;
+
+    private static String text(int length) {
+        char[] text = new char[length];
+        for (int i = 0; i < text.length; i++) {
+            text[i] = (char) ('a' + i % 26);
+        }
+        return new String(text);
+    }
+
+    /** A client whose network's bodies fail once, halfway, before they give anything of that read up. */
+    private OkHttpClient failingOnce(final Throwable failure) {
+        return client.newBuilder().addNetworkInterceptor(chain -> {
+            Response r = chain.proceed(chain.request());
+            final okhttp3.ResponseBody b = r.body();
+            final okio.BufferedSource failing = okio.Okio.buffer(new okio.ForwardingSource(b.source()) {
+                private long given;
+                private boolean failed;
+
+                @Override
+                public long read(Buffer sink, long byteCount) throws IOException {
+                    if (given > LONG / 3 && !failed) {
+                        failed = true;
+                        if (failure instanceof Error) {
+                            throw (Error) failure;
+                        }
+                        throw (IOException) failure;
+                    }
+                    long n = super.read(sink, byteCount);
+                    given += Math.max(0, n);
+                    return n;
+                }
+            });
+            return r.newBuilder().body(new okhttp3.ResponseBody() {
+                @Override
+                public okhttp3.MediaType contentType() {
+                    return b.contentType();
+                }
+
+                @Override
+                public long contentLength() {
+                    return b.contentLength();
+                }
+
+                @Override
+                public okio.BufferedSource source() {
+                    return failing;
+                }
+            }).build();
+        }).build();
+    }
+
+    private static final String REPLACE_AND_STATUS =
+            "[{\"type\":\"replace\",\"find\":\"a\",\"with\":\"b\"},{\"type\":\"status\",\"code\":203}]";
+
+    /**
+     * A body that breaks off while a rule reads it is what it would be without the rule: the
+     * response, what came of its body, then the same exception, and no second request (OkHttp
+     * retries what fails below its interceptors). So is one whose stream runs out of memory, for
+     * what it would give next may be wrong.
+     */
+    @Test
+    public void a_body_that_breaks_off_under_a_rule_breaks_off_for_the_app() throws Exception {
+        rules("[" + rule("r", "{}", REPLACE_AND_STATUS) + "]");
+        String body = text(LONG);
+        String[] says = {"simulated reset", "out of memory"};
+        Throwable[] failures = {new java.net.SocketException("simulated reset"), new OutOfMemoryError("simulated")};
+        for (int i = 0; i < failures.length; i++) {
+            server.enqueue(new MockResponse().setBody(body));
+            OkHttpClient c = failingOnce(failures[i]).newBuilder().retryOnConnectionFailure(true).build();
+            Buffer got = new Buffer();
+            try (Response r = c.newCall(new Request.Builder().url(url("/broken" + i)).build()).execute()) {
+                assertEquals("the other actions still apply", 203, r.code());
+                while (r.body().source().read(got, 8192) != -1) {
+                    // reads on
+                }
+                fail("the body has no end");
+            } catch (IOException e) {
+                assertTrue(e.toString(), e.getMessage().contains(says[i]));
+            }
+            String start = got.readUtf8();
+            assertTrue(start.length() + " bytes", start.length() > LONG / 3 && start.length() < LONG);
+            assertEquals(body.substring(0, start.length()), start);
+            assertEquals("asked for once", i + 1, server.getRequestCount());
+            TestHost.Msg req = reqFor("/broken" + i);
+            TestHost.Msg end = awaitEnd(req.txn);
+            assertEquals("fail", end.t());
+            assertEquals("response_body", end.str("phase"));
+            assertArrayEquals("recorded as the app read it", start.getBytes(UTF_8), bodyOf(host.ofTxn(req.txn), 1));
+        }
+        host.await(m -> "diag".equals(m.t()) && m.str("message").contains("could not be read whole"), 5_000);
+        host.await(m -> "diag".equals(m.t()) && m.str("message").contains("no memory"), 5_000);
+    }
+
+    /**
+     * The real thing: a process with a 16 MB heap and a rule on what it downloads, while it takes
+     * more and more of the heap itself. Every body it gets is whole, edited or as it came. (Until
+     * 0.5.2 more than half of them were cut at the start, or closed.)
+     */
+    @Test
+    public void a_process_with_a_small_heap_gets_whole_bodies() throws Exception {
+        org.junit.Assume.assumeTrue("once is enough", System.getProperty("trafficpolice.okhttp") == null);
+        final byte[] big = new String(new char[SmallHeap.LINES]).replace("\0", SmallHeap.OLD).getBytes(UTF_8);
+        server.setDispatcher(new okhttp3.mockwebserver.Dispatcher() {
+            @Override
+            public MockResponse dispatch(okhttp3.mockwebserver.RecordedRequest request) {
+                return new MockResponse().setBody(new Buffer().write(big));
+            }
+        });
+        String jvm = System.getProperty("java.home") + "/bin/java";
+        Process p = new ProcessBuilder(jvm, "-Xmx16m", "-cp", System.getProperty("java.class.path"),
+                SmallHeap.class.getName(), url("/big")).redirectErrorStream(true).start();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        try (java.io.InputStream in = p.getInputStream()) {
+            for (int n; (n = in.read(buf)) != -1; ) {
+                out.write(buf, 0, n);
+            }
+        }
+        assertTrue("ends by itself", p.waitFor(30, TimeUnit.SECONDS));
+        String said = out.toString("UTF-8");
+        assertEquals(said, 0, p.exitValue());
+        assertTrue(said, said.contains("ran out: true, edited: true, as it came: true"));
+        assertFalse(said, said.contains("BROKEN"));
+    }
+
+    /** What {@link #a_process_with_a_small_heap_gets_whole_bodies} runs. */
+    public static final class SmallHeap {
+        static final String OLD = "the old text 0123456789\n";
+        static final String NEW = OLD.replace("old", "newer");
+        static final int LINES = 60_000; // 1.4 MB, under a rule's limit in this heap
+
+        private final byte[] buf = new byte[4096];
+        private final List<byte[]> own = new ArrayList<>(1024);
+        private boolean edited;
+        private boolean asItCame;
+        private int ranOut;
+
+        public static void main(String[] args) throws Exception {
+            java.util.logging.Logger.getLogger(OkHttpClient.class.getName()).setLevel(java.util.logging.Level.OFF);
+            TestPlatform.rules(TestPlatform.runtime(new TestPlatform(false), true), "[" + rule("r", "{}",
+                    "[{\"type\":\"replace\",\"find\":\"old\",\"with\":\"newer\"}]") + "]");
+            SmallHeap app = new SmallHeap();
+            OkHttpClient client = new OkHttpClient.Builder().addNetworkInterceptor(CaptureInterceptor.INSTANCE)
+                    .retryOnConnectionFailure(false).build();
+            for (int i = 0; i < 400 && app.ranOut < 4; i++) {
+                app.step(client, args[0]);
+            }
+            app.own.clear();
+            System.out.println("ran out: " + (app.ranOut > 0) + ", edited: " + app.edited + ", as it came: " + app.asItCame);
+            System.exit(0);
+        }
+
+        /** Downloads once, reading a piece at a time, then takes some more of the heap. */
+        private void step(OkHttpClient client, String url) {
+            long at = 0;
+            boolean isOld = true;
+            boolean isNew = true;
+            try (Response r = client.newCall(new Request.Builder().url(url).build()).execute()) {
+                for (int n; (n = r.body().source().read(buf)) != -1; ) {
+                    for (int i = 0; i < n; i++, at++) {
+                        isOld &= buf[i] == OLD.charAt((int) (at % OLD.length()));
+                        isNew &= buf[i] == NEW.charAt((int) (at % NEW.length()));
+                    }
+                }
+                isOld &= at == (long) LINES * OLD.length();
+                isNew &= at == (long) LINES * NEW.length();
+                edited |= isNew;
+                asItCame |= isOld;
+                if (!isOld && !isNew) {
+                    own.clear();
+                    System.out.println("BROKEN after " + at + " bytes");
+                }
+                own.add(new byte[96 * 1024]);
+            } catch (OutOfMemoryError e) {
+                giveBack(); // the app's own
+            } catch (Throwable e) {
+                giveBack();
+                System.out.println("BROKEN after " + at + " bytes: " + e);
+            }
+        }
+
+        private void giveBack() {
+            ranOut++;
+            for (int i = 0; i < 5 && !own.isEmpty(); i++) {
+                own.remove(own.size() - 1);
+            }
+        }
+    }
+
+    /** Wherever recording fails in a request that a rule edits, the app gets a whole response. */
+    @Test
+    public void a_failure_of_ours_never_costs_the_app_its_body() throws Exception {
+        rules("[" + rule("r", "{}", "[{\"type\":\"replace\",\"find\":\"old\",\"with\":\"newer\"}]") + "]");
+        int n = 0;
+        do {
+            n++;
+            server.enqueue(new MockResponse().setBody("the old text"));
+            platform.failReading(n);
+            try (Response r = get("/" + n)) {
+                String got = r.body().string();
+                assertTrue("reading " + n + ": " + got, "the newer text".equals(got) || "the old text".equals(got));
+                assertEquals("reading " + n, String.valueOf(got.length()), r.header("Content-Length"));
+            }
+        } while (platform.failed());
+        assertTrue("several places failed: " + n, n > 5);
+        platform.failReading(0);
+        // and capture goes on
+        server.enqueue(new MockResponse().setBody("the old text"));
+        try (Response r = get("/after")) {
+            assertEquals("the newer text", r.body().string());
+        }
+        assertEquals("done", awaitEnd(reqFor("/after").txn).t());
+    }
+
     /** Typed access to nested JSON in tests. */
     private static final class JsonParser2 {
         static long num(Map<String, Object> m, String key) {

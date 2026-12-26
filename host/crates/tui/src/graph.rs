@@ -1,5 +1,5 @@
-//! Graph renderers: smooth curves in braille dots (the default), step lines drawn with box
-//! characters (one value per column, one level per row), and a filled area with eighth-block tops.
+//! Graph renderers: a filled area with eighth-block tops (the default), smooth curves in braille
+//! dots, and step lines drawn with box characters (one value per column, one level per row).
 
 use std::time::{Duration, Instant};
 

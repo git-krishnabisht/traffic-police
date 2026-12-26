@@ -31,6 +31,11 @@ fn click(app: &mut App, x: u16, y: u16) {
     app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
 }
 
+/// A turn of the wheel at (x, y).
+fn wheel(app: &mut App, x: u16, y: u16, down: bool) {
+    app.handle_mouse(mouse(if down { MouseEventKind::ScrollDown } else { MouseEventKind::ScrollUp }, x, y));
+}
+
 /// A device session draws its first frame before the app has sent anything: an empty store and
 /// no clock, so the graph's window is empty. In 0.2.0 that frame took tens of seconds and
 /// gigabytes: the smoothing ran over columns a nanosecond wide.
@@ -364,7 +369,7 @@ fn clicking_a_header_sorts_and_double_click_opens() {
     click(&mut app, h.x + 1, h.y);
     assert!(app.rows.sort.descending);
     render_text(&mut app, MEDIUM.0, MEDIUM.1);
-    let row = app.list_offset + 2;
+    let row = app.list.top + 2;
     let r = app.hits.rect_of(Target::ListRow(row)).expect("the third visible row");
     click(&mut app, r.x + 3, r.y);
     click(&mut app, r.x + 3, r.y);
@@ -400,10 +405,10 @@ fn dragging_the_divider_and_the_graph() {
 fn wheel_scrolls_the_list() {
     let mut app = app_at(40.0);
     render_text(&mut app, MEDIUM.0, MEDIUM.1);
-    let r = app.hits.rect_of(Target::ListRow(app.list_offset)).expect("row");
-    let before = app.list_offset;
+    let r = app.hits.rect_of(Target::ListRow(app.list.top)).expect("row");
+    let before = app.list.top;
     app.handle_mouse(mouse(MouseEventKind::ScrollUp, r.x + 2, r.y));
-    assert_eq!(app.list_offset, before - 3);
+    assert_eq!(app.list.top, before - 3);
 }
 
 #[test]
@@ -693,7 +698,7 @@ fn enter_on_a_value_decodes_it_or_filters_by_it() {
         .expect("the Authorization header");
     let text = press(&mut app, MEDIUM, &format!("{}<Enter>", "j".repeat(row)));
     assert_eq!(app.overlay, Overlay::Menu);
-    assert!(text.contains("header Authorization") && text.contains("decode JWT"), "{text}");
+    assert!(text.contains("Header Authorization") && text.contains("decode JWT"), "{text}");
     press(&mut app, MEDIUM, "f");
     assert!(app.filter_input.value().starts_with("header:\"authorization=Bearer ey"), "{}", app.filter_input.value());
     let store = app.view_store();
@@ -707,7 +712,7 @@ fn the_palette_finds_and_runs_commands() {
     let mut app = app_at(40.0);
     let text = press(&mut app, MEDIUM, ":");
     assert_eq!(app.overlay, Overlay::Palette);
-    assert!(text.contains("commands") && text.contains("Connection View") && text.contains("view-logdawg"), "{text}");
+    assert!(text.contains("Commands") && text.contains("Connection View") && text.contains("view-logdawg"), "{text}");
     // a setting without a key of its own
     press(&mut app, MEDIUM, "braille<Enter>");
     assert_eq!(app.overlay, Overlay::None);
@@ -745,7 +750,7 @@ fn the_body_explorer_moves_folds_and_switches_bodies() {
     // Enter on a single value opens its value menu
     let text = press(&mut app, MEDIUM, "k<Enter>");
     assert_eq!(app.overlay, Overlay::Menu);
-    assert!(text.contains("value at $.userId"), "{text}");
+    assert!(text.contains("Value at $.userId"), "{text}");
     press(&mut app, MEDIUM, "<Esc>");
     // l goes to the request body and h back, as the tabs below are switched
     let text = press(&mut app, MEDIUM, "l");
@@ -1064,11 +1069,11 @@ fn half_page_jumps_move_the_view_and_the_cursor() {
     let mut app = app_at(40.0);
     render_text(&mut app, MEDIUM.0, MEDIUM.1);
     press(&mut app, MEDIUM, "g");
-    let half = app.list_height / 2;
+    let half = app.list.view / 2;
     press(&mut app, MEDIUM, "<C-d>");
-    assert_eq!((app.list_cursor, app.list_offset), (half, half), "like Neovim's Ctrl+D");
+    assert_eq!((app.list_cursor, app.list.top), (half, half), "like Neovim's Ctrl+D");
     press(&mut app, MEDIUM, "<C-u>");
-    assert_eq!((app.list_cursor, app.list_offset), (0, 0));
+    assert_eq!((app.list_cursor, app.list.top), (0, 0));
     press(&mut app, MEDIUM, "<C-d><C-p>");
     assert_eq!(app.list_cursor, 0, "Ctrl+P goes up too");
     // [ui] scroll sets the jump
@@ -1231,7 +1236,7 @@ fn body_lines_wrap_in_the_body_box_and_the_tabs() {
     let x = top.chars().enumerate().filter(|(_, c)| *c == '╭').nth(1).expect("the request's boxes").0;
     let joined = |text: &str| -> String {
         let rows = text.lines().map(|l| l.chars().skip(x).collect::<String>());
-        rows.map(|r| r.trim_matches(|c| c == '│' || c == ' ').to_string()).collect()
+        rows.map(|r| r.trim_matches(['│', '┃', ' ']).to_string()).collect()
     };
     // the body box shows the whole token, on the rows under its key
     assert_eq!(joined(&text).matches(&token).count(), 1, "{text}");
@@ -1480,6 +1485,57 @@ fn form_at(app: &mut App, row: traffic_police_tui::ruleform::Row) {
 }
 
 const ONE_RULE: &str = "version = 1\n\n# keep me\n[[rule]]\nid = \"slow\"   # the poll\n\n  [rule.match]\n  path = \"/api/v1/*/status\"\n\n  # not too slow\n  [[rule.action]]\n  type = \"delay\"\n  ms = 800\n";
+
+/// The rules file may be saved by an editor right before a key changes it here: until 0.5.2 that
+/// edit was lost (Space, K and J), and a form saved over a removed rule's place replaced the rule
+/// that had moved there.
+#[test]
+fn a_change_here_keeps_an_edit_made_elsewhere() {
+    let rule = |id: &str| {
+        format!(
+            "\n[[rule]]\nid = \"{id}\"\n  [rule.match]\n  path = \"/{id}\"\n  [[rule.action]]\n  type = \"delay\"\n  ms = 800\n"
+        )
+    };
+    let file = |ids: &[&str]| format!("version = 1\n{}", ids.iter().map(|i| rule(i)).collect::<String>());
+    let ids = |path: &std::path::Path| -> Vec<(String, bool)> {
+        traffic_police_core::rules::load(path).entries.into_iter().map(|e| (e.id, e.enabled)).collect()
+    };
+    let on = |ids: &[&str]| -> Vec<(String, bool)> { ids.iter().map(|i| (i.to_string(), true)).collect() };
+    let mut app = app_at(12.0);
+    let (dir, path) = with_rules(&mut app, "edited-elsewhere", &file(&["a", "b", "c"]));
+    // an edit adds a rule before the ones on screen; b is turned off, and not what is in its place
+    std::fs::write(&path, file(&["new", "a", "b", "c"])).unwrap();
+    press(&mut app, MEDIUM, "3j<Space>");
+    let mut want = on(&["new", "a", "b", "c"]);
+    want[2].1 = false;
+    assert_eq!(ids(&path), want);
+    // moved past its neighbor, wherever that is now
+    std::fs::write(&path, file(&["new", "a", "c", "b"])).unwrap();
+    app.rules_reloaded(traffic_police_core::rules::load(&path));
+    std::fs::write(&path, file(&["a", "new", "c", "b"])).unwrap();
+    app.rules_cursor = 2;
+    press(&mut app, MEDIUM, "K");
+    assert_eq!(ids(&path), on(&["c", "a", "new", "b"]), "above a, which was above it on screen");
+    assert_eq!(app.rules_cursor, 0, "the cursor went along");
+    // the rule in the form is removed meanwhile: what is in its place now is another one
+    press(&mut app, MEDIUM, "<Enter>");
+    assert_eq!(app.form.as_ref().map(|f| f.draft.id.as_str()), Some("c"));
+    std::fs::write(&path, file(&["a", "new", "b"])).unwrap();
+    let text = press(&mut app, LARGE, "<C-s>");
+    assert!(app.form.is_some() && text.contains("the rule is no longer in rules.toml"), "{text}");
+    assert_eq!(ids(&path), on(&["a", "new", "b"]));
+    // renamed meanwhile, it is the one in its place
+    std::fs::write(&path, file(&["renamed", "a", "new", "b"])).unwrap();
+    press(&mut app, LARGE, "<C-s>");
+    assert!(app.form.is_none());
+    assert_eq!(ids(&path), on(&["c", "a", "new", "b"]));
+    // a file that does not read is not written over
+    std::fs::write(&path, b"version = 1\n# caf\xe9\n").unwrap();
+    let text = press(&mut app, LARGE, "<Space>");
+    assert!(text.contains("nothing was written"), "{text}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"version = 1\n# caf\xe9\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
 
 /// Every action type is made and set in the form; the file keeps its comments, and the saved rule
 /// reads back into the same form (ARCHITECTURE.md §5.11.1's "done when").
@@ -2039,4 +2095,1056 @@ fn the_graphs_range_filters_the_log() {
     press(&mut app, LARGE, "<Esc><Esc>");
     assert!(app.graph.selection.is_none());
     assert!(app.logdawg.lines() >= lines && app.logdawg.len() >= rows, "everything back");
+}
+
+/// A process's name comes a moment after its first line (the reader asks the device for it).
+/// Until 0.5.2 the lines from before it stayed out of a list filtered by it, and in one that
+/// leaves it out.
+#[test]
+fn lines_from_before_their_process_had_a_name_are_listed_too() {
+    use std::collections::HashSet;
+    use traffic_police_core::SessionEvent;
+    use traffic_police_core::logdawg::filter::LogFilter;
+    use traffic_police_core::logdawg::{Level, LogInfo, LogLine, LogStore};
+    use traffic_police_tui::logdawg::{LogdawgView, Row};
+    const PIDS: [u32; 4] = [5100, 5101, 5102, 5103];
+    let rows = |v: &LogdawgView| -> Vec<Row> { (0..v.len()).filter_map(|i| v.row(i)).collect() };
+    for (filter, requests) in [("process:sync", true), ("-process:sync", true), ("sync", false)] {
+        // a log of its own among the demo's requests
+        let mut app = app_at(12.0);
+        app.store.set_logs(LogStore::new());
+        app.logdawg.set_requests(requests);
+        app.apply_log_filter(filter);
+        press(&mut app, LARGE, "4");
+        let (start, now) = (app.store.txn(0).start, app.now());
+        let step = (now - start) / 400;
+        let mut lines = (0..400u64).map(|i| {
+            let pid = PIDS[(i * 7 % 11 % 4) as usize];
+            LogLine {
+                ts: start + i * step + 1,
+                wall_ms: 0,
+                pid,
+                tid: pid,
+                uid: None,
+                level: Level::Info,
+                buffer: 0,
+                tag: "Test".into(),
+                message: format!("line {i}"),
+            }
+        });
+        // the processes get their names one after another, the last two at once
+        let names: [&[(u32, &str)]; 4] = [
+            &[],
+            &[(PIDS[1], "com.example.shop:sync")],
+            &[(PIDS[0], "com.example.shop")],
+            &[(PIDS[3], "com.example.other:sync"), (PIDS[2], "system_server")],
+        ];
+        for (round, names) in names.iter().enumerate() {
+            app.ingest(vec![SessionEvent::Logs(lines.by_ref().take(90).collect())]);
+            press(&mut app, LARGE, "");
+            // up from the newest row, once there are some
+            let up = round > 0 && !app.logdawg.is_empty();
+            let keys = if up && app.logdawg.follow { "<PgUp>kkk" } else { "" };
+            press(&mut app, LARGE, keys);
+            assert_eq!(app.logdawg.follow, !up, "{filter}, round {round}");
+            let (cursor, before) = (app.logdawg.row(app.logdawg.cursor), rows(&app.logdawg));
+            let processes: Vec<(u32, String)> = names.iter().map(|(p, n)| (*p, n.to_string())).collect();
+            app.ingest(vec![SessionEvent::LogInfo(Box::new(LogInfo { processes, ..LogInfo::default() }))]);
+            press(&mut app, LARGE, "");
+            let mut fresh = LogdawgView::default();
+            fresh.set_filter(LogFilter::parse(filter).unwrap());
+            fresh.set_requests(requests);
+            fresh.sync(app.view_store(), &HashSet::new(), app.now(), None);
+            assert_eq!(rows(&app.logdawg), rows(&fresh), "{filter}: as a list made now, round {round}");
+            assert_eq!(app.logdawg.lines(), fresh.lines());
+            if round == 0 {
+                continue;
+            }
+            let changed = before != rows(&app.logdawg);
+            assert_eq!(changed, !(filter.ends_with("sync") && round == 2), "{filter}, round {round}");
+            let after = app.logdawg.row(app.logdawg.cursor);
+            match cursor {
+                None => assert_eq!(app.logdawg.cursor, app.logdawg.len() - 1, "{filter}: it follows"),
+                Some(row) if rows(&app.logdawg).contains(&row) => assert_eq!(after, cursor, "the cursor's row stays"),
+                _ => assert!(filter.starts_with('-'), "{filter}: only a list without the process loses rows"),
+            }
+        }
+    }
+}
+
+// --- found in the review of 2026-12 (0.5.2) --------------------------------------------------
+
+fn paste(app: &mut App, text: &str) {
+    app.handle_event(crossterm::event::Event::Paste(text.into()));
+}
+
+/// A finished GET answered with `headers` and `body`.
+fn add_response(app: &mut App, txn: u64, headers: &[(&str, &str)], body: &[u8]) -> traffic_police_core::model::TxnIdx {
+    use traffic_police_core::SessionEvent as E;
+    use traffic_police_core::event::{RequestStarted, ResponseStarted};
+    use traffic_police_core::model::{BodyDir, TxnKey};
+    let key = TxnKey { source: app.store.current_source().expect("demo source").id, txn };
+    let at = app.store.latest() + NS_PER_MS;
+    let len = body.len() as u64;
+    app.ingest(vec![
+        E::Request(Box::new(RequestStarted {
+            key,
+            at,
+            call: None,
+            hop: 0,
+            method: "GET".into(),
+            url: format!("https://api.example.com/added/{txn}"),
+            headers: Vec::new(),
+            client: None,
+            thread: None,
+            stack: Vec::new(),
+            stack_truncated: false,
+            body: None,
+            marks: Vec::new(),
+            conn: None,
+        })),
+        E::Response(Box::new(ResponseStarted {
+            key,
+            at: at + NS_PER_MS,
+            status: 200,
+            message: "OK".into(),
+            protocol: None,
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            conn: None,
+        })),
+        E::Body { key, dir: BodyDir::Response, at: at + 2 * NS_PER_MS, offset: 0, bytes: body.to_vec().into() },
+        E::BodyEnd {
+            key,
+            dir: BodyDir::Response,
+            at: at + 3 * NS_PER_MS,
+            total: len,
+            captured: len,
+            state: "complete".into(),
+            decoded: false,
+        },
+        E::Completed { key, at: at + 3 * NS_PER_MS },
+    ]);
+    app.now_override = Some(app.store.latest());
+    app.store.find(key).expect("added")
+}
+
+/// The frame as cells.
+fn cells(app: &mut App, size: (u16, u16)) -> ratatui::buffer::Buffer {
+    let mut term = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+    term.draw(|f| ui::draw(f, app)).unwrap();
+    app.run_jobs_inline();
+    term.draw(|f| ui::draw(f, app)).unwrap();
+    term.backend().buffer().clone()
+}
+
+/// What an app downloads never reaches the terminal as it is: an escape sequence in a body or a
+/// header would act there (OSC 52 sets the clipboard), and a tab moves the cursor past the
+/// cells the frame thinks it is on, so everything after it lands in the wrong place.
+#[test]
+fn control_characters_from_the_network_never_reach_a_cell() {
+    let mut app = app_at(12.0);
+    let body = "a\tb\u{1b}]52;c;ZXZpbA==\u{7}c\u{9b}2Jd\u{7f}e\r\n\tindented\n";
+    let txn = add_response(
+        &mut app,
+        900_001,
+        &[("content-type", "text/plain"), ("x-evil", "v\u{1b}[31mred\tx")],
+        body.as_bytes(),
+    );
+    app.select_txn(txn);
+    for keys in ["<Enter>l", "p", "h", "ll", "l"] {
+        press(&mut app, MEDIUM, keys);
+        let buf = cells(&mut app, MEDIUM);
+        for c in &buf.content {
+            assert!(!c.symbol().chars().any(char::is_control), "{keys}: {:?} in a cell", c.symbol());
+        }
+    }
+    let text = press(&mut app, MEDIUM, "hhhl");
+    assert!(text.contains("a    b\u{fffd}]52;c;ZXZpbA==\u{fffd}c\u{fffd}2Jd\u{fffd}e"), "{text}");
+    assert!(text.lines().any(|l| l.contains("    indented")), "{text}");
+}
+
+/// Marks that take no column of their own (accents, vowel signs, joiners) are drawn with the
+/// character they belong to, so the text after them stays where the layout has it.
+#[test]
+fn combining_marks_share_a_cell_with_their_character() {
+    let mut app = app_at(12.0);
+    let txn =
+        add_response(&mut app, 900_002, &[("content-type", "text/plain")], "e\u{301}tude|\nनमस्ते|\nplain|".as_bytes());
+    app.select_txn(txn);
+    press(&mut app, MEDIUM, "<Enter>");
+    let buf = cells(&mut app, MEDIUM);
+    let row = |start: &str| {
+        (0..MEDIUM.1)
+            .find_map(|y| {
+                let line: Vec<&str> = (0..MEDIUM.0).map(|x| buf[(x, y)].symbol()).collect();
+                line.iter()
+                    .position(|s| *s == start)
+                    .map(|x| line[x..].iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            })
+            .unwrap_or_else(|| panic!("no cell {start:?}"))
+    };
+    let accent = row("e\u{301}");
+    assert_eq!(accent[..6], ["e\u{301}", "t", "u", "d", "e", "|"].map(String::from));
+}
+
+#[test]
+fn a_paste_goes_into_the_field_being_typed_in() {
+    use traffic_police_tui::ruleform::Row;
+    let mut app = app_at(40.0);
+    press(&mut app, MEDIUM, "4/<C-u>");
+    paste(&mut app, "tag:OkHttp\n");
+    assert_eq!(app.log_filter_input.value(), "tag:OkHttp");
+    let shown = app.logdawg.len();
+    render_text(&mut app, MEDIUM.0, MEDIUM.1);
+    assert_ne!(app.logdawg.len(), shown, "it filters at once, as typed text does");
+
+    let mut app = app_at(40.0);
+    let (dir, _) = with_rules(&mut app, "form-paste", ONE_RULE);
+    press(&mut app, MEDIUM, "3<Enter>");
+    form_at(&mut app, Row::Host);
+    press(&mut app, MEDIUM, "<Enter>");
+    paste(&mut app, "api.example.com\n");
+    assert_eq!(app.form.as_ref().unwrap().draft.host.text, "api.example.com");
+    // not typing: nothing is written
+    press(&mut app, MEDIUM, "<Enter>");
+    paste(&mut app, "x");
+    assert_eq!(app.form.as_ref().unwrap().draft.host.text, "api.example.com");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A click on another line of the form ends the typing: the next key must not write the first
+/// field's text into the clicked one.
+#[test]
+fn clicking_another_field_of_the_form_ends_the_typing() {
+    use traffic_police_tui::ruleform::Row;
+    let mut app = app_at(40.0);
+    let (dir, _) = with_rules(&mut app, "form-click", ONE_RULE);
+    press(&mut app, MEDIUM, "3<Enter>");
+    form_at(&mut app, Row::Name);
+    press(&mut app, MEDIUM, "<Enter>Slow poll");
+    let id = app.form.as_ref().unwrap().rows().iter().position(|r| *r == Row::Id).unwrap();
+    let r = app.hits.rect_of(Target::FormRow(id)).expect("the id's line");
+    click(&mut app, r.x + 3, r.y);
+    press(&mut app, MEDIUM, "x");
+    let draft = &app.form.as_ref().unwrap().draft;
+    assert_eq!((draft.id.as_str(), draft.name.as_str()), ("slow", "Slow poll"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The typing cursor sits after the text typed, also on the lines that start with how they match.
+#[test]
+fn the_forms_cursor_is_where_the_text_ends() {
+    use traffic_police_tui::ruleform::Row;
+    let mut app = app_at(40.0);
+    let (dir, _) = with_rules(&mut app, "form-cursor", ONE_RULE);
+    press(&mut app, MEDIUM, "3<Enter>");
+    for row in [Row::Id, Row::Host, Row::Path] {
+        form_at(&mut app, row);
+        press(&mut app, MEDIUM, "<Enter><C-u>abcZ");
+        let mut term = Terminal::new(TestBackend::new(MEDIUM.0, MEDIUM.1)).unwrap();
+        term.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let at = term.get_cursor_position().unwrap();
+        assert_eq!(term.backend().buffer()[(at.x - 1, at.y)].symbol(), "Z", "{row:?}");
+        press(&mut app, MEDIUM, "<Esc>");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Removing a form line leaves the cursor on a line that can be chosen.
+#[test]
+fn removing_a_form_line_leaves_the_cursor_on_one() {
+    use traffic_police_tui::ruleform::{Key as K, Row};
+    let mut app = app_at(40.0);
+    let (dir, _) = with_rules(&mut app, "form-remove", ONE_RULE);
+    press(&mut app, MEDIUM, "3<Enter>");
+    form_at(&mut app, Row::ActionField(0, K::Ms));
+    press(&mut app, MEDIUM, "<BS>");
+    let f = app.form.as_ref().unwrap();
+    let row = f.rows()[f.cursor];
+    assert!(!matches!(row, Row::Blank | Row::Section(_)), "{row:?}");
+    form_at(&mut app, Row::AddQuery);
+    press(&mut app, MEDIUM, "<Enter>id<Enter>j<BS>");
+    let f = app.form.as_ref().unwrap();
+    let row = f.rows()[f.cursor];
+    assert!(!matches!(row, Row::Blank | Row::Section(_)), "{row:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Every view's key works with the form open, as 1 and 2 do (4 did nothing).
+#[test]
+fn four_shows_the_log_from_the_rule_form() {
+    let mut app = app_at(40.0);
+    let (dir, _) = with_rules(&mut app, "form-four", ONE_RULE);
+    press(&mut app, MEDIUM, "3<Enter>4");
+    assert_eq!(app.view, traffic_police_tui::app::View::Logdawg);
+    press(&mut app, MEDIUM, "3");
+    assert!(app.form.is_some(), "the form is as it was");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Groups open and close in a frozen view too, with every key and the mouse.
+#[test]
+fn groups_open_and_close_while_frozen() {
+    let mut app = app_at(40.0);
+    press(&mut app, MEDIUM, "cF");
+    let open = |app: &App| {
+        app.view_rows()
+            .rows()
+            .iter()
+            .filter(|r| matches!(r, traffic_police_core::rows::Row::Group { expanded: true, .. }))
+            .count()
+    };
+    let at = app
+        .view_rows()
+        .rows()
+        .iter()
+        .position(|r| matches!(r, traffic_police_core::rows::Row::Group { .. }))
+        .expect("a group of repeated calls");
+    press(&mut app, MEDIUM, &format!("g{}l", "j".repeat(at)));
+    assert_eq!((open(&app), app.list_cursor), (1, at), "it opens under the cursor");
+    press(&mut app, MEDIUM, "h");
+    assert_eq!((open(&app), app.list_cursor), (0, at), "← closes it");
+    // also from one of its requests
+    press(&mut app, MEDIUM, "ljj");
+    assert_eq!((open(&app), app.list_cursor), (1, at + 2));
+    press(&mut app, MEDIUM, "h");
+    assert_eq!((open(&app), app.list_cursor), (0, at));
+    let r = app.hits.rect_of(Target::ListRow(at)).expect("the group's row");
+    click(&mut app, r.x + 3, r.y);
+    click(&mut app, r.x + 3, r.y);
+    render_text(&mut app, MEDIUM.0, MEDIUM.1);
+    assert_eq!(open(&app), 1, "a double click opens it");
+}
+
+/// The wheel moves the list, and it stays there: the cursor's row comes along at the edge, as in
+/// the detail pane and the log. (The next frame moved the view back to the cursor.)
+#[test]
+fn the_wheel_keeps_the_list_where_it_put_it() {
+    let mut app = app_at(40.0);
+    render_text(&mut app, MEDIUM.0, MEDIUM.1);
+    let (before, r) = (app.list.top, app.hits.rect_of(Target::ListRow(app.list.top)).expect("row"));
+    for k in 1..=4 {
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, r.x + 2, r.y));
+        render_text(&mut app, MEDIUM.0, MEDIUM.1);
+        assert_eq!(app.list.top, before - 3 * k, "after {k} turns of the wheel");
+    }
+    let seen = app.list.top..app.list.top + app.list.view;
+    assert!(seen.contains(&app.list_cursor), "the cursor stays on the box: {} in {seen:?}", app.list_cursor);
+    // with a request open, scrolling the list does not change which one is
+    let mut app = app_at(40.0);
+    press(&mut app, MEDIUM, "<Enter>");
+    let (open, r) = (app.selected, app.hits.rect_of(Target::ListRow(app.list.top)).expect("row"));
+    let before = app.list.top;
+    for _ in 0..10 {
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, r.x + 2, r.y));
+        render_text(&mut app, MEDIUM.0, MEDIUM.1);
+    }
+    assert_eq!(app.selected, open, "the open request stays open");
+    assert!(app.list.top < before.saturating_sub(20), "{} from {before}", app.list.top);
+}
+
+/// The wheel over the other views does not move the request list behind them.
+#[test]
+fn the_wheel_over_other_views_leaves_the_list_alone() {
+    let mut app = app_at(40.0);
+    render_text(&mut app, MEDIUM.0, MEDIUM.1);
+    let before = app.list.top;
+    for view in ["2", "3"] {
+        press(&mut app, MEDIUM, view);
+        let r = app.hits.rect_of(Target::Pane(Focus::List)).expect("the box");
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, r.x + 5, r.y + 5));
+        assert_eq!(app.list.top, before, "view {view}");
+    }
+    press(&mut app, MEDIUM, "1");
+    assert_eq!(app.list_cursor, app.view_rows().len() - 1, "the list still follows");
+}
+
+/// A question over the form takes the mouse, as the other dialogs do.
+#[test]
+fn the_question_before_leaving_the_form_takes_the_mouse() {
+    use traffic_police_tui::app::View;
+    let mut app = app_at(40.0);
+    let (dir, _) = with_rules(&mut app, "form-question", ONE_RULE);
+    press(&mut app, MEDIUM, "3<Enter>j<Enter>x<Enter>");
+    let tab = app.hits.rect_of(Target::ViewTab(View::Connections)).expect("the view's tab");
+    press(&mut app, MEDIUM, "<Esc>");
+    assert_eq!(app.overlay, Overlay::ConfirmDiscard);
+    click(&mut app, tab.x + 1, tab.y);
+    assert_eq!(app.view, View::Rules, "the click did not go through the question");
+    assert!(app.overlay == Overlay::None && app.form.is_some(), "a click outside the question is a no");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// More rules than rows: the list scrolls with its cursor.
+#[test]
+fn a_long_list_of_rules_scrolls_to_its_cursor() {
+    let mut app = app_at(12.0);
+    let mut text = String::from("version = 1\n");
+    for i in 0..60 {
+        text.push_str(&format!("\n[[rule]]\nid = \"rule-{i:02}\"\n  [[rule.action]]\n  type = \"delay\"\n  ms = 5\n"));
+    }
+    let (dir, _) = with_rules(&mut app, "many-rules", &text);
+    let shown = press(&mut app, MEDIUM, "3G");
+    assert!(shown.contains("] rule-59"), "{shown}");
+    let shown = press(&mut app, MEDIUM, "g");
+    assert!(shown.contains("] rule-00") && !shown.contains("] rule-59"), "{shown}");
+    let shown = press(&mut app, MEDIUM, "<PgDn>");
+    assert!(app.rules_cursor > 5, "PgDn moves a page here too: {}\n{shown}", app.rules_cursor);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An empty list says why it is empty.
+#[test]
+fn an_empty_list_says_what_hides_the_requests() {
+    let mut app = app_at(12.0);
+    let text = press(&mut app, MEDIUM, "/zzzz<Enter>");
+    assert!(!text.contains("No requests yet"), "{text}");
+    assert!(text.contains("None of the 26 requests passes the filter"), "{text}");
+}
+
+/// An empty log says why, as an empty request list does: what hides its lines (the filter, the
+/// selected time or both) and the keys that change that; or what its reader is doing.
+#[test]
+fn an_empty_log_says_why() {
+    use traffic_police_core::SessionEvent;
+    use traffic_police_core::logdawg::LogInfo;
+    let mut app = app_at(12.0);
+    app.logdawg.set_requests(false);
+    let text = press(&mut app, MEDIUM, "4/<C-u>tag:zzzz<Enter>");
+    let n = app.view_store().logs().len();
+    assert!(text.contains(&format!("None of the {n} lines passes the filter. / changes it.")), "{text}");
+    // a time without a line, with the filter and without one
+    app.graph.selection = Some((app.now() + 1_000_000_000, app.now() + 2_000_000_000));
+    let text = press(&mut app, MEDIUM, "");
+    let both = "lines in the selected time passes the filter. / changes the filter, Esc clears the range.";
+    assert!(text.contains(&format!("None of the {n} {both}")), "{text}");
+    let text = press(&mut app, MEDIUM, "/<C-u><Enter>");
+    let time = "lines is from the selected time. Esc clears the range.";
+    assert!(text.contains(&format!("None of the {n} {time}")), "{text}");
+    let text = press(&mut app, MEDIUM, "<Esc>");
+    assert!(app.logdawg.lines() == n && !text.contains("None of the"), "{text}");
+    // no line at all: what the reader says, and what goes on when the log is paused
+    press(&mut app, MEDIUM, "xy");
+    let status = Some("the log stopped (closed); trying again".to_string());
+    app.ingest(vec![SessionEvent::LogInfo(Box::new(LogInfo { status, ..LogInfo::default() }))]);
+    let text = press(&mut app, MEDIUM, "");
+    assert!(text.contains("the log stopped (closed); trying again… "), "{text}");
+    let (pause, _paused) = tokio::sync::watch::channel(false);
+    app.log_pause = Some(pause);
+    let keys = [("pause".to_string(), vec!["ctrl+b".to_string()])];
+    assert_eq!(app.keymap.apply(&keys), Vec::<String>::new());
+    let text = press(&mut app, MEDIUM, "<C-b>");
+    assert!(text.contains("The log is paused. Ctrl+b goes on."), "{text}");
+}
+
+/// A key bound to nothing (`find = []`) is not named, and leaves no hole in the text.
+#[test]
+fn a_key_bound_to_nothing_is_not_named() {
+    let unbind = |app: &mut App| {
+        let names = ["find", "back", "zoom-out", "live", "new-rule", "edit-file", "open", "left", "right"];
+        let none: Vec<(String, Vec<String>)> = names.map(|n| (n.to_string(), Vec::new())).into();
+        assert_eq!(app.keymap.apply(&none), Vec::<String>::new());
+    };
+    // the text of the row that has `part`, between the box's borders
+    let row = |text: &str, part: &str| {
+        let line = text.lines().find(|l| l.contains(part)).unwrap_or_else(|| panic!("no {part:?} in\n{text}"));
+        line.trim_matches(|c: char| c == '│' || c.is_whitespace()).to_string()
+    };
+    let mut app = app_at(12.0);
+    press(&mut app, MEDIUM, "/zzzz<Enter>");
+    unbind(&mut app);
+    let text = press(&mut app, MEDIUM, "");
+    assert_eq!(row(&text, "None of the"), "None of the 26 requests passes the filter.");
+    app.graph.selection = Some((0, 1));
+    let text = press(&mut app, MEDIUM, "");
+    assert_eq!(row(&text, "None of the"), "None of the 26 requests in the selected time passes the filter.");
+    // the Thread View, out of the requests' time
+    let mut app = app_at(12.0);
+    app.graph.pinned_right = Some(app.view_store().origin());
+    unbind(&mut app);
+    let text = press(&mut app, MEDIUM, "2");
+    assert_eq!(row(&text, "No requests in"), "No requests in the time shown.");
+    // the Rules view of a project without rules
+    let (dir, _) = with_rules(&mut app, "no-keys", "");
+    std::fs::remove_file(dir.join(".traffic-police/rules.toml")).unwrap();
+    app.rules_file = None;
+    let text = press(&mut app, MEDIUM, "3");
+    assert_eq!(row(&text, "No rules yet"), "No rules yet.");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Clearing the session drops what was captured, not how the list is set up; and the graph goes
+/// back to live, since what it was looking at is gone.
+#[test]
+fn clearing_keeps_the_filter_the_sort_and_the_columns() {
+    let mut app = app_at(12.0);
+    press(&mut app, MEDIUM, "/status:200<Enter>sc");
+    let (sort, collapse) = (app.rows.sort, app.rows.collapse);
+    app.handle_key(key('0'));
+    app.graph.pinned_right = Some(app.now() - NS_PER_SEC);
+    press(&mut app, MEDIUM, "xy");
+    assert_eq!((app.rows.sort, app.rows.collapse), (sort, collapse));
+    assert_eq!(app.filter_input.value(), "status:200");
+    assert!(app.graph.pinned_right.is_none(), "live again");
+    let mut session = DemoSession::new(DemoConfig::default(), app.store.source_ids());
+    for t in 1..=480 {
+        app.ingest(session.advance(t * 25_000_000));
+    }
+    let text = render_text(&mut app, MEDIUM.0, MEDIUM.1);
+    let store = app.view_store();
+    assert!(app.view_rows().len() > 3);
+    for r in app.view_rows().rows() {
+        assert_eq!(store.txn(r.txn()).status(), Some(200), "the filter still holds\n{text}");
+    }
+}
+
+/// `/` then Esc puts back what the rule form's match listed (it is no text a filter can be read
+/// from).
+#[test]
+fn esc_in_the_filter_puts_the_rule_forms_match_back() {
+    let mut app = app_at(40.0);
+    let (dir, _) = with_rules(&mut app, "form-filter-esc", ONE_RULE);
+    let to = goto(&mut app, MEDIUM, path_is("/api/v1/sessions"));
+    press(&mut app, MEDIUM, &format!("{to}rG<Enter>"));
+    let n = app.view_rows().len();
+    assert!(n >= 1);
+    press(&mut app, MEDIUM, "/<Esc>");
+    assert_eq!(app.view_rows().len(), n);
+    press(&mut app, MEDIUM, "/status:404<Esc>");
+    assert_eq!(app.view_rows().len(), n);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `n` and `N` step through the search's matches from the body box too: a request is open.
+#[test]
+fn n_steps_through_matches_from_the_body_box() {
+    let mut app = app_at(12.0);
+    let to = goto(&mut app, MEDIUM, path_is("/api/v1/sessions"));
+    press(&mut app, MEDIUM, &format!("{to}<Enter>l/ok<Enter><S-Tab>"));
+    assert_eq!(app.focus, Focus::Preview);
+    press(&mut app, MEDIUM, "n");
+    let said = app.current_message().unwrap_or_default().to_string();
+    assert!(!said.contains("open a request"), "{said}");
+}
+
+/// A decoded value as wide as 65,531 columns and more still gets a box as wide as the screen has
+/// room for.
+#[test]
+fn a_very_wide_decoded_line_gets_a_wide_box() {
+    use traffic_police_core::decode::StyledLine;
+    let mut app = app_at(12.0);
+    for n in [65_531usize, 65_540] {
+        app.open_decoded("wide".into(), vec![StyledLine::plain("x".repeat(n))]);
+        let text = render_text(&mut app, MEDIUM.0, MEDIUM.1);
+        let widest = text.lines().filter(|l| l.contains("xxxx")).map(|l| l.matches('x').count()).max().unwrap_or(0);
+        assert!(widest > 100, "{n}: {widest}\n{text}");
+        press(&mut app, MEDIUM, "<Esc>");
+    }
+}
+
+/// `[ui] follow = false` holds for the log as for the list, whatever key goes to the end.
+#[test]
+fn the_log_follows_only_when_the_setting_says_so() {
+    let mut app = app_at(40.0);
+    app.prefs.follow = false;
+    press(&mut app, MEDIUM, "4gG");
+    assert!(!app.logdawg.follow);
+    press(&mut app, MEDIUM, "g");
+    for _ in 0..app.logdawg.len() {
+        press(&mut app, MEDIUM, "<C-d>");
+        assert!(!app.logdawg.follow);
+    }
+    assert_eq!(app.logdawg.cursor, app.logdawg.len() - 1);
+}
+
+// --- the boxes over the screen, the form and the wheel (2026-12) ------------------------------
+
+/// The keys a text names are the ones `[keymap]` sets.
+#[test]
+fn texts_name_the_keys_as_the_keymap_sets_them() {
+    let mut app = app_at(40.0);
+    let keys = [
+        ("freeze", "ctrl+f"),
+        ("live", "z"),
+        ("parsed", "ctrl+p"),
+        ("open", "ctrl+o"),
+        ("find", "ctrl+s"),
+        ("find-next", "ctrl+n"),
+        ("pause", "ctrl+b"),
+    ];
+    let keys: Vec<(String, Vec<String>)> = keys.map(|(a, k)| (a.to_string(), vec![k.to_string()])).into();
+    assert_eq!(app.keymap.apply(&keys), Vec::<String>::new());
+    let text = press(&mut app, MEDIUM, "<C-f>");
+    assert!(text.contains("in the background · Ctrl+f unfreezes") && text.contains("not following live · z follows"));
+    // following live again unfreezes too (it said so, and stayed frozen)
+    let text = press(&mut app, MEDIUM, "z");
+    assert!(!app.is_frozen() && app.is_live() && text.contains("following live"), "{text}");
+    // Enter does nothing now, and Ctrl+O opens what it did; so does a double click
+    let to = goto(&mut app, MEDIUM, path_is("/api/v1/sessions"));
+    press(&mut app, MEDIUM, &format!("{to}<Enter>"));
+    assert!(!app.detail_open);
+    let text = press(&mut app, MEDIUM, "<C-o>");
+    assert!(app.detail_open && text.contains("Ctrl+o decodes"), "{text}");
+    let doc = traffic_police_tui::detail::build_doc(&mut app);
+    let row = doc.tokens.first().expect("a token row").0;
+    let r = app.hits.rect_of(Target::DetailLine(row)).expect("the token's row");
+    click(&mut app, r.x + 25, r.y);
+    click(&mut app, r.x + 25, r.y);
+    assert_eq!(app.overlay, Overlay::Decoded, "a double click decodes it");
+    press(&mut app, MEDIUM, "<Esc>");
+    let text = press(&mut app, LARGE, "l");
+    assert!(text.contains("parsed · Ctrl+p source"), "{text}");
+    // the search
+    press(&mut app, LARGE, "<C-n>");
+    assert_eq!(app.current_message(), Some("nothing is searched for · Ctrl+s searches this tab"));
+    press(&mut app, LARGE, "<C-s>true<Enter>");
+    let said = app.current_message().unwrap_or_default().to_string();
+    assert!(said.ends_with(" · Ctrl+n next · N previous"), "{said}");
+    // the call stack's folded frames, and what the Rules view says without a project
+    let text = press(&mut app, LARGE, "ll");
+    assert!(text.contains("Ctrl+o expands") && !text.contains("Enter expands"), "{text}");
+    app.rules_dir = None;
+    app.edit_rules();
+    assert!(app.current_message().unwrap_or_default().ends_with("here · r on a request creates one with a rule"));
+    // the log's pause
+    press(&mut app, LARGE, "4<C-b>");
+    let said = app.current_message().unwrap_or_default().to_string();
+    assert!(app.log_paused && said.ends_with(" · Ctrl+b goes on"), "{said}");
+}
+
+/// The rule form with the mouse: a click on a line goes there, one on the line it is on types or
+/// ticks, and a click on a method ticks that one.
+#[test]
+fn the_rule_form_with_the_mouse() {
+    use traffic_police_tui::ruleform::Row;
+    let mut app = app_at(40.0);
+    let (dir, _) = with_rules(&mut app, "form-mouse", ONE_RULE);
+    press(&mut app, MEDIUM, "3<Enter>");
+    let row_of = |app: &App, row: Row| {
+        let i = app.form.as_ref().unwrap().rows().iter().position(|r| *r == row).unwrap();
+        (i, app.hits.rect_of(Target::FormRow(i)).expect("on screen"))
+    };
+    let (i, r) = row_of(&app, Row::Name);
+    click(&mut app, r.x + 5, r.y);
+    let form = app.form.as_ref().unwrap();
+    assert!(form.cursor == i && form.editing.is_none(), "the first click goes there");
+    click(&mut app, r.x + 5, r.y);
+    assert!(app.form.as_ref().unwrap().editing.is_some(), "the second types");
+    let text = render_text(&mut app, MEDIUM.0, MEDIUM.1);
+    assert!(text.contains(" Enter keep   Tab next line   Esc cancel"), "{text}");
+    click(&mut app, r.x + 5, r.y);
+    assert!(app.form.as_ref().unwrap().editing.is_some(), "a click where it types leaves it so");
+    // the methods: POST is the second
+    let post = app.hits.rect_of(Target::FormMethod(1)).expect("POST");
+    click(&mut app, post.x + 1, post.y);
+    let form = app.form.as_ref().unwrap();
+    assert!(form.editing.is_none() && form.draft.methods == ["POST"], "{:?}", form.draft.methods);
+    click(&mut app, post.x + 5, post.y);
+    assert!(app.form.as_ref().unwrap().draft.methods.is_empty());
+    // an on/off line, double-clicked from another line: once
+    let (_, r) = row_of(&app, Row::Enabled);
+    click(&mut app, r.x + 20, r.y);
+    click(&mut app, r.x + 20, r.y);
+    assert!(!app.form.as_ref().unwrap().draft.enabled);
+    let text = render_text(&mut app, MEDIUM.0, MEDIUM.1);
+    assert!(text.contains("on              [ ] no") && text.contains("─ changed · the match selects "), "{text}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A menu with the mouse: a click runs an entry, one outside closes it, the wheel moves the
+/// choice, and nothing behind the box takes any of it.
+#[test]
+fn boxes_over_the_screen_take_the_mouse() {
+    let mut app = app_at(40.0);
+    let to = goto(&mut app, MEDIUM, path_is("/api/v1/sessions"));
+    press(&mut app, MEDIUM, &format!("{to}y"));
+    assert_eq!(app.overlay, Overlay::Menu);
+    let (cursor, top) = (app.list_cursor, app.list.top);
+    let r = app.hits.rect_of(Target::Choice(1)).expect("the second entry");
+    wheel(&mut app, r.x, r.y, true);
+    assert_eq!(app.menu.as_ref().unwrap().cursor, 1);
+    wheel(&mut app, r.x, r.y, false);
+    assert_eq!((app.menu.as_ref().unwrap().cursor, app.list_cursor, app.list.top), (0, cursor, top));
+    click(&mut app, r.x + 2, r.y);
+    assert_eq!(app.overlay, Overlay::None);
+    let copied = app.copied.take();
+    assert!(copied.as_deref().is_some_and(|u| u.ends_with("/api/v1/sessions")), "the URL: {copied:?}");
+    // outside: closed, and the click does nothing else
+    press(&mut app, MEDIUM, "y");
+    click(&mut app, 3, 20);
+    assert_eq!((app.overlay, app.list_cursor), (Overlay::None, cursor));
+    // the columns: a click ticks
+    press(&mut app, MEDIUM, "C");
+    let before = app.columns.len();
+    let r = app.hits.rect_of(Target::Choice(0)).expect("the first column");
+    click(&mut app, r.x + 2, r.y);
+    assert_ne!(app.columns.len(), before);
+    assert_eq!(app.overlay, Overlay::Columns { cursor: 0 });
+}
+
+/// The help scrolls where it does not fit (with many keys in `[keymap]`), by keys and wheel, and
+/// closes by any other key.
+#[test]
+fn a_long_help_scrolls() {
+    let mut app = app_at(12.0);
+    let text = press(&mut app, SMALL, "?");
+    assert!(!app.help.scrolls() && !text.contains("scroll  "), "the usual keys fit: {text}");
+    press(&mut app, SMALL, "<Esc>");
+    // six keys of its own for each of these, 66 in all
+    let actions =
+        ["pin", "sort", "copy", "save", "export", "diff", "jq", "original", "body-box", "body-tab", "columns"];
+    let mut keys: Vec<(String, Vec<String>)> = Vec::new();
+    for (i, a) in actions.iter().enumerate() {
+        let with = ["ctrl+alt+shift+", "ctrl+alt+", "ctrl+shift+", "alt+shift+", "ctrl+", "alt+"];
+        keys.push((a.to_string(), with.map(|m| format!("{m}f{}", i + 1)).into()));
+    }
+    assert_eq!(app.keymap.apply(&keys), Vec::<String>::new());
+    let text = press(&mut app, SMALL, "?");
+    assert!(app.help.scrolls() && text.contains("↑↓ scroll   Esc close"), "{text}");
+    assert!(text.contains(" Move ") && !text.contains("the border between boxes"), "{text}");
+    let text = press(&mut app, SMALL, "G");
+    assert!(app.help.shown().end >= 1.0 && text.contains("the border between boxes"), "{text}");
+    press(&mut app, SMALL, "g");
+    assert_eq!(app.help.top, 0);
+    wheel(&mut app, 50, 15, true);
+    assert_eq!(app.help.top, 3);
+    press(&mut app, SMALL, "x");
+    assert_eq!(app.overlay, Overlay::None, "and `x` did not ask to clear");
+}
+
+/// What is behind a box fades: every color on the screen is closer to the ground, but for the
+/// box and the footer.
+#[test]
+fn the_screen_behind_a_box_fades() {
+    let frame = |app: &mut App| {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(MEDIUM.0, MEDIUM.1)).unwrap();
+        term.draw(|f| traffic_police_tui::ui::draw(f, app)).unwrap();
+        term.backend().buffer().clone()
+    };
+    let mut app = app_at(12.0);
+    let plain = frame(&mut app);
+    press(&mut app, MEDIUM, "x");
+    let faded = frame(&mut app);
+    let light = |c: ratatui::style::Color| match c {
+        ratatui::style::Color::Rgb(r, g, b) => Some(u32::from(r) + u32::from(g) + u32::from(b)),
+        _ => None,
+    };
+    let r = app.hits.rect_of(Target::Dialog).expect("the box");
+    let mut dimmed = 0;
+    for y in 0..MEDIUM.1 - 1 {
+        for x in 0..MEDIUM.0 {
+            let inside = r.contains(ratatui::layout::Position::new(x, y));
+            if let (false, Some(a), Some(b)) = (inside, light(plain[(x, y)].fg), light(faded[(x, y)].fg)) {
+                assert!(b < a, "({x}, {y}): {a} to {b}");
+                dimmed += 1;
+            }
+        }
+    }
+    assert!(dimmed > 1000, "{dimmed}");
+}
+
+/// With repeats collapsed, a request of a closed group opens as itself from the Thread View and
+/// from the log. (It opened the group's newest one: another request than the one chosen.)
+#[test]
+fn a_request_of_a_closed_group_opens_as_itself() {
+    use traffic_police_core::rows::Row;
+    use traffic_police_tui::logdawg::Row as LogRow;
+    let mut app = app_at(40.0);
+    press(&mut app, LARGE, "c2");
+    let (first, newest) = app
+        .view_rows()
+        .rows()
+        .iter()
+        .find_map(|r| match r {
+            Row::Group { members, .. } if app.bars.iter().any(|b| b.txn == members[0]) => {
+                Some((members[0], *members.last().unwrap()))
+            }
+            _ => None,
+        })
+        .expect("a group in the time shown");
+    let bar = app.bars.iter().position(|b| b.txn == first).unwrap();
+    let r = app.hits.rect_of(Target::ThreadBar(bar)).expect("its bar");
+    click(&mut app, r.x, r.y);
+    click(&mut app, r.x, r.y);
+    render_text(&mut app, LARGE.0, LARGE.1);
+    assert_eq!((app.detail_open, app.selected), (true, Some(first)), "not {newest}, the newest one");
+    // the group's row stands for it in the list, which does not go on to the newest request
+    press(&mut app, LARGE, "<Esc>1");
+    let row = &app.view_rows().rows()[app.list_cursor];
+    assert!(matches!(row, Row::Group { members, .. } if members.contains(&first)));
+    assert_eq!(app.selected, Some(first));
+
+    press(&mut app, LARGE, "4");
+    let at = (0..app.logdawg.len()).position(|i| app.logdawg.row(i) == Some(LogRow::Request(first))).expect("its row");
+    press(&mut app, LARGE, &format!("g{}<Enter>", "j".repeat(at)));
+    assert_eq!((app.detail_open, app.selected), (true, Some(first)));
+}
+
+/// The filter is the requests', so it holds in the Thread View too: its bars, its counts, the
+/// title and the note on the border. (Every request showed, under the title "Requests 1".)
+#[test]
+fn the_filter_holds_in_the_thread_view() {
+    let mut app = app_at(40.0);
+    let all = {
+        render_text(&mut app, MEDIUM.0, MEDIUM.1);
+        press(&mut app, MEDIUM, "2");
+        app.bars.len()
+    };
+    let text = press(&mut app, MEDIUM, "/notifications<Enter>");
+    let store = app.view_store();
+    let n = store.txns().iter().filter(|t| t.url.path.ends_with("notifications")).count();
+    assert!(!app.bars.is_empty() && app.bars.len() < all, "{} of {all}", app.bars.len());
+    assert!(app.bars.iter().all(|b| store.txn(b.txn).url.path.ends_with("notifications")));
+    assert!(text.contains(&format!("Requests {n} ─")), "{text}");
+    assert!(text.contains("filter notifications") && text.contains(&format!("{n} of {}", store.len())), "{text}");
+    // a thread's count is of the requests that pass
+    let lane = app.bars[0].lane;
+    let thread = &store.lanes()[lane];
+    let passing = thread.txns.iter().filter(|&&i| store.txn(i).url.path.ends_with("notifications")).count();
+    assert!(text.contains(&format!("{} {passing} ", thread.thread.name)), "{text}");
+    // none passes: the same words as in the list
+    let text = press(&mut app, MEDIUM, "/<C-u>nowhere<Enter>");
+    assert!(app.bars.is_empty() && text.contains("requests passes the filter. / changes it."), "{text}");
+    // from the log, a request the filter hides stays closed, and the footer says why
+    press(&mut app, MEDIUM, "4");
+    let is_request = |i: usize| matches!(app.logdawg.row(i), Some(traffic_police_tui::logdawg::Row::Request(_)));
+    let at = (0..app.logdawg.len()).position(is_request).expect("a request among the lines");
+    let text = press(&mut app, MEDIUM, &format!("g{}<Enter>", "j".repeat(at)));
+    assert!(!app.detail_open && text.contains("the list's filter hides this request · / changes it"), "{text}");
+    // repeats collapsed are still that many requests
+    let text = press(&mut app, MEDIUM, "2/<C-u><Enter>");
+    assert!(text.contains(&format!("Requests {} ─", app.view_store().len())), "{text}");
+    let text = press(&mut app, MEDIUM, "1c");
+    assert!(app.view_rows().len() < app.view_store().len());
+    assert!(text.contains(&format!("Requests {} ─", app.view_store().len())), "{text}");
+}
+
+/// ↑ and ↓ in the Thread View go to the next lane's request nearest in time, and the page keys
+/// as many rows on as the box has. (Every one of them went to the lane's first request shown, at
+/// the other end of the box as often as not.)
+#[test]
+fn the_thread_view_moves_between_lanes_in_time() {
+    let mut app = app_at(40.0);
+    press(&mut app, MEDIUM, "2G");
+    let at = |app: &App| {
+        let b = app.bars[app.bar_cursor];
+        assert_eq!(app.selected, Some(b.txn));
+        let t = app.view_store().txn(b.txn);
+        (b.lane, t.start, t.end.unwrap_or(app.now()))
+    };
+    let gap = |a: (usize, u64, u64), b: (usize, u64, u64)| b.1.saturating_sub(a.2) + a.1.saturating_sub(b.2);
+    let lanes: std::collections::BTreeSet<usize> = app.bars.iter().map(|b| b.lane).collect();
+    assert!(lanes.len() > 3, "{lanes:?}");
+    // from the last bar of the last lane up to the first lane
+    let mut here = at(&app);
+    for lane in lanes.iter().rev().skip(1) {
+        press(&mut app, MEDIUM, "k");
+        let up = at(&app);
+        assert_eq!(up.0, *lane);
+        let store = app.view_store();
+        let nearest = (app.bars.iter().filter(|b| b.lane == *lane))
+            .map(|b| store.txn(b.txn))
+            .map(|t| gap(here, (0, t.start, t.end.unwrap_or(app.now()))))
+            .min();
+        assert_eq!(Some(gap(here, up)), nearest, "lane {lane}");
+        here = up;
+    }
+    press(&mut app, MEDIUM, "k");
+    assert_eq!(at(&app), here, "the first lane is the last one up");
+    // a page down: as far as there are lanes
+    press(&mut app, MEDIUM, "<PgDn>");
+    assert_eq!(at(&app).0, *lanes.last().unwrap());
+    press(&mut app, MEDIUM, "<PgUp>");
+    assert_eq!(at(&app).0, *lanes.first().unwrap());
+}
+
+/// An image is fitted into the rows of it that show. Until 0.5.2 it was gone as soon as its
+/// first row was scrolled out: in a small terminal that is so at the end of the tab.
+#[test]
+fn an_image_scrolled_part_of_the_way_out_still_shows() {
+    let mut app = app_at(12.0);
+    let to = goto(&mut app, SMALL, |t| t.url.path.ends_with(".png"));
+    press(&mut app, SMALL, &format!("{to}<Enter>l"));
+    let pane = app.hits.rect_of(Target::Pane(Focus::Detail)).expect("the detail pane");
+    // the rows with half-blocks in them, from the pane's top
+    let rows = |app: &mut App| -> Vec<usize> {
+        let text = render_text(app, SMALL.0, SMALL.1);
+        let part =
+            |l: &str| l.chars().skip(pane.x.into()).take(pane.width.into()).filter(|c| matches!(c, '▀' | '▄')).count();
+        let lines = text.lines().skip(pane.y.into()).take(pane.height.into());
+        lines.enumerate().filter(|(_, l)| part(l) >= 2).map(|(i, _)| i).collect()
+    };
+    assert!(rows(&mut app).is_empty(), "below the headers");
+    let mut seen = Vec::new();
+    for _ in 0..12 {
+        wheel(&mut app, pane.x + 5, pane.y + 5, true);
+        seen.push(rows(&mut app));
+    }
+    // it comes in from below, and at the end it starts at the box's first row
+    let last = seen.last().unwrap();
+    assert!(seen.iter().any(|r| r.first().is_some_and(|y| *y > 1)), "{seen:?}");
+    assert!(last.first() == Some(&1) && last.len() >= 4, "{seen:?}");
+}
+
+/// The matches of a search are of what the tab shows now: found again when its lines change, also
+/// when there are as many as before, and the current one only as long as the cursor is on it.
+/// (Until 0.5.2 a tab with as many lines as before kept the old one's.)
+#[test]
+fn a_search_is_of_what_the_tab_shows_now() {
+    use traffic_police_proto::BodyDir;
+    let mut app = app_at(40.0);
+    let to = goto(&mut app, MEDIUM, path_is("/api/v1/sessions"));
+    let text = press(&mut app, MEDIUM, &format!("{to}<Enter>l/e<Enter>n"));
+    let n = app.search.matches.len();
+    assert!(n >= 2 && text.contains(&format!("search e · 2 of {n} ─")), "{text}");
+    // another tab has matches of its own, and none is the current one yet
+    let text = press(&mut app, MEDIUM, "l");
+    let n = app.search.matches.len();
+    assert!(n >= 2 && app.search.current.is_none(), "{:?}\n{text}", app.search.current);
+    assert!(text.contains(&format!("search e · {n} matches ─")), "{text}");
+    press(&mut app, MEDIUM, "h/<BS>one<Enter>");
+    let txn = app.selected.unwrap();
+    let mut jq = |answer: &str| {
+        let view = app.body_view(txn, BodyDir::Response).unwrap();
+        view.set_jq(".x".into(), Ok((vec![answer.to_string()], false)));
+        let text = render_text(&mut app, MEDIUM.0, MEDIUM.1);
+        (app.search.matches.len(), text)
+    };
+    let (none, _) = jq("\"two\"");
+    let (found, text) = jq("\"one\"");
+    assert_eq!(found, none + 1, "a line like the one before it, with the text\n{text}");
+    let (found, _) = jq("\"two\"");
+    assert_eq!(found, none);
+}
+
+/// A search goes on in the messages a socket still gets; the current match stays the one it was.
+#[test]
+fn a_search_goes_on_in_a_sockets_new_messages() {
+    use traffic_police_core::normalize::Normalizer;
+    use traffic_police_proto::msg::{self, DeviceMsg};
+    let mut app = app_at(60.0);
+    let to = goto(&mut app, MEDIUM, path_is("/ws/orders"));
+    press(&mut app, MEDIUM, &format!("{to}<Enter>l/state<Enter>"));
+    let before = app.search.matches.clone();
+    let current = app.search.current.map(|c| before[c]).expect("jumped to a match");
+    let txn = app.view_store().txn(app.selected.unwrap()).key;
+    let mut normalizer = Normalizer::new(txn.source);
+    for i in 0..3 {
+        let text = format!(r#"{{"state":"late {i}"}}"#);
+        let ws = msg::Ws {
+            seq: 900_000 + i,
+            ts: app.store.latest() + NS_PER_MS,
+            txn: txn.txn,
+            dir: "in".into(),
+            op: "text".into(),
+            size: text.len() as u64,
+            text: Some(text),
+            base64: None,
+            truncated: false,
+            code: None,
+            reason: None,
+        };
+        let mut events = Vec::new();
+        normalizer.message(DeviceMsg::Ws(ws), &mut events);
+        app.ingest(events);
+        render_text(&mut app, MEDIUM.0, MEDIUM.1);
+    }
+    assert_eq!(app.search.matches.len(), before.len() + 3);
+    assert_eq!(app.search.matches[..before.len()], before);
+    assert_eq!(app.search.current.map(|c| app.search.matches[c]), Some(current));
+    // the title over the messages counts them, and it is searched again
+    let text = press(&mut app, MEDIUM, "/<BS><BS><BS><BS><BS>messages (11<Enter>");
+    assert_eq!(app.search.matches.len(), 1, "{text}");
+    assert!(text.contains("match 1 of 1"), "{text}");
+}
+
+/// Without wrapping, a search scrolls the pane sideways to a match past its edge, however narrow
+/// the pane is. (Until 0.5.2 it took the pane for half of the screen.)
+#[test]
+fn a_search_scrolls_a_narrow_pane_sideways() {
+    let mut app = app_at(40.0);
+    app.prefs.wrap = false;
+    app.split_pct = 75;
+    let to = goto(&mut app, MEDIUM, path_is("/api/v1/sessions"));
+    press(&mut app, MEDIUM, &format!("{to}<Enter>"));
+    assert!(app.detail_width < 40, "{}", app.detail_width);
+    // the Overview's URL starts 18 columns in: its end is past the edge
+    let text = press(&mut app, MEDIUM, "/v1/sessions<Enter>");
+    let (m, hs) = (app.search.matches[app.search.current.unwrap()], usize::from(app.detail.hscroll));
+    assert!(m.start >= hs && m.end <= hs + app.detail_width, "{m:?} at {hs}\n{text}");
+}
+
+/// A click anywhere in a box gives it the focus: on a view's tab and a column's title too.
+#[test]
+fn a_click_gives_its_box_the_focus() {
+    use traffic_police_tui::app::View;
+    let mut app = app_at(40.0);
+    press(&mut app, LARGE, "<Enter>");
+    assert_eq!(app.focus, Focus::Detail);
+    let r = app.hits.rect_of(Target::ViewTab(View::Threads)).expect("the Thread tab");
+    click(&mut app, r.x + 1, r.y);
+    assert_eq!((app.view, app.focus), (View::Threads, Focus::List));
+    press(&mut app, LARGE, "1<Tab><Tab>");
+    assert_eq!(app.focus, Focus::Detail);
+    let r = app.hits.rect_of(Target::ListHeader(Column::Size)).expect("the Size title");
+    click(&mut app, r.x + 1, r.y);
+    assert_eq!((app.rows.sort.column, app.focus), (Column::Size, Focus::List));
+}
+
+/// A filter left where it does not parse says so again when it is opened again (the one before it
+/// is the active one meanwhile).
+#[test]
+fn a_filter_that_does_not_parse_says_so_when_opened_again() {
+    let mut app = app_at(40.0);
+    press(&mut app, MEDIUM, "/method:POST status:9x<Enter>");
+    assert_eq!(app.view_rows().filter.as_ref().map(|f| f.source.as_str()), Some("method:POST status:9"));
+    let text = press(&mut app, MEDIUM, "/");
+    assert_eq!(app.filter_input.value(), "method:POST status:9x");
+    assert!(app.filter_error.is_some(), "{text}");
+    press(&mut app, MEDIUM, "<Esc>4/ level:nope<Enter>");
+    press(&mut app, MEDIUM, "/");
+    assert!(app.log_filter_error.is_some(), "{}", app.log_filter_input.value());
+}
+
+/// Zooming keeps what is looked at where it is: the graph's cursor, or what the mouse points at
+/// in a window that does not follow live. (Until 0.5.2 a cursor out of sight moved the window to
+/// itself, one in a window that follows live went out of it, and zooming out went past "now".)
+#[test]
+fn zooming_keeps_in_view_what_is_looked_at() {
+    let mut app = app_at(40.0);
+    render_text(&mut app, MEDIUM.0, MEDIUM.1);
+    let g = app.hits.rect_of(Target::Graph).expect("graph");
+    let now = app.now();
+    let secs = |ts: u64| ts as f64 / NS_PER_SEC as f64;
+    // following live, without a cursor: it goes on so
+    press(&mut app, MEDIUM, "+-");
+    assert!(app.is_live());
+    // a spike clicked 20 s ago stays on the screen when it is zoomed into
+    let x = g.x + g.width / 3;
+    click(&mut app, x, g.y + 1);
+    let spike = app.graph.cursor.expect("the click's time");
+    assert!((15.0..25.0).contains(&secs(now - spike)), "{}", secs(now - spike));
+    press(&mut app, MEDIUM, "+");
+    let (left, right) = app.window();
+    assert!(left < spike && spike < right, "{} in {}..{}", secs(spike), secs(left), secs(right));
+    // and zooming out again reaches the live edge, not past it
+    press(&mut app, MEDIUM, "---");
+    assert!(app.is_live() && app.window().1 == now);
+
+    // back in time, the cursor out of sight: the window stays where it is
+    app.graph.span = 10 * NS_PER_SEC;
+    app.graph.cursor = Some(now - NS_PER_SEC);
+    app.graph.pinned_right = Some(now - 15 * NS_PER_SEC);
+    press(&mut app, MEDIUM, "+");
+    assert_eq!(app.window(), (now - 20 * NS_PER_SEC, now - 15 * NS_PER_SEC));
+    // the mouse: what it points at stays under it
+    let at = app.graph_time_at(x).unwrap();
+    for down in [true, true, false, false, false] {
+        wheel(&mut app, x, g.y + 1, down);
+        render_text(&mut app, MEDIUM.0, MEDIUM.1);
+        let (left, right) = app.window();
+        let column = (right - left) / u64::from(g.width);
+        let off = app.graph_time_at(x).unwrap().abs_diff(at);
+        assert!(off <= 3 * column, "{} off, a column is {}", secs(off), secs(column));
+    }
 }

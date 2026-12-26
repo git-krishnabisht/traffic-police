@@ -15,30 +15,30 @@ expression: "frame(12.0, MEDIUM, \"2jl<Enter>\")"
 │ 8.0 KB/s                                                                                  ┊                               ▔▔             │
 │                                                                                           00:00.000            00:05.000                 │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭─ Requests 26 ─ Connection ─ Thread ─ Rules ─ Logdawg ─────────────────────╮ ╭─ metrics ─ Response body ─ Request body ── protobuf · 6 B ─╮
-│                                                     00:00.000             │ │ 1: 4                                                       │
-│ DefaultDispat… 5     ································🮊▏···🮇▌···▌··▕▎···🮈▎ │ │ 2: "ok"                                                    │
-│ DefaultDispat… 6     ·································🮈███▎▐·····▉··🮈██▏🮋 │ │                                                            │
-│ DefaultDispat… 5     ·································🮇██▊·▕████▊🮊██▎🮈▎·🮊 │ │                                                            │
-│ Telemetry-Upl… 4     ···································▎█▍··🮉█▉····▕█▌·· │ │                                                            │
-│ glide-source-… 1     ····································🮉▎·············· │ │                                                            │
-│ DefaultDispat… 4     ·····································🮊█▌🮇██▋🮊███🮇███ │ │                                                            │
-│ Thread-7 1           ···············································▐···· │ │                                                            │
+╭─ Requests 26 ─ Connection ─ Thread ─ Rules ─ Logdawg ─────────────────────╮ ╭─ user_1024.png ─ Response body ─ Request body ──── 4.9 KB ─╮
+│ Thread                                                 00:00.000          │ │ ▄▄▄▄▄▄▄▄▄▄                                                 │
+│ DefaultDispatcher-worker-1 5  ··························🮈▍···🮉··▕▎··▍··▕▍ │ │ ▄▄▄▄▄▄▄▄▄▄                                                 │
+│ DefaultDispatcher-worker-2 6  ···························▕██▉🮇▎···🮉▏·🮉█▍🮊 │ │ ▄▄▀▀▀ ▀▀▄▄                                                 │
+│ DefaultDispatcher-worker-3 5  ····························██▌·🮊███▐█▉·▌·🮉 │ │ ▄▄▄▄▄▄▄▄▄▄                                                 │
+│ Telemetry-Uploader 4          ·····························▎█··▕█▌···🮈█·· │ │ ▄        ▄                                                 │
+│ glide-source-thread-0 1       ······························▊············ │ │                                                            │
+│ DefaultDispatcher-worker-4 4  ······························▕█▊🮈██▐██▉🮊██ │ │                                                            │
+│ Thread-7 1                    ·······································▍··· │ │                                                            │
 │                                                                           │ ╰────────────────────────────────────────────────────────────╯
 │                                                                           │ ╭─ Overview ─ Response ─ Request ─ Call Stack ─ Logs ────────╮
-│                                                                           │ │ Request           metrics                                  │
-│                                                                           │ │ Method            POST                                     │
-│                                                                           │ │ Status            200 OK                                   │
-│                                                                           │ │ URL               https://telemetry.example.com/v1/metrics │
-│                                                                           │ │ Request type      application/x-protobuf                   │
-│                                                                           │ │ Response type     application/x-protobuf                   │
-│                                                                           │ │ Response size     6 B                                      │
-│                                                                           │ │ Request size      173 B                                    │
-│                                                                           │ │ Token             JWT HS256 ·                              │
-│                                                                           │ │                   expires 06:10:00.000 (in 59 min) ·       │
-│                                                                           │ │                   sub user_1024 ·                          │
-│                                                                           │ │                   iss https://auth.example.com  in request │
-│                                                                           │ │                   header Authorization · Enter decodes     │
-│                                                                           │ │ Initiating thread Telemetry-Uploader  id 71 · call site    │
+│                                                                           │ │ Request           user_1024.png                            ┃
+│                                                                           │ │ Method            GET                                      ┃
+│                                                                           │ │ Status            200 OK                                   ┃
+│                                                                           │ │ URL               https://cdn.example.com/avatars/user_    ┃
+│                                                                           │ │                   1024.png                                 ┃
+│                                                                           │ │ Request type      —                                        ┃
+│                                                                           │ │ Response type     image/png                                ┃
+│                                                                           │ │ Response size     4.9 KB                                   ┃
+│                                                                           │ │ Initiating thread glide-source-thread-0  id 64 · call site ┃
+│                                                                           │ │ Client            OkHttp 4.12.0                            ┃
+│                                                                           │ │ Protocol          h2                                       │
+│                                                                           │ │ Remote address    198.51.100.24:443  connection c-4 (new)  │
+│                                                                           │ │ TLS               TLSv1.3 · TLS_AES_128_GCM_SHA256         │
+│                                                                           │ │ Certificate       CN=*.example.com ·                       │
 ╰───────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────────╯
- ←→ tabs   ↑↓ move   / search   nN next/previous   y copy   w save   Enter fold   p parsed/source   ? help       ⚠ studio inspector present
+ ←→ tabs   ↑↓ move   / search   y copy   Esc close   ? help                                                      ⚠ studio inspector present

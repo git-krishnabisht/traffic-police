@@ -8,6 +8,7 @@
 //! pid-tid, tag, the process (on a wide screen), the level, the message.
 
 use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
@@ -15,16 +16,16 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use traffic_police_core::decode::Tok;
-use traffic_police_core::decode::doc::StyledLine;
+use traffic_police_core::decode::doc::{StyledLine, shown};
 use traffic_police_core::fmt::{self, NS_PER_SEC, Ts};
 use traffic_police_core::logdawg::filter::{Context, LogFilter};
 use traffic_police_core::logdawg::{BUFFER_CRASH, Line as LogLine};
 use traffic_police_core::model::{Transaction, TxnIdx};
 use traffic_police_core::store::SessionStore;
-use unicode_width::UnicodeWidthStr;
 
 use crate::actions::Action;
 use crate::app::{App, Focus, Target};
+use crate::cells::{cols, draw_line, pad, pad_start, right, truncate};
 use crate::wrap::{self, Top};
 
 /// The filter a session starts with (`[logdawg] filter`).
@@ -62,6 +63,8 @@ pub struct LogdawgView {
     seen_pids: Vec<u32>,
     seen_second: u64,
     seen_range: Option<(Ts, Ts)>,
+    /// How many processes had their name.
+    seen_named: usize,
     /// The cursor's row, and the view's top.
     pub cursor: usize,
     pub top: Top,
@@ -86,6 +89,7 @@ impl Default for LogdawgView {
             seen_pids: Vec::new(),
             seen_second: 0,
             seen_range: None,
+            seen_named: 0,
             cursor: 0,
             top: Top::default(),
             follow: true,
@@ -155,7 +159,8 @@ impl LogdawgView {
 
     /// Brings the list up to the store: new lines are tested and new requests placed, and
     /// everything is done again after a change that can change the answer (the filter, the app's
-    /// uid or processes, the graph's range, lines that went to make room).
+    /// uid or processes, the graph's range, lines that went to make room). A process's name comes
+    /// a moment after its first line: the lines from there on are tested again.
     pub fn sync(&mut self, store: &SessionStore, app_pids: &HashSet<u32>, now: Ts, range: Option<(Ts, Ts)>) {
         let logs = store.logs();
         let clock = self.filter.as_ref().is_some_and(|f| f.uses_clock());
@@ -180,6 +185,7 @@ impl LogdawgView {
             self.seen_pids = pids;
             self.seen_second = now / NS_PER_SEC;
             self.seen_range = range;
+            self.seen_named = logs.named();
             self.rebuild(store, app_pids, now, range);
             if let Some(at) = at
                 && !self.follow
@@ -190,19 +196,22 @@ impl LogdawgView {
             }
             return;
         }
+        if logs.named() != self.seen_named {
+            let from = logs.named_since(self.seen_named);
+            self.seen_named = logs.named();
+            if let Some(from) = from
+                && self.filter.as_ref().is_some_and(|f| f.uses_names(logs, app_pids))
+            {
+                self.retest(from, store, app_pids, now, range);
+            }
+        }
         self.scan(store, app_pids, now, range);
     }
 
     /// Every line tested and every request placed, merged in time order.
     fn rebuild(&mut self, store: &SessionStore, app_pids: &HashSet<u32>, now: Ts, range: Option<(Ts, Ts)>) {
         let logs = store.logs();
-        let cx = Context { app_pids, now };
-        let lines: Vec<(Ts, u64)> = logs
-            .iter_from(logs.first_id())
-            .filter(|l| range.is_none_or(|(a, b)| l.ts >= a && l.ts <= b))
-            .filter(|l| self.filter.as_ref().is_none_or(|f| f.matches(l, logs, &cx)))
-            .map(|l| (l.ts, l.id))
-            .collect();
+        let lines = self.passing(logs.first_id()..logs.end_id(), store, app_pids, now, range);
         let mut requests: Vec<(Ts, TxnIdx)> = if self.requests {
             store
                 .txns()
@@ -216,7 +225,35 @@ impl LogdawgView {
         };
         requests.sort_unstable();
         self.rows.clear();
-        self.lines = lines.len();
+        self.lines = 0;
+        self.append(lines, requests);
+        self.scanned = logs.end_id();
+        self.placed = store.len();
+        self.settle();
+    }
+
+    /// The lines among `ids` that pass, with their times.
+    fn passing(
+        &self,
+        ids: std::ops::Range<u64>,
+        store: &SessionStore,
+        app_pids: &HashSet<u32>,
+        now: Ts,
+        range: Option<(Ts, Ts)>,
+    ) -> Vec<(Ts, u64)> {
+        let logs = store.logs();
+        let cx = Context { app_pids, now };
+        logs.iter_from(ids.start.max(logs.first_id()))
+            .take_while(|l| l.id < ids.end)
+            .filter(|l| range.is_none_or(|(a, b)| l.ts >= a && l.ts <= b))
+            .filter(|l| self.filter.as_ref().is_none_or(|f| f.matches(l, logs, &cx)))
+            .map(|l| (l.ts, l.id))
+            .collect()
+    }
+
+    /// Lines and requests onto the end of the list, merged by time.
+    fn append(&mut self, lines: Vec<(Ts, u64)>, requests: Vec<(Ts, TxnIdx)>) {
+        self.lines += lines.len();
         let mut r = requests.into_iter().peekable();
         for (ts, id) in lines {
             while let Some((_, i)) = r.next_if(|(start, _)| *start <= ts) {
@@ -225,8 +262,37 @@ impl LogdawgView {
             self.rows.push_back(Row::Line(id));
         }
         self.rows.extend(r.map(|(_, i)| Row::Request(i)));
-        self.scanned = logs.end_id();
-        self.placed = store.len();
+    }
+
+    /// The lines from `from` on tested again, up to where [`LogdawgView::scan`] goes on. The
+    /// cursor and the view's top stay on their rows (or their times, where a line went).
+    fn retest(&mut self, from: u64, store: &SessionStore, app_pids: &HashSet<u32>, now: Ts, range: Option<(Ts, Ts)>) {
+        let at = self.rows.iter().rposition(|r| matches!(r, Row::Line(id) if *id < from)).map_or(0, |i| i + 1);
+        let (cursor, top) = (self.row(self.cursor), self.row(self.top.line));
+        let again = self.rows.split_off(at);
+        let requests: Vec<(Ts, TxnIdx)> = again
+            .iter()
+            .filter_map(|r| match r {
+                Row::Request(i) => Some((time_of(*r, store), *i)),
+                Row::Line(_) => None,
+            })
+            .collect();
+        self.lines -= again.len() - requests.len();
+        self.append(self.passing(from..self.scanned, store, app_pids, now, range), requests);
+        let find = |row: Option<Row>, was: usize| match row {
+            Some(row) if was >= at => {
+                let mut after = self.rows.range(at..);
+                let same = after.position(|r| *r == row);
+                let near = || self.rows.range(at..).position(|r| time_of(*r, store) >= time_of(row, store));
+                same.or_else(near).map_or(self.rows.len().saturating_sub(1), |i| at + i)
+            }
+            _ => was,
+        };
+        let (cursor, line) = (find(cursor, self.cursor), find(top, self.top.line));
+        if line != self.top.line {
+            self.top = Top { line, part: 0 };
+        }
+        self.cursor = cursor;
         self.settle();
     }
 
@@ -287,26 +353,6 @@ impl LogdawgView {
     }
 }
 
-/// Text as the screen can show it: a tab is four spaces (stack traces start their lines with
-/// one), a carriage return goes, and another control character (an ANSI escape an app logged)
-/// is `�`, since a terminal would act on it. Copies keep the text as it was.
-pub(crate) fn shown(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.chars().any(|c| c.is_control() && c != '\n') {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        match c {
-            '\t' => out.push_str("    "),
-            '\r' => {}
-            '\n' => out.push('\n'),
-            c if c.is_control() => out.push('\u{fffd}'),
-            c => out.push(c),
-        }
-    }
-    std::borrow::Cow::Owned(out)
-}
-
 /// A line's time: since the session's start (before it, negative), or the wall clock.
 pub(crate) fn line_time(line: &LogLine<'_>, origin: Ts, wall: bool) -> String {
     if wall {
@@ -324,7 +370,7 @@ fn message_rows(message: &str, width: usize, wrapping: bool) -> Vec<(usize, usiz
     let mut out = Vec::new();
     let mut at = 0;
     for seg in message.split('\n') {
-        if wrapping && seg.width() > width {
+        if wrapping && cols(seg) > width {
             for p in wrap::layout(seg, width, 0, false) {
                 out.push((at + p.start, at + p.end));
             }
@@ -391,16 +437,13 @@ impl App {
                 let top = self.logdawg.top;
                 let (top, cursor) = self.with_logdawg_lines(|l| l.half_page(top, cur, n, down));
                 self.logdawg.top = top;
-                self.logdawg.follow = cursor == last;
-                self.logdawg.cursor = cursor;
+                self.logdawg_cursor(cursor);
                 return;
             }
             Action::Activate => return self.logdawg_open(),
             _ => return,
         };
-        self.logdawg.cursor = cursor;
-        // at the newest line the view follows new ones again, as the request list does
-        self.logdawg.follow = cursor == last && self.prefs.follow;
+        self.logdawg_cursor(cursor);
         let top = self.logdawg.top;
         self.logdawg.top = self.with_logdawg_lines(|l| l.show(top, cursor, 0));
     }
@@ -444,7 +487,12 @@ impl App {
         self.set_view(crate::app::View::Connections);
         self.refresh();
         if self.view_rows().position(i).is_none() {
-            self.flash("this request is not in the list: its filter or range hides it (/ and Esc change them)");
+            let keys = &self.keymap;
+            let (what, way_out) = match self.view_rows().passes(i) {
+                true => ("not in the selected time", keys.note(Action::Back, "clears the range")),
+                false => ("the list's filter hides this request", keys.note(Action::Find, "changes it")),
+            };
+            self.flash(format!("{what}{way_out}"));
             return;
         }
         self.select_txn(i);
@@ -455,10 +503,10 @@ impl App {
     pub(crate) fn toggle_logged_requests(&mut self) {
         let on = !self.logdawg.requests;
         self.logdawg.set_requests(on);
-        self.flash(if on {
-            "requests among the lines (R hides them)"
-        } else {
-            "only the log's lines (R shows the requests)"
+        let key = |does| self.keymap.note(Action::LogRequests, does);
+        self.flash(match on {
+            true => format!("requests among the lines{}", key("hides them")),
+            false => format!("only the log's lines{}", key("shows the requests")),
         });
     }
 
@@ -497,60 +545,43 @@ impl App {
             }
             out.push(StyledLine::new());
             out.extend(shown(l.message).split('\n').map(StyledLine::plain));
-            (format!("{} · {}", l.tag, l.level.name()), out)
+            (format!("{} · {}", shown(l.tag), l.level.name()), out)
         }) else {
             return;
         };
-        self.decoded = Some(crate::values::Decoded { title, lines, scroll: Top::default(), page: 10, width: 60 });
-        self.overlay = crate::app::Overlay::Decoded;
+        self.open_decoded(title, lines);
     }
 
-    /// The wheel over the list: the view moves three rows, the cursor stays on it.
-    pub(crate) fn logdawg_scroll(&mut self, down: bool) {
+    /// The wheel over the list: the view moves `by` rows, the cursor stays on it; at the end, one
+    /// more turn follows new lines again, as `G` does.
+    pub(crate) fn logdawg_scroll(&mut self, by: isize) {
         let (top, cursor) = (self.logdawg.top, self.logdawg.cursor);
-        let (top, cursor) = self.with_logdawg_lines(|l| {
-            let (top, _) = l.scroll(top, if down { 3 } else { -3 });
-            (top, l.keep_cursor(top, cursor))
+        let ((top, cursor), moved) = self.with_logdawg_lines(|l| {
+            let (new, moved) = l.scroll(top, by);
+            ((new, l.keep_cursor(new, cursor)), moved)
         });
+        let to_end = by > 0 && moved == 0;
         self.logdawg.top = top;
-        self.logdawg.cursor = cursor;
-        self.logdawg.follow = false;
+        self.logdawg_cursor(if to_end { self.logdawg.len().saturating_sub(1) } else { cursor });
+    }
+
+    /// The cursor on line `i`: on the newest one the view follows new lines (`[ui] follow`), as
+    /// the request list does.
+    fn logdawg_cursor(&mut self, i: usize) {
+        self.logdawg.cursor = i;
+        self.logdawg.follow = self.prefs.follow && i + 1 == self.logdawg.len();
     }
 
     /// A click on the `i`th line.
     pub(crate) fn logdawg_click(&mut self, i: usize, double: bool) {
         self.focus = Focus::List;
+        // it stays on the line clicked, also on the newest: a log moves on fast
         self.logdawg.cursor = i;
         self.logdawg.follow = false;
         if double {
             self.logdawg_open();
         }
     }
-}
-
-fn pad(s: &str, w: usize) -> String {
-    let cut = crate::ui::truncate(s, w);
-    let room = w.saturating_sub(cut.width());
-    format!("{cut}{}", " ".repeat(room))
-}
-
-/// A process name cut from the left, so its end shows (`…ms.persistent`).
-fn pad_left_cut(s: &str, w: usize) -> String {
-    if s.width() <= w {
-        return format!("{s:<w$}");
-    }
-    let mut out: Vec<char> = Vec::new();
-    let mut used = 1;
-    for c in s.chars().rev() {
-        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if used + cw > w {
-            break;
-        }
-        used += cw;
-        out.push(c);
-    }
-    out.reverse();
-    format!("…{}", out.into_iter().collect::<String>())
 }
 
 /// A request among the lines: at its start, the method, the status (live) and how long it took
@@ -569,7 +600,7 @@ fn request_row(
     let th = &app.theme;
     let base = if selected { th.selected() } else { Style::default() };
     if selected {
-        crate::ui::fill(buf, row, th.selected());
+        crate::ui::row_ground(buf, row, row.y, th.selected());
     }
     let time = if wall {
         app.view_store().wall_ms(t.start).map_or_else(String::new, fmt::wall_clock)
@@ -578,10 +609,10 @@ fn request_row(
     } else {
         format!("-{}", fmt::offset(origin - t.start))
     };
-    let took = fmt::duration(t.duration(app.now()));
-    let (method, status) = (format!("{:<7}", t.method), format!("{:<9}", t.status_text()));
-    let took = format!("{took:>8}");
-    let rest = left.saturating_sub(TIME_W + 1 + IDS_W + 1 + method.width() + status.width() + took.width());
+    let (method, status) = (pad(&t.method, 7) + " ", pad(&t.status_text(), 9));
+    let took = right(&fmt::duration(t.duration(app.now())), 8);
+    let rest = left.saturating_sub(TIME_W + 1 + IDS_W + 1 + cols(&method) + cols(&status) + cols(&took));
+    let url = truncate(&shown(&t.url.raw), usize::from(row.width).saturating_sub(left));
     let spans = vec![
         Span::styled(format!("{time:<TIME_W$} "), th.dim().patch(base)),
         Span::styled(format!("{:<w$}", "⇄ request", w = IDS_W + 1), th.accent().patch(base)),
@@ -589,26 +620,28 @@ fn request_row(
         Span::styled(status, th.status(t.status_class()).patch(base)),
         Span::styled(took, th.dim().patch(base)),
         Span::styled(" ".repeat(rest), base),
-        Span::styled(t.url.raw.clone(), th.text().patch(base)),
+        Span::styled(url, th.text().patch(base)),
     ];
-    crate::detail::draw_line(buf, row.x, row.y, row.width, &Line::from(spans), 0, base);
+    draw_line(buf, row.x, row.y, row.width, &Line::from(spans), base);
 }
 
-/// The list: the lines that pass the filter and the requests, from the view's top.
-pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
+/// The list: the lines that pass the filter and the requests, from the view's top. Returns the
+/// part of it that shows.
+pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) -> Range<f64> {
     let t = app.theme.clone();
     // no line shows: why, on the first row (the requests, if any, below it)
     if app.logdawg.lines() == 0 {
         let logs = app.view_store().logs();
         let note = if logs.is_empty() {
             match &logs.info().status {
+                _ if app.log_paused => format!("The log is paused.{}", app.keymap.ways(&[(Action::Pause, "goes on")])),
                 Some(s) => format!("{s}…"),
-                None if app.replay.is_some() => "this session has no log".to_string(),
-                None => "no log yet".to_string(),
+                None if app.replay.is_some() => "This session file has no log.".to_string(),
+                None => "No log lines yet.".to_string(),
             }
         } else {
-            let filter = app.logdawg.filter.as_ref().map_or(String::new(), |f| f.source.clone());
-            format!("{} lines, none passes {filter} · / changes the filter", logs.len())
+            let in_time = ("is from the selected time", "is not from the selected time");
+            crate::ui::all_hidden(app, logs.len(), "line", app.logdawg.filter.is_some(), in_time)
         };
         crate::ui::text(buf, r.x, r.y, r.width, vec![Span::styled(note, t.dim())]);
     }
@@ -620,7 +653,7 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
     app.logdawg.height = usize::from(r.height);
     let focused = app.focus == Focus::List;
     if app.logdawg.is_empty() || r.height == 0 {
-        return;
+        return 0.0..1.0;
     }
     // the view: following, the newest line at the bottom; else the cursor's line on it
     let (cursor, top) = (app.logdawg.cursor, app.logdawg.top);
@@ -647,10 +680,10 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
             Some(Row::Request(idx)) => {
                 let selected = focused && i == cursor;
                 let row = Rect { x: r.x, y, width: r.width, height: 1 };
-                if let Some(t) = app.view_store().txns().get(idx as usize).cloned() {
-                    request_row(app, &t, row, buf, selected, origin, wall, left);
+                if let Some(t) = app.view_store().txns().get(idx as usize) {
+                    request_row(app, t, row, buf, selected, origin, wall, left);
                 }
-                app.hits.add(row, Target::LogLine(i));
+                app.hits.add(crate::ui::whole_row(r, y), Target::LogLine(i));
                 (y, skip, i) = (y + 1, 0, i + 1);
                 continue;
             }
@@ -668,9 +701,8 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
             if y >= bottom {
                 break;
             }
-            let row = Rect { x: r.x, y, width: r.width, height: 1 };
             if selected {
-                crate::ui::fill(buf, row, t.selected());
+                crate::ui::row_ground(buf, r, y, t.selected());
             }
             let mut spans: Vec<Span<'static>> = Vec::new();
             if k == 0 {
@@ -683,7 +715,7 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
                 ));
                 if show_process {
                     let name = shown(logs.process_of(line.pid, line.uid).unwrap_or(""));
-                    spans.push(Span::styled(format!("{} ", pad_left_cut(&name, PROCESS_W)), t.dim().patch(base)));
+                    spans.push(Span::styled(format!("{} ", pad_start(&name, PROCESS_W)), t.dim().patch(base)));
                 }
                 spans.push(Span::styled(format!(" {} ", line.level.letter()), badge));
                 spans.push(Span::styled(" ", base));
@@ -692,25 +724,19 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
             }
             let piece = &message[start.min(message.len())..end.min(message.len())];
             spans.push(Span::styled(piece.to_string(), text_style.patch(base)));
-            crate::detail::draw_line(buf, r.x, y, r.width, &Line::from(spans), 0, base);
-            app.hits.add(row, Target::LogLine(i));
+            draw_line(buf, r.x, y, r.width, &Line::from(spans), base);
+            app.hits.add(crate::ui::whole_row(r, y), Target::LogLine(i));
             y += 1;
         }
         skip = 0;
         i += 1;
     }
+    app.with_logdawg_lines(|l| l.shown(top))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn control_characters_are_not_drawn() {
-        assert_eq!(shown("plain"), "plain");
-        assert_eq!(shown("FATAL\n\tat a.B(C.kt:1)"), "FATAL\n    at a.B(C.kt:1)");
-        assert_eq!(shown("a\r\nb\u{1b}[32mgreen"), "a\nb\u{fffd}[32mgreen");
-    }
 
     #[test]
     fn rows_of_a_message_of_several_lines_and_a_long_one() {
@@ -720,11 +746,5 @@ mod tests {
         assert!(rows.len() > 3, "{rows:?}");
         assert_eq!(message_rows(long.trim_end(), 12, false).len(), 1, "cut, not wrapped");
         assert_eq!(message_rows("", 12, true), vec![(0, 0)]);
-    }
-
-    #[test]
-    fn a_long_process_name_shows_its_end() {
-        assert_eq!(pad_left_cut("com.google.android.gms.persistent", 14), "…ms.persistent");
-        assert_eq!(pad_left_cut("system_server", 14), "system_server ");
     }
 }

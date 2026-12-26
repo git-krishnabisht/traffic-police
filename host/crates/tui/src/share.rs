@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
 use traffic_police_core::SessionStore;
-use traffic_police_core::decode::decode_body;
+use traffic_police_core::decode::doc::shown_line;
+use traffic_police_core::decode::{decode_body, encoding};
 use traffic_police_core::export::curl::{CurlBody, curl};
 use traffic_police_core::export::har::write_har;
 use traffic_police_core::fmt::Ts;
@@ -20,6 +21,7 @@ use traffic_police_core::store::BodyPieces;
 use tui_input::Input;
 
 use crate::app::{App, Focus, Overlay, Tab};
+use crate::scroll::Scroll;
 
 /// Where copied text goes (`clipboard` in the user config).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -174,6 +176,14 @@ pub struct Menu {
     pub title: String,
     pub items: Vec<MenuItem>,
     pub cursor: usize,
+    /// The part of it on screen.
+    pub list: Scroll,
+}
+
+impl Menu {
+    pub fn new(title: impl Into<String>, items: Vec<MenuItem>) -> Menu {
+        Menu { title: title.into(), items, cursor: 0, list: Scroll::default() }
+    }
 }
 
 /// What a path typed in the bottom line is for.
@@ -285,8 +295,11 @@ fn safe_name(s: &str) -> String {
     if s.is_empty() { "body".into() } else { s.chars().take(60).collect() }
 }
 
-/// An extension for a body: from Content-Type, else from the first bytes.
-fn extension(content_type: Option<&str>, bytes: &[u8]) -> &'static str {
+/// How much of a body is read, and then decoded, to tell what it is.
+const START: usize = 64 << 10;
+
+/// An extension for a body: from Content-Type, else from its first bytes, read only then.
+fn extension(content_type: Option<&str>, start: impl FnOnce() -> Vec<u8>) -> &'static str {
     let ct = content_type.unwrap_or("").to_ascii_lowercase();
     let by_type = [
         ("json", "json"),
@@ -308,17 +321,20 @@ fn extension(content_type: Option<&str>, bytes: &[u8]) -> &'static str {
     if let Some((_, ext)) = by_type.iter().find(|(k, _)| ct.contains(k)) {
         return ext;
     }
-    match bytes {
+    let start = start();
+    // text may be cut in the middle of a character
+    let text = match std::str::from_utf8(&start) {
+        Ok(s) => Some(s),
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&start[..e.valid_up_to()]).ok(),
+        Err(_) => None,
+    };
+    match start.as_slice() {
         [0x89, b'P', b'N', b'G', ..] => "png",
         [0xff, 0xd8, 0xff, ..] => "jpg",
         [b'G', b'I', b'F', ..] => "gif",
         [b'%', b'P', b'D', b'F', ..] => "pdf",
         [b'{', ..] | [b'[', ..] => "json",
-        _ if std::str::from_utf8(bytes)
-            .is_ok_and(|s| !s.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))) =>
-        {
-            "txt"
-        }
+        _ if text.is_some_and(|s| !s.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))) => "txt",
         _ => "bin",
     }
 }
@@ -330,6 +346,20 @@ fn unused_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         return first;
     }
     (2..).map(|n| dir.join(format!("{stem}-{n}.{ext}"))).find(|p| !p.exists()).expect("some name is free")
+}
+
+/// A path as it is typed: a `~` at its start is the home folder, as in a shell.
+fn typed_path(s: &str, home: Option<&Path>) -> PathBuf {
+    let s = s.trim();
+    let below = s.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(std::path::is_separator));
+    match (below, home) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches(std::path::is_separator)),
+        _ => PathBuf::from(s),
+    }
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 
 fn timestamp_name() -> String {
@@ -355,7 +385,7 @@ impl App {
         let text = crate::detail::row_text(self, &doc, self.detail.cursor, txn)?;
         let t = self.view_store().txn(txn);
         let headers = if self.detail.tab == Tab::Request { &t.req_headers } else { &t.resp.as_ref()?.headers };
-        headers.iter().find(|(n, v)| text == format!("{n}: {v}")).cloned()
+        headers.iter().find(|(n, v)| text == shown_line(&format!("{n}: {v}"))).cloned()
     }
 
     /// The JSON path of the detail cursor's body line, when it has one.
@@ -421,7 +451,7 @@ impl App {
         if let Some(path) = self.path_at_cursor(txn) {
             items.push(MenuItem { key: 'v', label: format!("value at {path}"), action: MenuAction::CopyValue(path) });
         }
-        self.menu = Some(Menu { title: "copy".into(), items, cursor: 0 });
+        self.menu = Some(Menu::new("Copy", items));
         self.overlay = Overlay::Menu;
     }
 
@@ -461,7 +491,7 @@ impl App {
                 });
             }
         }
-        self.menu = Some(Menu { title: "export".into(), items, cursor: 0 });
+        self.menu = Some(Menu::new("Export", items));
         self.overlay = Overlay::Menu;
     }
 
@@ -481,9 +511,18 @@ impl App {
             self.flash("this request has no body captured to save");
             return;
         };
-        let raw = self.view_store().body_bytes(meta);
-        let d = decode_body(raw, self.view_store().decoding_headers(t, headers).as_deref(), 256 << 20);
-        let ext = extension(headers.and_then(|h| header(h, "content-type")), &d.bytes);
+        // its start only, where the type does not say: up to 0.5.2 all of it was decoded here, on the
+        // UI task, for a name
+        let ext = extension(headers.and_then(|h| header(h, "content-type")), || {
+            let raw = self.view_store().body_start(meta, START as u64);
+            let headers = self.view_store().decoding_headers(t, headers);
+            let encodings = headers.as_deref().map(encoding::encodings).unwrap_or_default();
+            match encoding::decode_start(&raw, &encodings, START) {
+                // not what the header says: saved as captured
+                none if none.is_empty() => raw.to_vec(),
+                start => start,
+            }
+        });
         let stem = safe_name(t.url.path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("body"));
         let stem = stem.rsplit_once('.').filter(|(_, e)| *e == ext).map_or(stem.clone(), |(s, _)| s.to_string());
         let path = unused_path(Path::new("."), &stem, ext);
@@ -673,7 +712,7 @@ impl App {
     pub fn finish_prompt(&mut self) {
         let Some(p) = self.prompt.take() else { return };
         self.overlay = Overlay::None;
-        let path = PathBuf::from(p.input.value().trim());
+        let path = typed_path(p.input.value(), home().as_deref());
         if path.as_os_str().is_empty() {
             return self.flash("no file name given");
         }
@@ -766,10 +805,30 @@ mod tests {
     fn names_and_extensions() {
         assert_eq!(safe_name("model v3?.bin"), "model_v3_.bin");
         assert_eq!(safe_name("///"), "body");
-        assert_eq!(extension(Some("application/json; charset=utf-8"), b"{}"), "json");
-        assert_eq!(extension(None, b"\x89PNG\r\n"), "png");
-        assert_eq!(extension(Some("application/octet-stream"), b"\x00\x01"), "bin");
-        assert_eq!(extension(None, b"plain words\n"), "txt");
-        assert_eq!(extension(None, b"\x00\x01"), "bin", "control bytes are not text");
+        let unread = || -> Vec<u8> { panic!("the type says it: the body is not read") };
+        assert_eq!(extension(Some("application/json; charset=utf-8"), unread), "json");
+        assert_eq!(extension(Some("application/octet-stream"), unread), "bin");
+        let by_start = |start: &[u8]| extension(None, || start.to_vec());
+        assert_eq!(by_start(b"\x89PNG\r\n"), "png");
+        assert_eq!(by_start(b"plain words\n"), "txt");
+        assert_eq!(by_start("caf\u{e9}".as_bytes().split_last().unwrap().1), "txt", "cut in the middle of a character");
+        assert_eq!(by_start(b"caf\xe9 au lait"), "bin", "not UTF-8");
+        assert_eq!(by_start(b"\x00\x01"), "bin", "control bytes are not text");
+    }
+
+    #[test]
+    fn a_typed_path_may_start_at_home() {
+        let home = Some(Path::new("/home/me"));
+        for (typed, path) in [
+            ("~/Downloads/a.json", "/home/me/Downloads/a.json"),
+            (" ~//a.json ", "/home/me/a.json"),
+            ("~", "/home/me"),
+            ("~other/a.json", "~other/a.json"),
+            ("./~/a.json", "./~/a.json"),
+            ("a.json", "a.json"),
+        ] {
+            assert_eq!(typed_path(typed, home), Path::new(path), "{typed}");
+        }
+        assert_eq!(typed_path("~/a.json", None), Path::new("~/a.json"));
     }
 }

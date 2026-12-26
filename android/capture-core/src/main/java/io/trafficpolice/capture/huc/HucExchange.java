@@ -2,17 +2,16 @@ package io.trafficpolice.capture.huc;
 
 import io.trafficpolice.capture.core.CaptureRuntime;
 import io.trafficpolice.capture.core.ConnInfo;
+import io.trafficpolice.capture.core.OriginalBody;
 import io.trafficpolice.capture.core.Recorder;
 import io.trafficpolice.capture.core.RuleRun;
 import io.trafficpolice.capture.core.ThreadStack;
 import io.trafficpolice.capture.core.Txn;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.SequenceInputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.cert.Certificate;
@@ -48,19 +47,20 @@ final class HucExchange {
     private RuleRun.Delivered delivered;
     private int originalCode;
     private String statusLinePrefix = "HTTP/1.1";
-    /** The original body when a rule read it in full (a replace that found nothing keeps it). */
-    private byte[] originalBody;
-    /** The original body when it was too large to rewrite: what was read, then the rest. */
-    private InputStream oversize;
+    /** The original body, once the rules have read of it. */
+    private OriginalBody originalBody;
+    /** What {@link #ruledBody()} returns. */
+    private InputStream ruledBody;
 
     HucExchange(HttpURLConnection delegate) {
         this.delegate = delegate;
     }
 
+    /** {@code site} is a constant: with no memory left, a name put together here would throw. */
     private static void internal(String site, Throwable t) {
         CaptureRuntime rt = CaptureRuntime.current();
         if (rt != null) {
-            rt.internalError("huc." + site, t);
+            rt.internalError(site, t);
         }
     }
 
@@ -97,7 +97,7 @@ final class HucExchange {
             r.bodyType = r.hasBody ? delegate.getRequestProperty("Content-Type") : null;
             txn = rec.start(r);
         } catch (Throwable t) {
-            internal("start", t);
+            internal("huc.start", t);
         }
     }
 
@@ -126,7 +126,7 @@ final class HucExchange {
                     ruleFailure = e;
                 } catch (Throwable t) {
                     // ours: the request goes out as without rules
-                    internal("rules", t);
+                    internal("huc.rules", t);
                 }
             }
         }
@@ -196,7 +196,7 @@ final class HucExchange {
             }
             txn.mark("resp_headers_start");
         } catch (Throwable t) {
-            internal("beforeResponse", t);
+            internal("huc.beforeResponse", t);
         }
     }
 
@@ -246,68 +246,54 @@ final class HucExchange {
         } catch (IOException e) {
             failed(e);
         } catch (Throwable t) {
-            internal("response", t);
+            internal("huc.response", t);
         }
     }
 
-    /** Status, header and body actions: the app then reads {@link #delivered}. */
+    /**
+     * Status, header and body actions: the app then reads {@link #delivered}. Whatever fails here,
+     * it gets a response with all of its body, or as much of it as the network gave.
+     */
     private void applyRules(int code, String message, String[] headers, boolean hasBody) throws IOException {
         originalCode = code;
+        // the response as it came, until the rules have changed it: made before the body is read
+        RuleRun.Delivered asItCame = RuleRun.Delivered.unchanged(code, message, headers);
         byte[] original = null;
         boolean read = false;
         if (rules.editsBody()) {
-            if (!hasBody) {
+            InputStream in = !hasBody ? null : code >= 400 ? delegate.getErrorStream() : delegate.getInputStream();
+            if (in == null) {
                 original = new byte[0];
             } else {
-                InputStream in = code >= 400 ? delegate.getErrorStream() : delegate.getInputStream();
-                if (in == null) {
-                    original = new byte[0];
-                } else {
-                    byte[] head = readUpTo(in, RuleRun.BODY_LIMIT + 1);
-                    if (head.length <= RuleRun.BODY_LIMIT) {
-                        original = head;
-                        read = true;
-                        in.close();
-                    } else {
-                        // too large to rewrite: body actions are skipped, the original streams on
-                        oversize = new SequenceInputStream(new ByteArrayInputStream(head), in);
-                    }
-                }
+                // read or not, the app gets the original through this
+                originalBody = new OriginalBody(in);
+                delivered = asItCame;
+                original = rules.read(originalBody);
+                read = original != null;
             }
         }
-        if (txn != null && original != null && read) {
-            txn.response.write(original, 0, original.length);
-            txn.response.end("complete");
+        delivered = asItCame;
+        if (txn != null && read) {
+            try {
+                txn.response.whole(original);
+            } catch (Throwable t) {
+                internal("huc.rules.record", t);
+            }
         }
         try {
-            delivered = rules.editResponse(code, message, headers, original, txn);
+            RuleRun.Delivered d = rules.editResponse(code, message, headers, original, txn);
+            if (d != null) {
+                delivered = d;
+            }
         } catch (Throwable t) {
-            // ours: the app gets the response as it came (its body as read, when it was)
-            internal("rules.edit", t);
-            delivered = null;
+            internal("huc.rules.edit", t); // the app gets the response as it came
         }
-        if (delivered == null) {
-            // nothing changed after all (a replace that found nothing): the original, as it came
-            delivered = RuleRun.Delivered.unchanged(code, message, headers);
-        }
-        originalBody = read ? original : null;
         if (txn != null && (original != null || !hasBody)) {
             if (!read) {
                 txn.response.end("none");
             }
             txn.done();
         }
-    }
-
-    /** Up to {@code max} bytes, or fewer at the end of the stream. */
-    private static byte[] readUpTo(InputStream in, int max) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(max, 64 * 1024));
-        byte[] buf = new byte[16 * 1024];
-        int n;
-        while (out.size() < max && (n = in.read(buf, 0, Math.min(buf.length, max - out.size()))) != -1) {
-            out.write(buf, 0, n);
-        }
-        return out.toByteArray();
     }
 
     // --- what the app sees when rules changed the response -----------------------------------
@@ -404,21 +390,22 @@ final class HucExchange {
         }
     }
 
+    /** The body the rules left: one stream, however often the app asks for it, as the platform's. */
     private InputStream ruledBody() throws IOException {
-        if (delivered.body != null) {
-            return new ByteArrayInputStream(delivered.body);
+        if (ruledBody == null) {
+            InputStream in;
+            if (delivered.body != null) {
+                in = new ByteArrayInputStream(delivered.body);
+            } else if (originalBody != null) {
+                in = wrapResponseBody(originalBody);
+            } else {
+                // the original body, from where the delegate keeps it for its own status
+                InputStream own = originalCode >= 400 ? delegate.getErrorStream() : delegate.getInputStream();
+                in = own == null ? new ByteArrayInputStream(new byte[0]) : wrapResponseBody(own);
+            }
+            ruledBody = in;
         }
-        if (originalBody != null) {
-            return new ByteArrayInputStream(originalBody);
-        }
-        if (oversize != null) {
-            InputStream o = oversize;
-            oversize = null;
-            return wrapResponseBody(o);
-        }
-        // the original body, from where the delegate keeps it for its own status
-        InputStream in = originalCode >= 400 ? delegate.getErrorStream() : delegate.getInputStream();
-        return in == null ? new ByteArrayInputStream(new byte[0]) : wrapResponseBody(in);
+        return ruledBody;
     }
 
     /** Android answers every error status with FileNotFoundException; the JDK only 404 and 410. */
@@ -490,7 +477,7 @@ final class HucExchange {
             }
             txn.fail(phase, false, e, null);
         } catch (Throwable t) {
-            internal("failed", t);
+            internal("huc.failed", t);
         }
     }
 
@@ -510,7 +497,7 @@ final class HucExchange {
             txn.response.end("closed_early");
             txn.done();
         } catch (Throwable t) {
-            internal("disconnect", t);
+            internal("huc.disconnect", t);
         }
     }
 }

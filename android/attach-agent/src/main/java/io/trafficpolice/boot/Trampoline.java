@@ -6,7 +6,7 @@ import java.util.concurrent.ConcurrentHashMap;
 /** Small bootstrap-visible dispatch point inserted into boot and app dex methods. */
 public final class Trampoline {
     /** Read by the agent (kVersion in agent.cpp): a second agent finds it and stays inactive. */
-    public static final String VERSION = "0.2.0";
+    public static final String VERSION = "0.3.0";
 
     private static volatile ExitHandler handler;
     private static volatile ClassLoader okhttpLoader;
@@ -25,6 +25,20 @@ public final class Trampoline {
         } catch (Throwable t) {
             failed("onExit", t);
             return value;
+        } finally {
+            IN_HOOK.remove();
+        }
+    }
+
+    /** What slicer's entry hooks call: the method's label, its {@code this}, then its arguments. */
+    public static void onEntry(Object[] call) {
+        ExitHandler current = handler;
+        if (current == null || Boolean.TRUE.equals(IN_HOOK.get())) return;
+        IN_HOOK.set(Boolean.TRUE);
+        try {
+            current.onEntry((String) call[0], call[1]);
+        } catch (Throwable t) {
+            failed("onEntry", t);
         } finally {
             IN_HOOK.remove();
         }

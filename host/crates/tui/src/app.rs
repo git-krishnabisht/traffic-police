@@ -19,13 +19,15 @@ use traffic_police_core::store::{GraphSource, SessionStore};
 use traffic_police_proto::msg::RuleSet;
 use tui_input::Input;
 use tui_input::backend::crossterm::EventHandler;
-use unicode_width::UnicodeWidthStr;
 
 use crate::actions::{Action, Keymap};
 use crate::bodycache::{BodyCache, BodyJob, Lookup};
 use crate::bodyview::BodyView;
+use crate::cells::cols;
 use crate::detail::{self, DocRow};
 use crate::images::Images;
+use crate::input;
+use crate::scroll::Scroll;
 use crate::theme::Theme;
 use crate::wrap;
 
@@ -130,6 +132,14 @@ pub enum Overlay {
     ConfirmClearLogs,
 }
 
+impl Overlay {
+    /// A box over the screen; else nothing, or a line typed at the bottom.
+    pub fn is_dialog(self) -> bool {
+        use Overlay::*;
+        !matches!(self, None | Filter | LogFilter | Search | Jq | Prompt)
+    }
+}
+
 /// A search match in the detail pane: a row, and display columns in it (however it wraps).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchMatch {
@@ -138,15 +148,88 @@ pub struct SearchMatch {
     pub end: usize,
 }
 
-/// Search in the detail pane (`/` there): matches of the current tab, found again when the
-/// request, the tab, the view or the body changes.
+/// Search in the detail pane (`/` there): the matches in the current tab. Its rows are searched
+/// from the first on, for at most [`SEARCH_SLICE`] a frame, and again once they changed; what was
+/// found in them stays until then. (Until 0.5.2 they were searched in one go: 40 ms a key in a
+/// body of a million lines, and 90 ms a frame in the messages of a busy socket.)
 #[derive(Debug, Clone, Default)]
 pub struct DetailSearch {
     pub query: String,
     pub matches: Vec<SearchMatch>,
     pub current: Option<usize>,
-    /// What the matches were found in: (request, tab, parsed, rows).
-    found_in: Option<(TxnIdx, Tab, bool, usize)>,
+    /// The rows searched, and how many of them were so far.
+    searched: Option<(Searched, usize)>,
+    /// The query as a pattern, made once.
+    pattern: Option<regex::Regex>,
+    /// The query was just typed: its first match from the cursor on is to be shown.
+    to_first: bool,
+    /// Enter ended the typing: what was found is to be said, once all of it is searched.
+    to_report: bool,
+}
+
+/// Which rows a search goes through: a request's in a tab and its view, how many there are above
+/// its body and in all, and their number as they are ([`detail::Doc::rev`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Searched {
+    txn: TxnIdx,
+    tab: Tab,
+    parsed: bool,
+    head: usize,
+    len: usize,
+    rev: (u64, u64),
+}
+
+/// How long a frame searches the detail pane's tab for, at most: the next ones go on.
+const SEARCH_SLICE: Duration = Duration::from_millis(10);
+
+impl DetailSearch {
+    /// Whether rows are still to be searched.
+    pub fn unfinished(&self) -> bool {
+        !self.query.is_empty() && self.searched.is_none_or(|(what, rows)| rows < what.len)
+    }
+
+    /// How many matches there are: `17 matches`, and with `…` while rows are still to be searched.
+    pub fn count(&self) -> String {
+        match (self.matches.len(), self.unfinished()) {
+            (0, true) => "searching…".into(),
+            (0, false) => "no matches".into(),
+            (n, more) => format!("{n} match{}{}", if n == 1 { "" } else { "es" }, if more { "…" } else { "" }),
+        }
+    }
+
+    /// Where the search is in them: `3 of 17`, or how many there are.
+    pub fn place(&self) -> String {
+        match self.current {
+            Some(c) => format!("{} of {}{}", c + 1, self.matches.len(), if self.unfinished() { "…" } else { "" }),
+            None => self.count(),
+        }
+    }
+
+    /// The match after the cursor's (`dir` 1) or before it, among those found so far; none past
+    /// the last one, nor while the rows before the cursor are still to be searched for the one
+    /// before it.
+    fn step(&self, cursor: usize, dir: i32) -> Option<usize> {
+        let at = self.current.filter(|&c| self.matches[c].row == cursor);
+        if dir > 0 {
+            let next = at.map_or_else(|| self.matches.partition_point(|m| m.row <= cursor), |c| c + 1);
+            return (next < self.matches.len()).then_some(next);
+        }
+        self.searched.filter(|&(what, rows)| rows == what.len || rows > cursor)?;
+        at.unwrap_or_else(|| self.matches.partition_point(|m| m.row < cursor)).checked_sub(1)
+    }
+
+    /// Puts what `rows` have in the place of what they had. The current match stays the one it
+    /// was, while there is one like it.
+    fn put(&mut self, rows: std::ops::Range<usize>, found: Vec<SearchMatch>) {
+        let at = |row: usize| self.matches.partition_point(|m| m.row < row);
+        let (from, to, n) = (at(rows.start), at(rows.end), found.len());
+        self.current = match self.current {
+            Some(c) if c >= to => Some(c - to + from + n),
+            Some(c) if c >= from => found.iter().position(|m| *m == self.matches[c]).map(|i| from + i),
+            before => before,
+        };
+        self.matches.splice(from..to, found);
+    }
 }
 
 /// Graph zoom levels (visible window width).
@@ -257,6 +340,12 @@ impl Default for Prefs {
     }
 }
 
+/// Rows a turn of the wheel moves a box.
+pub(crate) const WHEEL_ROWS: isize = 3;
+
+/// Two clicks on the same spot within this are a double click.
+pub(crate) const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
 /// Screen regions recorded while drawing, for mouse hit-testing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -273,9 +362,16 @@ pub enum Target {
     RuleRow(usize),
     /// A line of the rule form.
     FormRow(usize),
+    /// One of the methods on the form's checklist.
+    FormMethod(usize),
     /// The `i`th line Logdawg lists.
     LogLine(usize),
-    List,
+    /// A box, where nothing in it takes the click: it gets the focus, and the wheel.
+    Pane(Focus),
+    /// The `i`th line to choose in the box over the screen.
+    Choice(usize),
+    /// The box over the screen, where it has nothing to choose.
+    Dialog,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -441,7 +537,8 @@ pub(crate) struct Exporting {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bar {
     pub lane: usize,
-    pub sub: usize,
+    /// Its row in the view: its lane's first one, and further down where bars overlap.
+    pub row: usize,
     pub txn: TxnIdx,
 }
 
@@ -453,8 +550,8 @@ pub struct App {
     pub focus: Focus,
     pub selected: Option<TxnIdx>,
     pub list_cursor: usize,
-    pub list_offset: usize,
-    pub list_height: usize,
+    /// The part of the list on screen.
+    pub list: Scroll,
     pub detail_open: bool,
     /// Whether the last frame drew the body box above the tabs: it is on (`[ui] body_box`) and
     /// the pane has room for it.
@@ -484,6 +581,8 @@ pub struct App {
     pub filter_input: Input,
     pub search: DetailSearch,
     pub menu: Option<crate::share::Menu>,
+    /// The part of the help on screen.
+    pub help: Scroll,
     pub prompt: Option<crate::share::Prompt>,
     /// Where copied text goes.
     pub clipboard: crate::share::ClipboardMode,
@@ -514,11 +613,13 @@ pub struct App {
     /// Where the text being typed stops parsing (the previous filter stays active meanwhile).
     pub filter_error: Option<ParseError>,
     /// The filter before editing started, for Esc.
-    filter_before: Option<String>,
+    filter_before: Option<Arc<Filter>>,
     pub message: Option<(String, Instant)>,
     /// The rules the app runs (the demo's built-in ones, or the last valid rules.toml).
     pub rules: Option<RuleSet>,
     pub rules_cursor: usize,
+    /// The part of the rules' list on screen.
+    pub rules_list: Scroll,
     /// rules.toml as last read (with its problems), and the `.traffic-police` directory.
     pub rules_file: Option<traffic_police_core::rules::RulesFile>,
     /// The rule form, while it is open in the Rules view.
@@ -528,6 +629,8 @@ pub struct App {
     pub rules_dir: Option<PathBuf>,
     pub bars: Vec<Bar>,
     pub bar_cursor: usize,
+    /// The part of the lanes on screen.
+    pub lanes: Scroll,
     pub recording: bool,
     pub caps: Capabilities,
     pub commands: Option<mpsc::UnboundedSender<BackendCommand>>,
@@ -581,8 +684,7 @@ impl App {
             focus: Focus::List,
             selected: None,
             list_cursor: 0,
-            list_offset: 0,
-            list_height: 10,
+            list: Scroll::default(),
             detail_open: false,
             body_box_shown: true,
             detail: DetailState::default(),
@@ -606,6 +708,7 @@ impl App {
             filter_input: Input::default(),
             search: DetailSearch::default(),
             menu: None,
+            help: Scroll::default(),
             prompt: None,
             clipboard: crate::share::ClipboardMode::default(),
             copied: None,
@@ -629,12 +732,14 @@ impl App {
             message: None,
             rules: None,
             rules_cursor: 0,
+            rules_list: Scroll::default(),
             form: None,
             cursor_position: None,
             rules_file: None,
             rules_dir: None,
             bars: Vec::new(),
             bar_cursor: 0,
+            lanes: Scroll::default(),
             recording: true,
             log_pause: None,
             log_paused: false,
@@ -783,14 +888,15 @@ impl App {
         let len = rows.len();
         if len == 0 {
             self.list_cursor = 0;
-            self.list_offset = 0;
+            self.list.top = 0;
             return;
         }
         let following = self.prefs.follow && self.follow_list && (!self.detail_open || self.follow_open);
         if following && !frozen {
             self.list_cursor = len - 1;
+            self.list.to_cursor();
         } else if let Some(sel) = self.selected
-            && let Some(pos) = rows.position(sel)
+            && let Some(pos) = rows.position_near(sel, self.list_cursor)
         {
             self.list_cursor = pos;
         }
@@ -803,22 +909,7 @@ impl App {
             }
             self.selected = Some(txn);
         }
-        self.clamp_list_offset();
-    }
-
-    pub fn clamp_list_offset(&mut self) {
-        let h = self.list_height.max(1);
-        if self.list_cursor < self.list_offset {
-            self.list_offset = self.list_cursor;
-        } else if self.list_cursor >= self.list_offset + h {
-            self.list_offset = self.list_cursor + 1 - h;
-        }
-        let len = self.view_rows().len();
-        if len <= h {
-            self.list_offset = 0;
-        } else if self.list_offset > len - h {
-            self.list_offset = len - h;
-        }
+        self.list.fit(self.list_cursor, len, self.list.view);
     }
 
     /// The body view for a transaction's body, cached until the body changes. Large bodies are
@@ -931,6 +1022,7 @@ impl App {
         }
         let row = row.min(len - 1);
         self.list_cursor = row;
+        self.list.to_cursor();
         self.follow_list = row == len - 1 && self.is_live();
         if !self.follow_list {
             self.follow_open = false;
@@ -940,7 +1032,7 @@ impl App {
             self.selected = Some(txn);
             self.reset_detail_position();
         }
-        self.clamp_list_offset();
+        self.list.fit(row, len, self.list.view);
     }
 
     /// Another request in the detail pane starts at its top.
@@ -960,10 +1052,13 @@ impl App {
     pub fn select_txn(&mut self, txn: TxnIdx) {
         if let Some(pos) = self.view_rows().position(txn) {
             self.select_row(pos);
-        } else {
+        }
+        if self.selected != Some(txn) {
+            // not a row of its own: the filter or the range hides it, or it is in a closed group,
+            // whose row stands for the newest one. It is the selected one all the same.
             self.selected = Some(txn);
-            self.detail.cursor = 0;
-            self.set_detail_top(wrap::Top::default());
+            (self.follow_list, self.follow_open) = (false, false);
+            self.reset_detail_position();
         }
     }
 
@@ -984,21 +1079,37 @@ impl App {
 
     // --- graph -------------------------------------------------------------------------------
 
-    fn zoom(&mut self, dir: i32) {
+    fn zoom(&mut self, dir: i32, pointed: Option<Ts>) {
         let i = SPANS.iter().position(|&s| s >= self.graph.span).unwrap_or(SPANS.len() - 1) as i32;
         let j = (i - dir).clamp(0, SPANS.len() as i32 - 1) as usize;
-        let (_, right) = self.window();
-        let old = self.graph.span;
-        self.graph.span = SPANS[j];
-        if let Some(c) = self.graph.cursor {
-            // keep the cursor at the same relative position
-            let frac = (right.saturating_sub(c)) as f64 / old as f64;
-            let new_right = c + (frac * self.graph.span as f64) as u64;
-            if self.graph.pinned_right.is_some() {
-                self.graph.pinned_right = Some(new_right);
-            }
-        }
+        self.set_span(SPANS[j], pointed);
         self.flash(format!("window {}", traffic_police_core::fmt::duration(self.graph.span)));
+    }
+
+    /// Makes the window `span` wide. What is looked at stays where it is in it: what the mouse
+    /// points at, or the graph's cursor while it shows; else the window's end does. A window that
+    /// follows live goes on so, unless the cursor would be out of it.
+    fn set_span(&mut self, span: u64, pointed: Option<Ts>) {
+        let (left, right) = self.window();
+        let old = self.graph.span.max(1);
+        self.graph.span = span;
+        let follows = self.graph.pinned_right.is_none();
+        let cursor = self.graph.cursor.filter(|_| self.focus == Focus::Graph);
+        let at = pointed.filter(|_| !follows).or(cursor).filter(|at| (left..=right).contains(at));
+        if let Some(at) = at
+            && !(follows && at >= right.saturating_sub(span))
+        {
+            let after = (right - at) as f64 / old as f64 * span as f64;
+            self.end_window_at(at + after as u64);
+        }
+    }
+
+    /// Moves the window to end at `right`; at the live edge it follows that again.
+    fn end_window_at(&mut self, right: Ts) {
+        let live = self.now();
+        let earliest = self.view_store().origin() + self.graph.span / 10;
+        let right = right.max(earliest.min(live));
+        self.graph.pinned_right = (right < live).then_some(right);
     }
 
     fn pan(&mut self, frac: f64) {
@@ -1023,12 +1134,8 @@ impl App {
     /// edge resumes following it.
     fn shift_window(&mut self, frac: f64) {
         let (_, right) = self.window();
-        let live = self.now();
         let step = (self.graph.span as f64 * frac.abs()) as u64;
-        let r = if frac < 0.0 { right.saturating_sub(step) } else { right + step };
-        let earliest = self.view_store().origin() + self.graph.span / 10;
-        let r = r.max(earliest.min(live));
-        self.graph.pinned_right = if r >= live { None } else { Some(r) };
+        self.end_window_at(if frac < 0.0 { right.saturating_sub(step) } else { right + step });
         if self.graph.pinned_right.is_none() {
             self.follow_list = true;
         }
@@ -1043,7 +1150,8 @@ impl App {
         self.graph.selection = Some((lo, hi));
         self.rows.invalidate();
         self.follow_list = false;
-        self.flash("showing requests in the selected range · Esc clears");
+        let clears = self.keymap.note(Action::Back, "clears");
+        self.flash(format!("showing requests in the selected range{clears}"));
     }
 
     fn clear_graph_selection(&mut self) -> bool {
@@ -1081,7 +1189,8 @@ impl App {
             let mut rows = self.rows.clone();
             rows.invalidate();
             self.frozen = Some(Box::new(Frozen { store: self.store.clone(), rows, now, events_since: 0 }));
-            self.flash("frozen: capture continues in the background · F to unfreeze");
+            let unfreezes = self.keymap.note(Action::Freeze, "unfreezes");
+            self.flash(format!("frozen: capture continues in the background{unfreezes}"));
         }
     }
 
@@ -1112,9 +1221,9 @@ impl App {
             let _ = tx.send(self.log_paused);
         }
         self.flash(match (self.log_paused, self.log_pause.is_some()) {
-            (true, _) => "log paused: no new lines are read (Space goes on)",
-            (false, true) => "the log goes on, with what the device logged meanwhile",
-            (false, false) => "the log goes on",
+            (true, _) => format!("log paused: no new lines are read{}", self.keymap.note(Action::Pause, "goes on")),
+            (false, true) => "the log goes on, with what the device logged meanwhile".into(),
+            (false, false) => "the log goes on".into(),
         });
     }
 
@@ -1134,35 +1243,34 @@ impl App {
         self.flash(format!("inspecting {package} on {serial}; what came before stays"));
     }
 
-    fn clear_session(&mut self) {
-        let ids = self.store.source_ids();
-        let sources: Vec<_> = self.store.sources().cloned().collect();
-        let mut store = SessionStore::with_source_ids(ids);
-        for s in sources.into_iter().filter(|s| s.ended.is_none()) {
-            store.apply(SessionEvent::SourceUp(Box::new(s)));
-        }
-        // the log goes too, but not what its reader learned (the app's uid, process names)
-        store.set_logs(self.store.logs().emptied());
-        self.store = store;
+    pub(crate) fn clear_session(&mut self) {
+        self.store = self.store.restarted();
         self.logdawg.reset();
         self.stop_searches();
-        self.rows = RowModel::new();
+        // the filter, the sort and what is collapsed stay, as the bar and the header show them
+        self.rows.restart();
         self.frozen = None;
         self.selected = None;
         self.diff_mark = None;
         self.detail_open = false;
         self.focus = Focus::List;
+        // what is searched for stays too; what was found is gone
+        self.search = DetailSearch { query: std::mem::take(&mut self.search.query), ..Default::default() };
         self.bodies.clear();
         self.jwt_scans.clear();
         self.list_cursor = 0;
-        self.list_offset = 0;
+        self.list = Scroll::default();
         self.follow_list = true;
+        // live again: what the graph was looking at is gone
         self.graph.selection = None;
+        self.graph.pinned_right = None;
+        self.graph.cursor = None;
+        self.graph.anchor = None;
         self.flash("session cleared");
     }
 
     /// Logdawg's `x`: the log goes, the requests stay.
-    fn clear_logs(&mut self) {
+    pub(crate) fn clear_logs(&mut self) {
         self.store.logs_mut().clear();
         if let Some(f) = &mut self.frozen {
             f.store.logs_mut().clear();
@@ -1195,40 +1303,71 @@ impl App {
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.handle_key(k),
             Event::Mouse(m) => self.handle_mouse(m),
-            Event::Paste(s) if self.overlay == Overlay::Jq => {
-                for c in s.chars().filter(|c| !c.is_control()) {
-                    self.jq_input.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
-                }
-            }
-            Event::Paste(s) if self.overlay == Overlay::Search => {
-                for c in s.chars().filter(|c| !c.is_control()) {
-                    self.search_input.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
-                }
-                let q = self.search_input.value().to_string();
-                self.set_search(&q, true);
-            }
-            Event::Paste(s) if self.overlay == Overlay::Prompt => {
-                if let Some(p) = &mut self.prompt {
-                    for c in s.chars().filter(|c| !c.is_control()) {
-                        p.input.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
-                    }
-                }
-            }
-            Event::Paste(s) if self.overlay == Overlay::Palette => {
-                if let Some(p) = &mut self.palette {
-                    p.insert(&s);
-                }
-            }
-            Event::Paste(s) if self.overlay == Overlay::Filter => {
-                for c in s.chars().filter(|c| !c.is_control()) {
-                    self.filter_input.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
-                }
-                let text = self.filter_input.value().to_string();
-                self.apply_filter(&text);
-                self.search_hold = Some(Instant::now() + SEARCH_PAUSE);
-            }
+            Event::Paste(text) => self.paste(&text),
             _ => {}
         }
+    }
+
+    /// A paste goes into the text being typed, as if typed at once; when none is, nowhere.
+    fn paste(&mut self, text: &str) {
+        match self.overlay {
+            Overlay::Jq => input::insert(&mut self.jq_input, text),
+            Overlay::Search => {
+                input::insert(&mut self.search_input, text);
+                self.search_typed();
+            }
+            Overlay::Prompt => {
+                if let Some(p) = &mut self.prompt {
+                    input::insert(&mut p.input, text);
+                }
+            }
+            Overlay::Palette => {
+                if let Some(p) = &mut self.palette {
+                    p.insert(text);
+                }
+            }
+            Overlay::Filter => {
+                input::insert(&mut self.filter_input, text);
+                self.filter_typed();
+            }
+            Overlay::LogFilter => {
+                input::insert(&mut self.log_filter_input, text);
+                self.log_filter_typed();
+            }
+            Overlay::None if self.form_has_keys() => self.form_paste(text),
+            _ => {}
+        }
+    }
+
+    /// The search text changed: its first match from the cursor on shows.
+    fn search_typed(&mut self) {
+        let q = self.search_input.value().to_string();
+        self.set_search(&q, true);
+    }
+
+    /// The filter's text changed: the list follows it (its body searches once typing pauses).
+    fn filter_typed(&mut self) {
+        let text = self.filter_input.value().to_string();
+        self.apply_filter(&text);
+        self.search_hold = Some(Instant::now() + SEARCH_PAUSE);
+    }
+
+    fn log_filter_typed(&mut self) {
+        let text = self.log_filter_input.value().to_string();
+        self.apply_log_filter(&text);
+    }
+
+    /// The rule form's checks and its match, again, on the requests the views show.
+    pub(crate) fn form_recheck(&mut self) {
+        let store = self.frozen.as_ref().map_or(&self.store, |f| &f.store);
+        if let Some(form) = &mut self.form {
+            form.recheck(store);
+        }
+    }
+
+    /// Whether the rule form is open and takes the keys.
+    pub(crate) fn form_has_keys(&self) -> bool {
+        self.form.is_some() && self.view == View::Rules && self.focus == Focus::List
     }
 
     pub fn handle_key(&mut self, k: KeyEvent) {
@@ -1252,7 +1391,7 @@ impl App {
         }
         match self.overlay {
             Overlay::Help => {
-                self.overlay = Overlay::None;
+                self.help_key(self.keymap.action(&k));
                 return;
             }
             Overlay::Diff => {
@@ -1267,25 +1406,8 @@ impl App {
                 self.palette_key(k);
                 return;
             }
-            Overlay::ConfirmClear => {
-                if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-                    self.clear_session();
-                }
-                self.overlay = Overlay::None;
-                return;
-            }
-            Overlay::ConfirmDiscard => {
-                self.overlay = Overlay::None;
-                if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-                    self.form_discard();
-                }
-                return;
-            }
-            Overlay::ConfirmClearLogs => {
-                if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-                    self.clear_logs();
-                }
-                self.overlay = Overlay::None;
+            Overlay::ConfirmClear | Overlay::ConfirmDiscard | Overlay::ConfirmClearLogs => {
+                self.answer(matches!(k.code, KeyCode::Char('y' | 'Y')));
                 return;
             }
             Overlay::LogFilter => {
@@ -1307,8 +1429,7 @@ impl App {
                     }
                     _ => {
                         self.log_filter_input.handle_event(&Event::Key(k));
-                        let text = self.log_filter_input.value().to_string();
-                        self.apply_log_filter(&text);
+                        self.log_filter_typed();
                     }
                 }
                 return;
@@ -1321,16 +1442,7 @@ impl App {
                     Some(Action::Down) => self.overlay = Overlay::Columns { cursor: (cursor + 1) % n },
                     Some(Action::Top) => self.overlay = Overlay::Columns { cursor: 0 },
                     Some(Action::Bottom) => self.overlay = Overlay::Columns { cursor: n - 1 },
-                    _ if action == Some(Action::Activate) || k.code == KeyCode::Char(' ') => {
-                        let col = Column::OPTIONAL[cursor];
-                        if let Some(i) = self.columns.iter().position(|&c| c == col) {
-                            self.columns.remove(i);
-                        } else {
-                            let at =
-                                self.columns.iter().position(|&c| c == Column::Timeline).unwrap_or(self.columns.len());
-                            self.columns.insert(at, col);
-                        }
-                    }
+                    _ if action == Some(Action::Activate) || k.code == KeyCode::Char(' ') => self.toggle_column(cursor),
                     _ => self.overlay = Overlay::None,
                 }
                 return;
@@ -1351,10 +1463,8 @@ impl App {
             Overlay::Filter => {
                 match k.code {
                     KeyCode::Esc => {
-                        let before = self.filter_before.take().unwrap_or_default();
-                        self.filter_input = Input::new(before.clone());
-                        self.apply_filter(&before);
-                        self.filter_error = None;
+                        let before = self.filter_before.take();
+                        self.set_filter(before);
                         self.overlay = Overlay::None;
                         self.search_hold = None;
                     }
@@ -1364,16 +1474,15 @@ impl App {
                         self.overlay = Overlay::None;
                         // the filter is done: its searches start now
                         self.search_hold = None;
-                        let text = self.filter_input.value().trim().to_string();
-                        if text.is_empty() {
+                        if self.filter_input.value().trim().is_empty() {
+                            // also when nothing was typed over a rule's match
+                            self.set_filter(None);
                             self.flash("filter cleared");
                         }
                     }
                     _ => {
                         self.filter_input.handle_event(&Event::Key(k));
-                        let text = self.filter_input.value().to_string();
-                        self.apply_filter(&text);
-                        self.search_hold = Some(Instant::now() + SEARCH_PAUSE);
+                        self.filter_typed();
                     }
                 }
                 return;
@@ -1441,12 +1550,11 @@ impl App {
                     KeyCode::Enter => {
                         self.search_before = None;
                         self.overlay = Overlay::None;
-                        self.report_search();
+                        self.search.to_report = true;
                     }
                     _ => {
                         self.search_input.handle_event(&Event::Key(k));
-                        let q = self.search_input.value().to_string();
-                        self.set_search(&q, true);
+                        self.search_typed();
                     }
                 }
                 return;
@@ -1455,7 +1563,7 @@ impl App {
         }
 
         // the rule form takes the keys of the Rules view while it is open
-        if self.form.is_some() && self.view == View::Rules && self.focus == Focus::List && self.form_key(k) {
+        if self.form_has_keys() && self.form_key(k) {
             return;
         }
         if let Some(action) = self.keymap.action(&k) {
@@ -1482,15 +1590,19 @@ impl App {
         self.should_quit = true;
     }
 
-    /// Lists what a filter object keeps (the rule form's match), showing its label in the bar.
-    pub fn set_filter_object(&mut self, filter: Filter) {
-        self.filter_input = Input::new(filter.source.clone());
+    /// Lists what a filter keeps, all without one; the bar shows its source (what was typed, or
+    /// the label of a rule's match).
+    pub fn set_filter(&mut self, filter: Option<Arc<Filter>>) {
+        self.filter_input = Input::new(filter.as_ref().map(|f| f.source.clone()).unwrap_or_default());
+        self.use_filter(filter);
+    }
+
+    fn use_filter(&mut self, filter: Option<Arc<Filter>>) {
         self.filter_error = None;
-        let f = Some(Arc::new(filter));
-        self.rows.set_filter(f.clone());
-        if let Some(fr) = &mut self.frozen {
-            fr.rows.set_filter(f);
+        if let Some(f) = &mut self.frozen {
+            f.rows.set_filter(filter.clone());
         }
+        self.rows.set_filter(filter);
         self.follow_list = self.is_live() && !self.detail_open;
     }
 
@@ -1500,8 +1612,10 @@ impl App {
             let list = self.focus == Focus::List;
             match a {
                 Action::Find => {
-                    self.log_filter_before = Some(self.log_filter_input.value().to_string());
-                    self.log_filter_error = None;
+                    let text = self.log_filter_input.value();
+                    // left where it does not parse, it says so again
+                    self.log_filter_error = traffic_police_core::logdawg::filter::LogFilter::parse(text).err();
+                    self.log_filter_before = Some(text.to_string());
                     self.overlay = Overlay::LogFilter;
                     self.focus = Focus::List;
                     return;
@@ -1523,7 +1637,14 @@ impl App {
                 | Action::Save
                     if list =>
                 {
-                    self.flash("in Logdawg: / filters the log, Enter opens a line, y copies it (1 for the requests)");
+                    let keys = &self.keymap;
+                    self.flash(format!(
+                        "not in Logdawg{}{}{}{}",
+                        keys.note(Action::Find, "filters the log"),
+                        keys.note(Action::Activate, "opens a line"),
+                        keys.note(Action::Copy, "copies it"),
+                        keys.note(Action::ViewConnections, "the requests"),
+                    ));
                     return;
                 }
                 Action::Up
@@ -1556,6 +1677,10 @@ impl App {
             Action::Pause => self.toggle_recording(),
             Action::Freeze => self.toggle_freeze(),
             Action::Live => {
+                // a frozen view follows nothing, so it is live again too
+                if self.frozen.is_some() {
+                    self.toggle_freeze();
+                }
                 self.graph.pinned_right = None;
                 self.graph.cursor = None;
                 self.follow_list = true;
@@ -1564,10 +1689,10 @@ impl App {
                 }
                 self.flash("following live");
             }
-            Action::ZoomIn => self.zoom(1),
-            Action::ZoomOut => self.zoom(-1),
+            Action::ZoomIn => self.zoom(1, None),
+            Action::ZoomOut => self.zoom(-1, None),
             Action::ZoomReset => {
-                self.graph.span = DEFAULT_SPAN;
+                self.set_span(DEFAULT_SPAN, None);
                 self.flash("window reset");
             }
             Action::GraphSource => {
@@ -1607,7 +1732,8 @@ impl App {
             }
             Action::Clear => self.overlay = Overlay::ConfirmClear,
             Action::LogRequests => {
-                self.flash("in view 4 (Logdawg) R shows or hides the requests among the log's lines")
+                let opens = self.keymap.note(Action::ViewLogdawg, "opens it");
+                self.flash(format!("this shows or hides the requests in Logdawg{opens}"));
             }
             Action::SwitchApp if self.switch_apps => self.switch_request = true,
             Action::SwitchApp => {
@@ -1621,15 +1747,39 @@ impl App {
                 match self.graph.anchor.take() {
                     None => {
                         self.graph.anchor = Some(c);
-                        self.flash("range: move with ←/→, v or Enter to apply, Esc to cancel");
+                        let keys = &self.keymap;
+                        let move_its_end = match keys.key_label(Action::Left) + &keys.key_label(Action::Right) {
+                            arrows if arrows.is_empty() => arrows,
+                            arrows => format!(" · {arrows} move its end"),
+                        };
+                        self.flash(format!(
+                            "a range from here{move_its_end}{}{}",
+                            keys.note(Action::SelectRange, "applies it"),
+                            keys.note(Action::Back, "cancels"),
+                        ));
                     }
                     Some(a) => self.apply_graph_selection(a, c),
                 }
             }
             Action::Back => self.back(),
+            // from the body box: in the tab below that shows this body
+            Action::Find if self.focus == Focus::Preview => {
+                self.focus = Focus::Detail;
+                self.set_tab(match self.explorer.tab {
+                    crate::explorer::BodyTab::Response => Tab::Response,
+                    crate::explorer::BodyTab::Request => Tab::Request,
+                });
+                self.run(Action::Find);
+            }
             Action::Find if self.focus != Focus::Detail => {
-                self.filter_before = Some(self.filter_input.value().to_string());
-                self.filter_error = None;
+                let filter = self.rows.filter.clone();
+                if filter.as_ref().is_some_and(|f| !f.is_text()) {
+                    // a rule's match is no text to change: what is typed takes its place
+                    self.filter_input = Input::default();
+                }
+                self.filter_before = filter;
+                // left where it does not parse, it says so again
+                self.filter_error = Filter::parse(self.filter_input.value()).err();
                 self.overlay = Overlay::Filter;
                 if self.focus == Focus::Graph {
                     self.focus = Focus::List;
@@ -1642,11 +1792,16 @@ impl App {
                 self.search_input = Input::new(self.search.query.clone());
                 self.overlay = Overlay::Search;
             }
-            Action::FindNext | Action::FindPrev if self.focus == Focus::Detail => {
+            Action::FindNext | Action::FindPrev if matches!(self.focus, Focus::Detail | Focus::Preview) => {
                 self.step_search(if a == Action::FindNext { 1 } else { -1 });
             }
             Action::Find | Action::FindNext | Action::FindPrev => {
-                self.flash("open a request (Enter) to search it; / in the list filters");
+                let keys = &self.keymap;
+                self.flash(format!(
+                    "the search is for an open request{}{}",
+                    keys.note(Action::Activate, "opens one"),
+                    keys.note(Action::Find, "filters the list"),
+                ));
             }
             Action::Copy => self.open_copy_menu(),
             Action::Save => self.open_save_prompt(),
@@ -1654,7 +1809,9 @@ impl App {
             Action::Diff => self.diff_action(),
             Action::Palette => self.open_palette(),
             Action::BodyBox => self.toggle_body_box(),
-            Action::BodyTab if !self.detail_open => self.flash("open a request (Enter) to see its bodies"),
+            Action::BodyTab if !self.detail_open => {
+                self.flash(format!("no request is open{}", self.keymap.note(Action::Activate, "opens one")))
+            }
             Action::BodyTab if !self.prefs.body_box => self.flash(self.body_box_hidden()),
             Action::BodyTab => self.toggle_body_tab(),
             _ => match self.focus {
@@ -1675,61 +1832,126 @@ impl App {
     /// that does not is marked where it breaks and the active filter stays.
     pub fn apply_filter(&mut self, text: &str) {
         match Filter::parse(text) {
-            Ok(f) => {
-                let f = f.map(Arc::new);
-                self.rows.set_filter(f.clone());
-                if let Some(fr) = &mut self.frozen {
-                    fr.rows.set_filter(f);
-                }
-                self.filter_error = None;
-                self.follow_list = self.is_live() && !self.detail_open;
-            }
+            Ok(f) => self.use_filter(f.map(Arc::new)),
             Err(e) => self.filter_error = Some(e),
         }
     }
 
-    /// Sets the detail search; `jump` moves to the first match from the cursor on.
+    /// Sets the detail search; `jump` moves to the first match from the cursor on. The next frame
+    /// searches, or the key that needs what it finds ([`App::finish_search`]).
     fn set_search(&mut self, q: &str, jump: bool) {
-        self.search.query = q.to_string();
-        self.search.found_in = None;
-        let doc = detail::build_doc(self);
-        self.refresh_search(&doc);
-        if jump && !self.search.matches.is_empty() {
-            let cur = self.detail.cursor;
-            let k = self.search.matches.iter().position(|m| m.row >= cur).unwrap_or(0);
-            self.go_to_match(k);
+        if q != self.search.query {
+            self.search = DetailSearch { query: q.to_string(), to_first: jump, ..Default::default() };
         }
     }
 
-    /// Finds the matches again if what the pane shows changed since they were found.
+    /// Goes on with the search in what the pane shows, for a slice of time.
     pub fn refresh_search(&mut self, doc: &detail::Doc) {
+        self.search_rows(doc, Some(Instant::now() + SEARCH_SLICE));
+        if self.search.to_report && !self.search.unfinished() {
+            self.report_search();
+        }
+    }
+
+    /// Searches what is left at once.
+    fn finish_search(&mut self) {
+        let doc = detail::build_doc(self);
+        self.search_rows(&doc, None);
+    }
+
+    /// Searches the rows of `doc` that were not searched as they are now, until `until` or to the
+    /// end.
+    fn search_rows(&mut self, doc: &detail::Doc, until: Option<Instant>) {
+        /// The clock is read after this many rows: most take a fraction of a microsecond.
+        const ROWS: usize = 256;
         let Some(txn) = self.selected else { return };
         if self.search.query.is_empty() {
-            self.search.matches.clear();
-            self.search.current = None;
             return;
         }
-        let key = (txn, self.detail.tab, self.detail.parsed, doc.len());
-        if self.search.found_in == Some(key) {
+        let (tab, parsed) = (self.detail.tab, self.detail.parsed);
+        let now = Searched { txn, tab, parsed, head: doc.head.len(), len: doc.len(), rev: doc.rev };
+        let before = self.search.searched;
+        if before == Some((now, now.len)) {
             return;
         }
-        self.search.found_in = Some(key);
-        self.search.matches.clear();
-        let Ok(re) = regex::RegexBuilder::new(&regex::escape(&self.search.query)).case_insensitive(true).build() else {
+        let pattern = self.search.pattern.take().or_else(|| {
+            regex::RegexBuilder::new(&regex::escape(&self.search.query)).case_insensitive(true).build().ok()
+        });
+        // none when the text is too long for one: nothing has it
+        let Some(pattern) = pattern else {
+            self.search.searched = Some((now, now.len));
             return;
         };
-        // each row whole, so a match where a row wraps is found too
-        for i in 0..doc.len() {
-            let Some(text) = detail::row_text(self, doc, i, txn) else { continue };
-            for m in re.find_iter(&text) {
-                let start = text[..m.start()].width();
-                let end = start + m.as_str().width();
-                self.search.matches.push(SearchMatch { row: i, start, end });
+        let from = match before {
+            Some((what, rows)) if what == now => rows,
+            // more messages of a socket, which come at its end; its head counts them
+            Some((what, rows))
+                if doc.messages
+                    && what.len < now.len
+                    && rows >= now.head
+                    && what == (Searched { len: what.len, ..now }) =>
+            {
+                let mut found = Vec::new();
+                self.find_in_rows(&pattern, doc, 0..now.head, &mut found);
+                self.search.put(0..now.head, found);
+                rows
+            }
+            // the same tab, changed: what was found in a row stays until it is searched
+            Some((what, _)) if (what.txn, what.tab, what.parsed) == (txn, tab, parsed) => 0,
+            _ => {
+                self.search.matches.clear();
+                self.search.current = None;
+                0
+            }
+        };
+        let (mut to, mut found) = (from, Vec::new());
+        while to < now.len {
+            let rows = to..(to + ROWS).min(now.len);
+            to = rows.end;
+            self.find_in_rows(&pattern, doc, rows, &mut found);
+            if until.is_some_and(|until| Instant::now() >= until) {
+                break;
             }
         }
-        if self.search.current.is_some_and(|c| c >= self.search.matches.len()) {
-            self.search.current = None;
+        // at the end, nothing is left of rows that are gone
+        self.search.put(from..if to < now.len { to } else { usize::MAX }, found);
+        self.search.searched = Some((now, to));
+        self.search.pattern = Some(pattern);
+        if self.search.to_first {
+            let cursor = self.detail.cursor;
+            let k = self.search.matches.partition_point(|m| m.row < cursor);
+            let any = k < self.search.matches.len();
+            if any || to == now.len {
+                self.search.to_first = false;
+                self.go_to_match(if any { k } else { 0 });
+            }
         }
+    }
+
+    /// The matches in some rows of `doc`: each row whole, so also where a row wraps.
+    fn find_in_rows(
+        &mut self,
+        pattern: &regex::Regex,
+        doc: &detail::Doc,
+        rows: std::ops::Range<usize>,
+        found: &mut Vec<SearchMatch>,
+    ) {
+        let Some(txn) = self.selected else { return };
+        for row in rows {
+            let Some(text) = detail::row_text(self, doc, row, txn) else { continue };
+            // columns counted on from the match before: a line can be megabytes long
+            let (mut at, mut col) = (0, 0);
+            for m in pattern.find_iter(&text) {
+                let start = col + cols(&text[at..m.start()]);
+                (at, col) = (m.end(), start + cols(m.as_str()));
+                found.push(SearchMatch { row, start, end: col });
+            }
+        }
+    }
+
+    /// Whether a request's boxes are on the screen: the log takes all of it.
+    pub(crate) fn detail_shown(&self) -> bool {
+        self.detail_open && self.selected.is_some() && self.view != View::Logdawg
     }
 
     fn go_to_match(&mut self, k: usize) {
@@ -1748,43 +1970,42 @@ impl App {
         self.show_detail_row(&doc, txn, 0);
         // keep a match on a long line in view
         let hs = usize::from(self.detail.hscroll);
-        let width = self.area.width.saturating_sub(4) as usize / 2;
-        if m.start < hs || m.end > hs + width.max(20) {
+        if m.start < hs || m.end > hs + self.detail_width.max(20) {
             self.detail.hscroll = m.start.saturating_sub(10).min(u16::MAX as usize) as u16;
         }
     }
 
     fn step_search(&mut self, dir: i32) {
         if self.search.query.is_empty() {
-            self.flash("/ searches the detail pane");
+            let searches = self.keymap.note(Action::Find, "searches this tab");
+            self.flash(format!("nothing is searched for{searches}"));
             return;
         }
-        let n = self.search.matches.len();
-        if n == 0 {
-            self.flash(format!("no matches for {:?}", self.search.query));
-            return;
+        let mut to = self.search.step(self.detail.cursor, dir);
+        if to.is_none() && self.search.unfinished() {
+            // it goes around the end, or to rows not searched yet: that takes all of them
+            self.finish_search();
+            to = self.search.step(self.detail.cursor, dir);
         }
-        let cur = self.detail.cursor;
-        let k = match (self.search.current, dir) {
-            (Some(c), 1) if self.search.matches[c].row == cur => (c + 1) % n,
-            (Some(c), _) if self.search.matches[c].row == cur => (c + n - 1) % n,
-            (_, 1) => self.search.matches.iter().position(|m| m.row > cur).unwrap_or(0),
-            _ => self.search.matches.iter().rposition(|m| m.row < cur).unwrap_or(n - 1),
-        };
-        self.go_to_match(k);
+        let last = self.search.matches.len().saturating_sub(1);
+        self.go_to_match(to.unwrap_or(if dir > 0 { 0 } else { last }));
         self.report_search();
     }
 
+    /// Says what the search found, and the keys that go through it.
     fn report_search(&mut self) {
-        let n = self.search.matches.len();
+        self.search.to_report = false;
         if self.search.query.is_empty() {
             return;
         }
-        match self.search.current {
-            _ if n == 0 => self.flash(format!("no matches for {:?}", self.search.query)),
-            Some(c) => self.flash(format!("match {} of {n} · n next · N previous", c + 1)),
-            None => self.flash(format!("{n} matches · n next · N previous")),
+        if self.search.matches.is_empty() {
+            self.flash(format!("no matches for {:?}", self.search.query));
+            return;
         }
+        let at = if self.search.current.is_some() { "match " } else { "" }.to_string() + &self.search.place();
+        let next = self.keymap.note(Action::FindNext, "next");
+        let previous = self.keymap.note(Action::FindPrev, "previous");
+        self.flash(format!("{at}{next}{previous}"));
     }
 
     fn toggle_pin(&mut self) {
@@ -1879,8 +2100,7 @@ impl App {
     }
 
     fn cycle_focus(&mut self, dir: i32) {
-        // Logdawg takes the whole width: no request's boxes beside it
-        let mut order: Vec<Focus> = if self.detail_open && self.view != View::Logdawg {
+        let mut order: Vec<Focus> = if self.detail_shown() {
             vec![Focus::Graph, Focus::List, Focus::Preview, Focus::Detail]
         } else {
             vec![Focus::Graph, Focus::List]
@@ -1913,8 +2133,36 @@ impl App {
         self.flash(format!("sorted by {what}{}", if s.descending { ", descending" } else { "" }));
     }
 
-    fn page(&self) -> usize {
-        self.list_height.max(2) - 1
+    /// Opens or closes the group of repeated calls on a row of the list; false when it is none.
+    fn toggle_group(&mut self, row: usize) -> bool {
+        let Some(Row::Group { members, expanded }) = self.view_rows().rows().get(row) else { return false };
+        let (first, n, opens) = (members[0], members.len(), !expanded);
+        if opens {
+            self.list.show_below(row, n);
+        }
+        self.rows.toggle_group(first);
+        // the frozen list has groups of its own
+        if let Some(f) = &mut self.frozen {
+            f.rows.toggle_group(first);
+        }
+        true
+    }
+
+    /// The wheel over the list: the view moves `by` rows and the cursor stays on it; at the end,
+    /// one more turn follows new requests again, as `G` does. While a request is open it stays
+    /// open, wherever the list goes.
+    fn list_wheel(&mut self, by: isize) {
+        let len = self.view_rows().len();
+        if len == 0 {
+            return;
+        }
+        let moved = self.list.wheel(by);
+        if self.detail_open {
+            self.follow_open = false;
+            return;
+        }
+        let to_end = by > 0 && !moved && self.list.scrolls();
+        self.select_row(if to_end { len - 1 } else { self.list.nearest(self.list_cursor) });
     }
 
     fn list_action(&mut self, a: Action) {
@@ -1926,15 +2174,13 @@ impl App {
         match a {
             Action::Up => self.select_row(cur.saturating_sub(1)),
             Action::Down => self.select_row(cur + 1),
-            Action::PageUp => self.select_row(cur.saturating_sub(self.page())),
-            Action::PageDown => self.select_row(cur + self.page()),
+            Action::PageUp => self.select_row(cur.saturating_sub(self.list.page())),
+            Action::PageDown => self.select_row(cur + self.list.page()),
             Action::HalfPageUp | Action::HalfPageDown => {
                 // like Neovim: the view and the cursor move together
-                let n = self.half_page(self.list_height);
+                let n = self.half_page(self.list.view);
                 let down = a == Action::HalfPageDown;
-                let max_offset = len.saturating_sub(self.list_height.max(1));
-                self.list_offset =
-                    if down { (self.list_offset + n).min(max_offset) } else { self.list_offset.saturating_sub(n) };
+                self.list.wheel(if down { n as isize } else { -(n as isize) });
                 self.select_row(if down { cur + n } else { cur.saturating_sub(n) });
             }
             Action::Top => self.select_row(0),
@@ -1943,26 +2189,46 @@ impl App {
                 // at the bottom, the list follows new requests again, also with a request open
                 self.follow_open = self.follow_list && self.detail_open;
             }
-            Action::Activate | Action::Right => {
-                let row = self.view_rows().rows()[cur].clone();
-                match row {
-                    Row::Group { members, expanded } if a != Action::Activate || !expanded => {
-                        self.rows.toggle_group(members[0]);
-                        if let Some(f) = &mut self.frozen {
-                            f.rows.toggle_group(members[0]);
+            Action::Activate | Action::Right | Action::Left => {
+                let open = match self.view_rows().rows()[cur] {
+                    Row::Group { expanded, .. } => Some(expanded),
+                    _ => None,
+                };
+                match (a, open) {
+                    // on a member, ← closes its group, as in any tree
+                    (Action::Left, None) => {
+                        let rows = &self.view_rows().rows()[..=cur];
+                        if matches!(rows[cur], Row::Member(_))
+                            && let Some(group) = rows.iter().rposition(|r| matches!(r, Row::Group { .. }))
+                        {
+                            self.toggle_group(group);
+                            self.select_row(group);
                         }
                     }
-                    _ if a == Action::Activate => self.open_detail(),
+                    // → opens and closes, ← closes; Enter opens a group, then its newest request
+                    (Action::Right, Some(_)) | (Action::Left, Some(true)) | (Action::Activate, Some(false)) => {
+                        self.toggle_group(cur);
+                    }
+                    (Action::Activate, _) => self.open_detail(),
                     _ => {}
-                }
-            }
-            Action::Left => {
-                if let Row::Group { members, expanded: true } = self.view_rows().rows()[cur].clone() {
-                    self.rows.toggle_group(members[0]);
                 }
             }
             _ => {}
         }
+    }
+
+    /// The bar of a lane that is nearest in time to a request: one that overlaps it, or the one
+    /// with the least time between.
+    pub(crate) fn bar_near(&self, lane: usize, txn: TxnIdx) -> Option<usize> {
+        let (store, now) = (self.view_store(), self.now());
+        let span = |i: TxnIdx| (store.txn(i).start, store.txn(i).end.unwrap_or(now));
+        let (start, end) = span(txn);
+        let away = |b: &Bar| {
+            let (s, e) = span(b.txn);
+            (s.saturating_sub(end) + start.saturating_sub(e), s.abs_diff(start))
+        };
+        let in_lane = self.bars.iter().enumerate().filter(|(_, b)| b.lane == lane);
+        in_lane.min_by_key(|(_, b)| away(b)).map(|(i, _)| i)
     }
 
     fn threads_action(&mut self, a: Action) {
@@ -1971,28 +2237,29 @@ impl App {
         }
         let n = self.bars.len();
         let cur = self.bar_cursor.min(n - 1);
+        let (lane, txn) = (self.bars[cur].lane, self.selected.unwrap_or(self.bars[cur].txn));
+        // to another lane: its request nearest in time to this one
+        let to = |lane: Option<usize>| lane.and_then(|l| self.bar_near(l, txn)).unwrap_or(cur);
+        // the page keys go to the lane that many rows away
+        let paged = |rows: isize| {
+            let row = self.bars[cur].row.saturating_add_signed(rows);
+            to(self.bars.iter().min_by_key(|b| b.row.abs_diff(row)).map(|b| b.lane))
+        };
+        let (page, half) = (self.lanes.page() as isize, self.half_page(self.lanes.view) as isize);
         let next = match a {
-            Action::Down => {
-                let lane = self.bars[cur].lane;
-                self.bars.iter().position(|b| b.lane > lane).unwrap_or(cur)
-            }
-            Action::Up => {
-                let lane = self.bars[cur].lane;
-                self.bars
-                    .iter()
-                    .rposition(|b| b.lane < lane)
-                    .map(|i| {
-                        let l = self.bars[i].lane;
-                        self.bars.iter().position(|b| b.lane == l).unwrap_or(i)
-                    })
-                    .unwrap_or(cur)
-            }
+            Action::PageUp => paged(-page),
+            Action::PageDown => paged(page),
+            Action::HalfPageUp => paged(-half),
+            Action::HalfPageDown => paged(half),
+            Action::Down => to(self.bars.iter().map(|b| b.lane).find(|&l| l > lane)),
+            Action::Up => to(self.bars.iter().rev().map(|b| b.lane).find(|&l| l < lane)),
+            // the selected request is out of the time shown: first to the one nearest to it
+            Action::Right | Action::Left if self.bars[cur].txn != txn => cur,
             Action::Right => (cur + 1).min(n - 1),
             Action::Left => cur.saturating_sub(1),
             Action::Top => 0,
             Action::Bottom => n - 1,
             Action::Activate => {
-                let txn = self.bars[cur].txn;
                 self.select_txn(txn);
                 self.open_detail();
                 return;
@@ -2000,8 +2267,17 @@ impl App {
             _ => cur,
         };
         self.bar_cursor = next;
+        self.lanes.to_cursor();
         let txn = self.bars[next].txn;
         self.select_txn(txn);
+    }
+
+    /// Rules the Rules view lists: the file's, or the demo's own.
+    pub(crate) fn rule_count(&self) -> usize {
+        match &self.rules_file {
+            Some(f) => f.entries.len(),
+            None => self.rules.as_ref().map_or(0, |r| r.rules.len()),
+        }
     }
 
     fn rules_action(&mut self, a: Action) {
@@ -2013,21 +2289,21 @@ impl App {
             Action::MoveDown => return self.move_rule(false),
             _ => {}
         }
-        let n = match &self.rules_file {
-            Some(f) => f.entries.len(),
-            None => self.rules.as_ref().map_or(0, |r| r.rules.len()),
-        };
+        let n = self.rule_count();
         if n == 0 {
             return;
         }
+        self.rules_list.to_cursor();
         match a {
             Action::Up => self.rules_cursor = self.rules_cursor.saturating_sub(1),
             Action::Down => self.rules_cursor = (self.rules_cursor + 1).min(n - 1),
+            Action::PageUp => self.rules_cursor = self.rules_cursor.saturating_sub(self.rules_list.page()),
+            Action::PageDown => self.rules_cursor = (self.rules_cursor + self.rules_list.page()).min(n - 1),
             Action::HalfPageUp => {
-                self.rules_cursor = self.rules_cursor.saturating_sub(self.half_page(self.list_height))
+                self.rules_cursor = self.rules_cursor.saturating_sub(self.half_page(self.rules_list.view))
             }
             Action::HalfPageDown => {
-                self.rules_cursor = (self.rules_cursor + self.half_page(self.list_height)).min(n - 1)
+                self.rules_cursor = (self.rules_cursor + self.half_page(self.rules_list.view)).min(n - 1)
             }
             Action::Top => self.rules_cursor = 0,
             Action::Bottom => self.rules_cursor = n - 1,
@@ -2256,7 +2532,8 @@ impl App {
             self.set_detail_top(wrap::Top::default());
         }
         if ok {
-            self.flash(format!("jq: {}  (| to edit, empty filter clears)", job.filter));
+            let edits = self.keymap.note(Action::Jq, "edits it (an empty one clears it)");
+            self.flash(format!("jq {}{edits}", job.filter));
         } else {
             self.flash("jq failed; the error is shown in the body");
         }
@@ -2269,10 +2546,15 @@ impl App {
             || self.bodies.has_queued()
             || self.rows.has_body_wanted()
             || self.frozen.as_ref().is_some_and(|f| f.rows.has_body_wanted())
+            || self.detail_shown() && self.search.unfinished()
     }
 
-    /// Run queued filters and body decodes on this thread (tests and single-frame renders).
+    /// Run queued filters and body decodes on this thread, and the rest of a search (tests and
+    /// single-frame renders).
     pub fn run_jobs_inline(&mut self) {
+        if self.detail_shown() && self.search.unfinished() {
+            self.finish_search();
+        }
         for batch in self.take_search_jobs_now(usize::MAX) {
             let mut results = Vec::new();
             batch.run(|r| {
@@ -2307,6 +2589,7 @@ impl App {
             || self.bodies.building()
             || self.graph.scale.is_some_and(|s| s.easing())
             || self.graph.send_scale.is_some_and(|s| s.easing())
+            || self.detail_shown() && self.search.unfinished()
         {
             return true;
         }
@@ -2347,65 +2630,87 @@ impl App {
         }
     }
 
+    /// A turn of the wheel: the box under the mouse moves three rows, with the focus where it
+    /// was.
+    fn wheel(&mut self, m: MouseEvent, down: bool) {
+        let by = if down { WHEEL_ROWS } else { -WHEEL_ROWS };
+        match self.hits.at(m.column, m.row) {
+            // Shift+wheel moves along the time axis; the wheel alone zooms
+            Some(Target::Graph) if m.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.shift_window(if down { 0.1 } else { -0.1 })
+            }
+            Some(Target::Graph) => self.zoom(if down { -1 } else { 1 }, self.graph_time_at(m.column)),
+            Some(Target::ExplorerLine(_) | Target::ExplorerTab(_) | Target::Pane(Focus::Preview)) => {
+                self.explorer_scroll(by)
+            }
+            Some(Target::DetailLine(_) | Target::DetailTab(_) | Target::Pane(Focus::Detail)) => self.detail_scroll(by),
+            None | Some(Target::Divider | Target::Pane(Focus::Graph) | Target::Choice(_) | Target::Dialog) => {}
+            Some(_) => match self.view {
+                View::Connections => self.list_wheel(by),
+                View::Threads => {
+                    self.lanes.wheel(by);
+                }
+                View::Rules => match &mut self.form {
+                    Some(form) => form.wheel(by),
+                    None => {
+                        self.rules_list.wheel(by);
+                        self.rules_cursor = self.rules_list.nearest(self.rules_cursor);
+                        self.rules_list.to_cursor();
+                    }
+                },
+                View::Logdawg => self.logdawg_scroll(by),
+            },
+        }
+    }
+
+    /// The detail tab's view moves `by` rows; the cursor stays on it.
+    fn detail_scroll(&mut self, by: isize) {
+        let Some(txn) = self.selected else { return };
+        let doc = detail::build_doc(self);
+        let (top, cursor) = (self.detail_top(), self.detail.cursor);
+        let (top, cursor) = self.with_detail_lines(&doc, txn, |l| {
+            let (top, _) = l.scroll(top, by);
+            (top, l.keep_cursor(top, cursor))
+        });
+        self.set_detail_top(top);
+        self.detail.cursor = cursor;
+    }
+
     pub fn handle_mouse(&mut self, m: MouseEvent) {
         self.refresh();
-        // boxes over the screen take the mouse
-        match self.overlay {
-            Overlay::Diff => {
-                match m.kind {
-                    MouseEventKind::ScrollDown => self.diff_wheel(3),
-                    MouseEventKind::ScrollUp => self.diff_wheel(-3),
-                    _ => {}
-                }
-                return;
-            }
-            Overlay::Decoded => {
-                match m.kind {
-                    MouseEventKind::ScrollDown => self.decoded_wheel(3),
-                    MouseEventKind::ScrollUp => self.decoded_wheel(-3),
-                    MouseEventKind::Down(_) => self.overlay = Overlay::None,
-                    _ => {}
-                }
-                return;
-            }
-            Overlay::Help if matches!(m.kind, MouseEventKind::Down(_)) => {
-                self.overlay = Overlay::None;
-                return;
-            }
-            Overlay::Help
-            | Overlay::Menu
-            | Overlay::Columns { .. }
-            | Overlay::ConfirmClear
-            | Overlay::ConfirmClearLogs
-            | Overlay::Palette => {
-                return;
-            }
-            _ => {}
-        }
         let (x, y) = (m.column, m.row);
+        // a box over the screen takes the mouse
+        if self.overlay.is_dialog() {
+            match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => self.dialog_click(self.hits.at(x, y)),
+                MouseEventKind::ScrollDown => self.dialog_wheel(WHEEL_ROWS),
+                MouseEventKind::ScrollUp => self.dialog_wheel(-WHEEL_ROWS),
+                _ => {}
+            }
+            return;
+        }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let double = self
-                    .last_click
-                    .is_some_and(|(at, lx, ly)| at.elapsed() < Duration::from_millis(400) && lx == x && ly == y);
+                let double =
+                    self.last_click.is_some_and(|(at, lx, ly)| at.elapsed() < DOUBLE_CLICK && lx == x && ly == y);
                 self.last_click = Some((Instant::now(), x, y));
                 match self.hits.at(x, y) {
                     Some(Target::ListRow(r)) => {
                         self.focus = Focus::List;
                         self.select_row(r);
-                        if double {
-                            if let Some(Row::Group { members, .. }) = self.view_rows().rows().get(r).cloned() {
-                                self.rows.toggle_group(members[0]);
-                            } else {
-                                self.open_detail();
-                            }
+                        if double && !self.toggle_group(r) {
+                            self.open_detail();
                         }
                     }
                     Some(Target::ListHeader(c)) => {
+                        self.focus = Focus::List;
                         let s = self.rows.sort;
                         self.set_sort(Sort { column: c, descending: s.column == c && !s.descending });
                     }
-                    Some(Target::ViewTab(v)) => self.set_view(v),
+                    Some(Target::ViewTab(v)) => {
+                        self.focus = Focus::List;
+                        self.set_view(v);
+                    }
                     Some(Target::DetailTab(t)) => {
                         self.focus = Focus::Detail;
                         self.set_tab(t);
@@ -2419,7 +2724,7 @@ impl App {
                         self.focus = Focus::Detail;
                         self.detail.cursor = i;
                         if double {
-                            self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                            self.run(Action::Activate);
                         }
                     }
                     Some(Target::Divider) => self.drag = Some(Drag::Divider),
@@ -2433,6 +2738,7 @@ impl App {
                     Some(Target::ThreadBar(i)) => {
                         self.focus = Focus::List;
                         self.bar_cursor = i;
+                        self.lanes.to_cursor();
                         if let Some(b) = self.bars.get(i).copied() {
                             self.select_txn(b.txn);
                             if double {
@@ -2447,20 +2753,11 @@ impl App {
                             self.edit_rule_in_form();
                         }
                     }
-                    Some(Target::FormRow(i)) => {
-                        self.focus = Focus::List;
-                        if let Some(form) = &mut self.form {
-                            // a click on the line the cursor is on changes it, as Enter does
-                            let again = form.cursor == i && form.editing.is_none();
-                            form.cursor = i;
-                            if again || double {
-                                self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-                            }
-                        }
-                    }
+                    Some(Target::FormRow(i)) => self.form_click(i),
+                    Some(Target::FormMethod(i)) => self.form_click_method(i),
                     Some(Target::LogLine(i)) => self.logdawg_click(i, double),
-                    Some(Target::List) => self.focus = Focus::List,
-                    None => {}
+                    Some(Target::Pane(f)) => self.focus = f,
+                    Some(Target::Choice(_) | Target::Dialog) | None => {}
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => match self.drag {
@@ -2493,36 +2790,7 @@ impl App {
                 }
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                let down = m.kind == MouseEventKind::ScrollDown;
-                match self.hits.at(x, y) {
-                    Some(Target::LogLine(_)) => self.logdawg_scroll(down),
-                    Some(Target::ExplorerLine(_)) => self.explorer_scroll(down),
-                    Some(Target::DetailLine(_) | Target::DetailTab(_)) => {
-                        // the view moves three rows; the cursor stays on it
-                        if let Some(txn) = self.selected {
-                            let doc = detail::build_doc(self);
-                            let (top, cursor) = (self.detail_top(), self.detail.cursor);
-                            let (top, cursor) = self.with_detail_lines(&doc, txn, |l| {
-                                let (top, _) = l.scroll(top, if down { 3 } else { -3 });
-                                (top, l.keep_cursor(top, cursor))
-                            });
-                            self.set_detail_top(top);
-                            self.detail.cursor = cursor;
-                        }
-                    }
-                    // Shift+wheel moves along the time axis; the wheel alone zooms
-                    Some(Target::Graph) if m.modifiers.contains(KeyModifiers::SHIFT) => {
-                        self.shift_window(if down { 0.1 } else { -0.1 })
-                    }
-                    Some(Target::Graph) => self.zoom(if down { -1 } else { 1 }),
-                    _ => {
-                        let len = self.view_rows().len();
-                        let max = len.saturating_sub(self.list_height.max(1));
-                        self.list_offset =
-                            if down { (self.list_offset + 3).min(max) } else { self.list_offset.saturating_sub(3) };
-                        self.follow_list = false;
-                    }
-                }
+                self.wheel(m, m.kind == MouseEventKind::ScrollDown);
             }
             _ => {}
         }
@@ -2560,5 +2828,96 @@ fn find_files(dir: &std::path::Path, name: &str, out: &mut Vec<PathBuf>, depth: 
         } else if path.file_name().is_some_and(|n| n == name) {
             out.push(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use traffic_police_core::event::{RequestStarted, ResponseStarted};
+    use traffic_police_core::model::TxnKey;
+
+    use super::*;
+
+    /// An app with one request open on its Response tab: 1,000 lines of text, every tenth with
+    /// "needle".
+    fn with_text() -> App {
+        let key = TxnKey { source: 0, txn: 1 };
+        let text: String = (0..1000).map(|i| if i % 10 == 0 { "a needle\n" } else { "hay\n" }).collect();
+        let (dir, total) = (BodyDir::Response, text.len() as u64);
+        let mut store = SessionStore::new();
+        store.apply_all([
+            SessionEvent::Request(Box::new(RequestStarted {
+                key,
+                at: 1,
+                call: None,
+                hop: 0,
+                method: "GET".into(),
+                url: "https://api.example.app/text".into(),
+                headers: Vec::new(),
+                client: None,
+                thread: None,
+                stack: Vec::new(),
+                stack_truncated: false,
+                body: None,
+                marks: Vec::new(),
+                conn: None,
+            })),
+            SessionEvent::Response(Box::new(ResponseStarted {
+                key,
+                at: 2,
+                status: 200,
+                message: "OK".into(),
+                protocol: None,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                conn: None,
+            })),
+            SessionEvent::Body { key, dir, at: 3, offset: 0, bytes: text.into() },
+            SessionEvent::BodyEnd { key, dir, at: 4, total, captured: total, state: "complete".into(), decoded: false },
+            SessionEvent::Completed { key, at: 4 },
+        ]);
+        let mut app = App::new(store, Theme::default());
+        app.selected = Some(0);
+        app.detail_open = true;
+        app.focus = Focus::Detail;
+        app.detail.tab = Tab::Response;
+        app
+    }
+
+    /// A long search takes its time over several frames. What it found so far shows, and can be
+    /// stepped through; what goes around the end waits for the rest.
+    #[test]
+    fn a_search_goes_on_from_frame_to_frame() {
+        let mut app = with_text();
+        let doc = detail::build_doc(&mut app);
+        // a slice that is over at once: some rows
+        let slice = |app: &mut App, doc: &detail::Doc| app.search_rows(doc, Some(Instant::now()));
+        app.set_search("needle", true);
+        assert_eq!(app.search.place(), "searching…");
+        slice(&mut app, &doc);
+        let found = app.search.matches.len();
+        assert!(app.search.unfinished() && (20..100).contains(&found), "{found}");
+        assert_eq!(app.search.place(), format!("1 of {found}…"));
+        assert_eq!(app.detail.cursor, app.search.matches[0].row, "the first one shows already");
+        app.step_search(1);
+        assert_eq!((app.search.current, app.search.unfinished()), (Some(1), true));
+        app.step_search(-1);
+        assert_eq!((app.search.current, app.search.unfinished()), (Some(0), true));
+        app.step_search(-1);
+        assert_eq!(app.search.place(), "100 of 100", "around the start to the last one");
+
+        // the same tab with other rows: what was found stays until they are searched
+        let other = detail::Doc { rev: (7, 7), ..doc.clone() };
+        slice(&mut app, &other);
+        assert_eq!((app.search.place().as_str(), app.search.unfinished()), ("100 of 100…", true));
+        app.search_rows(&other, None);
+        assert_eq!(app.search.place(), "100 of 100");
+        // half of them are gone, and the current match with them
+        let half = detail::Doc { body_len: doc.body_len / 2, rev: (8, 8), ..doc };
+        app.search_rows(&half, None);
+        assert_eq!((app.search.count().as_str(), app.search.current), ("50 matches", None));
+        // a text nothing has
+        app.set_search("needles", true);
+        app.search_rows(&half, None);
+        assert_eq!((app.search.place().as_str(), app.search.unfinished()), ("no matches", false));
     }
 }

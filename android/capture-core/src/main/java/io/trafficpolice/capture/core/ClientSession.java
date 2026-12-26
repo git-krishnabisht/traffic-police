@@ -83,10 +83,15 @@ final class ClientSession implements Runnable {
             rt.internalError("session", t);
         } finally {
             rt.clearRules(this);
-            if (attached) {
-                rt.writer.detach(this);
-            } else {
-                close();
+            try {
+                if (attached) {
+                    rt.writer.detach(this);
+                } else {
+                    close();
+                }
+            } catch (Throwable t) {
+                close(); // the writer finds it closed
+                rt.internalError("session.end", t);
             }
         }
     }

@@ -114,7 +114,8 @@ pub struct LogInfo {
     pub uid: Option<u32>,
     /// Process names by pid, as they become known.
     pub processes: Vec<(u32, String)>,
-    /// What the reader is doing, for an empty view: reading, waiting for the device, an error.
+    /// What the reader is doing, for an empty view (which ends it with `…`): reading, waiting for
+    /// the device, an error.
     pub status: Option<String>,
 }
 
@@ -175,6 +176,10 @@ pub struct LogStore {
     end: u64,
     tags: Arc<Tags>,
     processes: Arc<HashMap<u32, Arc<str>>>,
+    /// The first line of each process that has no name yet.
+    unnamed: Arc<HashMap<u32, u64>>,
+    /// The first line of each process that was named after it came, in the order of the names.
+    named: Arc<Vec<u64>>,
     info: LogInfo,
     bytes: usize,
     keep: usize,
@@ -191,6 +196,8 @@ impl Default for LogStore {
             end: 0,
             tags: Arc::default(),
             processes: Arc::default(),
+            unnamed: Arc::default(),
+            named: Arc::default(),
             info: LogInfo::default(),
             bytes: 0,
             keep: DEFAULT_KEEP,
@@ -275,6 +282,17 @@ impl LogStore {
         self.processes.get(&pid).map(|n| &**n)
     }
 
+    /// How many processes got their name after lines of theirs came: what a filter said of those
+    /// lines may have changed ([`LogStore::named_since`]).
+    pub fn named(&self) -> usize {
+        self.named.len()
+    }
+
+    /// The first line of the processes named since [`LogStore::named`] was `seen`.
+    pub fn named_since(&self, seen: usize) -> Option<u64> {
+        self.named.get(seen..)?.iter().min().copied()
+    }
+
     /// A line's process: its name once the reader learned it, else the app's package for a line
     /// with the app's uid (a process of the app's that ended before its name was read).
     pub fn process_of(&self, pid: u32, uid: Option<u32>) -> Option<&str> {
@@ -297,6 +315,11 @@ impl LogStore {
             let processes = Arc::make_mut(&mut self.processes);
             for (pid, name) in &info.processes {
                 processes.insert(*pid, Arc::from(name.as_str()));
+                if self.unnamed.contains_key(pid)
+                    && let Some(first) = Arc::make_mut(&mut self.unnamed).remove(pid)
+                {
+                    Arc::make_mut(&mut self.named).push(first);
+                }
             }
         }
         let LogInfo { device, package, uid, processes: _, status } = info;
@@ -322,6 +345,9 @@ impl LogStore {
         self.generation += 1;
         self.latest = self.latest.max(line.ts);
         let tag = self.intern(&line.tag);
+        if !self.processes.contains_key(&line.pid) && !self.unnamed.contains_key(&line.pid) {
+            Arc::make_mut(&mut self.unnamed).insert(line.pid, self.end);
+        }
         if self.chunks.back().is_none_or(|c| c.entries.len() >= CHUNK) {
             self.chunks.push_back(Arc::new(Chunk { entries: Vec::with_capacity(CHUNK), ..Chunk::default() }));
         }
