@@ -226,7 +226,7 @@ S→C  OKAY OKAY <hex4><decimal port>   then close
 - [SRC] `adb@17:shell_protocol.h:44-58`: `kIdStdin = 0, kIdStdout = 1, kIdStderr = 2, kIdExit = 3, kIdCloseStdin = 4, kIdWindowSizeChange = 5, kIdInvalid = 255`. `:95-105`: "Packets support 4-byte lengths ... Header is 1 byte ID + 4 bytes length". Read/write via `memcpy` of `uint32_t` (`shell_service_protocol.cpp:32-62`). adblib: "The "shell" protocol uses little endian order for serializing packet sizes" (`adblib@11ff8856:impl/ShellV2ProtocolHandler.kt:31-36`).
 - Exit code: `output_->data()[0] = exit_code; output_->Write(ShellProtocol::kIdExit, 1)`. On a signal: `exit_code = 0x80 | WTERMSIG(status)` (`shell_service.cpp:761-794`). A spawn failure yields stderr `"error: ..."` plus exit 126 (`798-826`).
 - The adb client decodes it as `exit_code = static_cast<uint8_t>(protocol->data()[0]);`, defaulting to 255 when the stream ends without an exit packet ("OpenSSH returns 255 on unexpected disconnection") (`client/commandline.cpp:299-326`).
-- Closing stdin: send `04 00000000`. For raw sessions adbd does `adb_shutdown(stdinout_sfd_, SHUT_WR)`; PTYs "can't close just input" (`shell_service.cpp:700-716`). The adb client sends it at local stdin EOF, and only with the protocol: "For older devices we want to just leave the connection open, otherwise an unpredictable amount of return data could be lost" (`commandline.cpp:542-551`).
+- Closing stdin: send `04 00000000`. For raw sessions adbd does `adb_shutdown(stdinout_sfd_, SHUT_WR)`; PTYs "can't close just input" (`shell_service.cpp:700-716`). The adb client sends it at local stdin EOF, and only with the protocol: "For older devices we want to just leave the connection open, otherwise an unpredictable amount of return data could be lost" (`commandline.cpp:542-551`). traffic-police sends nothing (since 2026-12-26): on API 26, adbd that writes the close to a command which has just ended now and then drops the connection before the exit packet (0.45% of commands in a stress test; none without it).
 - Cancelling: closing our socket makes adbd send SIGHUP: "protocol FD died, sending SIGHUP to pid" (`shell_service.cpp:579-594`).
 
 **Reliable exit code: use `shell,v2,raw:<cmd>`.** This is the form adblib builds: `ExecService.SHELL_V2 -> "shell,v2$args:$command"` (`adblib@11ff8856:impl/AdbDeviceServicesImpl.kt:597-603`).
@@ -467,7 +467,7 @@ Notation: `<hex4>` = lowercase `%04x` of the payload byte length (payload ≤ 0x
    - Alternative when only a serial is known: `<hex4>host:tport:serial:<serial>` → S: `OKAY` + 8-byte LE id.
    - Then `<hex4><service>` → S: `OKAY`, and the socket is now a raw stream. Or `FAIL0006closed` (service missing or connect refused), or `FAIL…device offline…`.
 7. **Shell with exit code.** Service `shell,v2,raw:<sh -c string, args single-quoted>`.
-   - Immediately send `04 00 00 00 00` (close stdin).
+   - Send nothing: closing stdin (`04 00 00 00 00`) at once, as this said until 2026-12-26, loses the exit packet now and then on Android 8 (see "Closing stdin" above).
    - Read `[u8 id][u32 LE len][payload]`: `01` stdout, `02` stderr, `03` exit (payload[0] = code; 128+sig on signal).
    - EOF without `03` = transport or device loss (adb reports 255).
    - To cancel, close the socket (adbd sends SIGHUP).

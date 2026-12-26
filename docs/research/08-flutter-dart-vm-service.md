@@ -127,8 +127,8 @@ Legend: **[src]** = confirmed by reading source at the commits above. **[doc]** 
 - Naming by version (FlutterJNI.java at the engine revisions pinned by each Flutter tag):
   - Flutter ≤ 3.7: `observatoryUri` / `getObservatoryUri()`.
   - Flutter 3.10 and 3.13: `vmServiceUri` / `getVMServiceUri()`, with `getObservatoryUri()` still present.
-- `ddsConnectedCallback` and `ddsDisconnectedCallback` re-notify the engine with `server.serverAddress`, and that getter returns `ddsUri` while DDS is connected [src [vmservice_io.dart L100–115][vmsio], [vmservice_server.dart L268–273][vms]]. So the field should switch to the DDS URI while a tool is attached and back afterwards [unverified at runtime].
-- traffic-police's attach-mode agent (ARCHITECTURE §4.7) could read this field by reflection. That avoids losing the line to logcat rotation.
+- `ddsConnectedCallback` and `ddsDisconnectedCallback` re-notify the engine with `server.serverAddress`, and that getter returns `ddsUri` while DDS is connected [src [vmservice_io.dart L100–115][vmsio], [vmservice_server.dart L268–273][vms]]. So the field should switch to the DDS URI while a tool is attached and back afterwards. Under `flutter run` it held DDS's address on the computer, not the device's [run 2026-12-26, Flutter 3.44.9 on an API 31 emulator].
+- traffic-police reads the field over JDWP (`jdwp:<pid>`, ARCHITECTURE §5.4 and §5.16), as a debugger would and without stopping the app: 5 ms on Android 8, 25 ms on Android 12 [run 2026-12-26]. It works while nothing else debugs the app's Java side, and avoids losing the line to logcat rotation.
 
 ---
 

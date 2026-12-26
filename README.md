@@ -203,7 +203,8 @@ in a release build `capture-noop` adds a few small pass-through classes and noth
 
 So that traffic-police can show what the app did before it connected, the runtime keeps the
 app's last 1,000 requests, in at most 32 MB of memory (with their headers, stacks and bodies),
-from the start, whether traffic-police connects or not. An app short of memory can keep less (or
+from the start, whether traffic-police connects or not. It takes no more than a quarter of the
+memory Android gives the app, and gives it back before the app runs out. An app can keep less (or
 more), first thing in `Application.onCreate` (in other processes, before `TrafficPolice.start`):
 
 ```kotlin
@@ -321,10 +322,12 @@ traffic-police --mode flutter -p com.example.app --launch   # start it first
 traffic-police tail --mode flutter -p com.example.app --json
 ```
 
-- **How it connects.** The app logs its VM service address when it starts; traffic-police reads
-  it from logcat, forwards the port, and turns dart:io's HTTP logging on. If the app started long
-  ago and the line has left the log, restart the app (or use `--launch`). An app that a Flutter
-  tool runs (`flutter run`, an IDE) works too: traffic-police connects through the tool's DDS.
+- **How it connects.** The app logs its VM service's address when it starts. When that line has
+  left the device's log (on a busy phone within a minute), traffic-police asks the app itself, as
+  a debugger would; only while another debugger is attached to the app's Java side can it not
+  answer, and then the app has to be restarted. traffic-police connects over adb and turns
+  dart:io's HTTP logging on. An app that a Flutter tool runs (`flutter run`, an IDE) works too:
+  traffic-police connects through the tool's DDS.
 - **What you see.** A request appears once dart:io has sent it, with its body when it ends;
   bodies are as the app read them (decompressed, while the headers still say `gzip`). Each row's
   thread is its isolate. dart:io records only after it is asked to, so requests made before
@@ -333,6 +336,8 @@ traffic-police tail --mode flutter -p com.example.app --json
   where it was off.
 - **Pause** (`Space`) turns dart:io's recording off: requests made meanwhile are not recorded.
   **No rules:** the VM service cannot change a response.
+- **Checks:** `traffic-police doctor --mode flutter -p com.example.app` finds the app's VM service
+  the same way and says whether its requests can be read, or what is in the way.
 - **Not captured:** gRPC and dio's HTTP/2 adapter (they use sockets directly), the call stack
   (Dart does not report it), TLS details, the order of headers with different names (dart:io
   keeps them in a hash map), and anything on the Java side: watch that with library or attach
@@ -418,9 +423,12 @@ or turns the log off.
 | Decode | `Enter` on a header or a JSON value: copy it, decode a JWT, base64 or URL encoding, or filter by it · the Overview lists JWTs with their expiry (`Enter` decodes) |
 | Session | `:` command palette (every command by name, and the graph styles and layouts) · `A` (or `:app`) another debuggable app, without quitting · `x` clear (asks first) · `?` help · `:q` Enter quits, as in Neovim (`:q!`, `:qa`, `:wq` and `:x` too, also in the device and app pickers); `quit` under `[keymap]` sets what quits: `quit = "q"` (as up to 0.3.1), both (`["q", ":q"]`), or any key, `"ctrl+c"` too; a key that does not quit (`q`, Ctrl+C) says what does |
 
-Mouse: click rows and tabs, double-click a row to open it, wheel to scroll (on the graph the
-wheel zooms and Shift+wheel moves in time), drag on the graph to select a range, drag the divider
-to resize the panes.
+Mouse: click a row, a tab or a column's title (the list sorts by it), double-click a row to open
+it; the box you click gets the focus. The wheel scrolls (on the graph it zooms, around what it
+points at once you have gone back in time, and Shift+wheel moves in time); drag on the graph to
+select a range, and the border between two boxes to resize them. A click or a turn of the wheel up
+stops a list from following new rows, and one more turn down at its end follows them again. In a
+menu, a click chooses; a click beside it closes it.
 
 Every key can be changed in the config file (below), also in menus, the palette and the pickers,
 and so can the layout, the colors and the borders.
@@ -442,7 +450,8 @@ Words must all match; `-` in front of one negates it; quotes keep spaces in a wo
 | `rule:modified`, `rule:<id>`, `is:pinned` | changed by a rule, pinned |
 | `body:"sessionId"` | a request or response body contains the text (searched in the background) |
 
-A filter that does not parse is underlined where it breaks, and the previous one stays active.
+The filter holds in the Connection View and in the Thread View. One that does not parse is
+underlined where it breaks, and the previous one stays active.
 
 ## Without the UI
 
@@ -464,8 +473,8 @@ again); `--bodies` adds bodies to `--json` lines. `record` writes the file as it
 app made before they connected (the app keeps its last 1,000). Status goes to stderr, data to
 stdout; a capture that fails (the app cannot be attached to, say) exits with 1. `doctor` checks
 adb, the config, the terminal and clipboard, the project's `rules.toml`, each device, and with
-`--package` that the app is installed, debuggable and capturing (with `--mode attach`, what
-attach mode needs); it changes nothing and exits with 1 when a check fails.
+`--package` that the app is installed, debuggable and capturing (with `--mode attach` or
+`--mode flutter`, what that mode needs); it changes nothing and exits with 1 when a check fails.
 
 Session files keep everything as captured (timings, threads, stacks, bodies, pins, and the
 device's log when the UI saves one), so `open` shows a session as it was. HAR files from browsers
@@ -691,7 +700,8 @@ field, and exactly what each action does with OkHttp and HttpURLConnection.
   restart the app (or use `--launch`) before trying again.
 - **WAITING "the agent was sent to ... but has not opened its socket":** the agent loads on the
   app's main thread, so a busy or stopped main thread (a long task, or a debugger waiting)
-  delays it; capture starts once it runs.
+  delays it; capture starts once it runs. **"the agent loaded with ..."** is the same for an app
+  that was started with it: on a slow device it can take several seconds.
 - **"attach mode needs the agent, and this build has none":** build it (see
   [Install](#install)), or give `--agent-dir`.
 - **WAITING "... is frozen by Android":** Android 11 and later freeze apps cached in the
