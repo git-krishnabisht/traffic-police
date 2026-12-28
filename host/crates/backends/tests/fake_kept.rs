@@ -405,7 +405,9 @@ async fn the_apps_next_process_is_captured_into_the_same_session() {
     next.request("GET", "http://api.example.com/second", 200);
     r.until("the second run's request", has(&["/first Complete", "/second Complete"])).await;
     let of = r.store.current_source().expect("a source");
-    assert_eq!((of.pid, of.ended.is_none(), r.store.sources().count()), (PID + 1, true, 2));
+    // (its Flutter code and its pages may have been read as well, before the first run was quit)
+    let runs = r.store.sources().filter(|s| s.part_of.is_none()).count();
+    assert_eq!((of.pid, of.ended.is_none(), runs), (PID + 1, true, 2));
     assert!(r.store.txn(1).start > r.store.txn(0).start);
     r.quit().await;
     app.done();
