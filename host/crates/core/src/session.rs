@@ -855,6 +855,12 @@ mod tests {
         log.source(2, &device, &hello(5151, 50), false, 0);
         request(&log, 2, 1, 1);
         request(&log, 1, 2, 5);
+        // the app's counters, which have what traffic-police moved over one of its sockets
+        let counters = |seq, ts, rx, tx| json!({ "t": "traffic", "seq": seq, "ts": ts, "rx": rx, "tx": tx });
+        log.frame(1, &json_frame(counters(9, 60, 7_000, 3_000)));
+        let own = json!({ "t": "own_traffic", "seq": 5, "ts": 70, "since": 65, "rx": 158, "tx": 106, "messages": 2 });
+        log.frame(2, &json_frame(own));
+        log.frame(1, &json_frame(counters(10, 90, 7_000 + 900 + 262, 3_000 + 210)));
         log.source_end(1, 100, "the app exited");
         // the recorder's own store, with a pin
         let mut live = SessionStore::new();
@@ -878,6 +884,7 @@ mod tests {
         assert_eq!(t.resp.as_ref().unwrap().status, 200);
         assert_eq!(&s.body_bytes(&t.resp_body)[..], b"{\"ok\":true}");
         assert!(s.markers().iter().any(|m| m.label == "recording paused"));
+        assert_eq!(s.traffic().app_total(), (900, 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -32,7 +32,7 @@ Legend: **[src]** = confirmed by reading source at the commits above. **[doc]** 
    - Fetch bodies with `ext.dart.io.getHttpProfileRequest {id}`. Bodies come back as JSON arrays of byte values, with no size cap.
 5. **Streams to subscribe.**
    - `Isolate`: new isolates, plus `ServiceExtensionAdded`.
-   - `Extension`: `HttpTimelineLoggingStateChange`.
+   - Not `Extension` (`HttpTimelineLoggingStateChange`): with a listener there, Flutter posts an event for each frame it draws (see "Shared state with DevTools").
    - The `Service`-stream event `DartDevelopmentServiceConnected` is sent to every direct client even without a subscription. When it arrives, the VM is about to disconnect you; reconnect to the DDS URI it carries.
 6. **Coverage.**
    - Captured: dart:io `HttpClient`. That covers package:http's default `IOClient`, dio's default adapter, `NetworkImage` and dart:io WebSocket handshakes.
@@ -237,7 +237,7 @@ The field lists come from `VM`, `@Isolate`, `@IsolateGroup` and `Isolate` in ser
 | Stream | Events | Why |
 |---|---|---|
 | `Isolate` | `IsolateStart`, `IsolateRunnable`, `IsolateExit`, `IsolateUpdate`, `IsolateReload`, `ServiceExtensionAdded` (field `extensionRPC`) [doc [service.md L1913–1921, L2598–2601][svcmd]] | Pick up new isolates (compute, hot restart). Enable logging when `ext.dart.io.httpEnableTimelineLogging` appears. Drop isolates on exit. |
-| `Extension` | kind `Extension` with `extensionKind` = `HttpTimelineLoggingStateChange`, data `{isolateId, enabled}`, posted only when the value changes [src [http.dart L1267–1278][http-dart]]. Also `SocketProfilingStateChange` [src [network_profiling.dart L264–272][np]]. | Notice someone else (another tool, or the app) turning logging off. |
+| `Extension` | kind `Extension` with `extensionKind` = `HttpTimelineLoggingStateChange`, data `{isolateId, enabled}`, posted only when the value changes [src [http.dart L1267–1278][http-dart]]. Also `SocketProfilingStateChange` [src [network_profiling.dart L264–272][np]]. | Would tell when someone else (another tool, or the app) turns logging off, but it is not worth its price: with a listener, Flutter posts its frames here. |
 | `Service` | You don't need to subscribe. The VM posts the DDS notice to each direct client and then disconnects it [src [vmservice.dart L228–249, L276–284][vmservice]]. | Reconnect through DDS. |
 
 The DDS notice, as built by the VM (literal from source; `kServiceStream = 'Service'`). **This event kind is not documented in service.md.**
@@ -606,7 +606,7 @@ Files: `packages/devtools_app/lib/src/screens/network/network_controller.dart` [
    - When DDS disconnects and no clients are left, the VM accepts direct connections again [src [vmservice.dart L340–351][vmservice]].
 4. **Shared state with DevTools.** If DevTools is open on the same app:
    - Its **Clear** button calls `clearHttpProfile` and wipes un-fetched entries. Keep your own copy and never clear unless the user asks.
-   - DevTools never turns logging off, but the app or another tool might. Watch `HttpTimelineLoggingStateChange`.
+   - DevTools never turns logging off, but the app or another tool might. Ask for the state now and then. Do not listen to the `Extension` stream for `HttpTimelineLoggingStateChange`: while anybody does, Flutter posts a `Flutter.Frame` event there for each frame it draws [src flutter `scheduler/binding.dart`, `_profileFramePostEvent`], 25 to 42 KB a second in an app with a spinner (measured 2026-12-29).
    - `clearHttpProfile` does not clear `from_package` entries.
 5. **IPv6.** `--ipv6` binds the service to `::1` [src [switches.cc L252–257][switches]].
    - `adb forward tcp:0 tcp:<port>` still works: adbd resolves a `tcp:<port>` target with `network_loopback_client`, which *"Try IPv4 first, use IPv6 as a fallback"* [src AOSP [socket_spec.cpp L197–205][adb-spec], [sysdeps/posix/network.cpp L84–91][adb-net]].
@@ -640,7 +640,7 @@ Files: `packages/devtools_app/lib/src/screens/network/network_controller.dart` [
 | `events[]` | `Mark` (map the phase-end names). |
 | `response.endTime` and no error | Fetch the body (lazily, or eagerly under a size threshold), then `Body` (offset 0) + `BodyEnd{complete}` + `Completed`. |
 | `request.error` / `response.error` | `Failed` with the text (or `BodyEnd{error}`). |
-| `Extension` `HttpTimelineLoggingStateChange enabled=false` | `Diagnostic` warning ("capture paused by another tool"). |
+| `httpEnableTimelineLogging`, asked without `enabled`, says `false` | `Diagnostic` warning ("capture paused by another tool"). |
 | `DartDevelopmentServiceConnected` / 302 | `Marker` ("reconnected via DDS"); no data loss as long as the polling cursor is kept. |
 
 ---

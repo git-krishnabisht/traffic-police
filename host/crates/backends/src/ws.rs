@@ -9,6 +9,7 @@ use base64::Engine;
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 
 /// The most one message may hold. A body fetched from the VM service arrives as a JSON array of
 /// byte values in one message, about four bytes of JSON per byte of body.
@@ -34,6 +35,24 @@ pub struct WebSocket {
     /// A text message being joined from fragments.
     partial: Vec<u8>,
     mask_state: u64,
+    moved: Option<Moved>,
+}
+
+/// What went over a connection since that was last asked ([`WebSocket::take_moved`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moved {
+    /// When the first of it went (or of the message that the first of it belongs to).
+    pub since: Instant,
+    pub sent: u64,
+    pub received: u64,
+    /// In how many messages (one that is still coming is not counted yet).
+    pub messages: u64,
+}
+
+impl Moved {
+    fn new(since: Instant) -> Moved {
+        Moved { since, sent: 0, received: 0, messages: 0 }
+    }
 }
 
 /// One frame.
@@ -61,6 +80,7 @@ fn next(state: &mut u64) -> u64 {
 /// ends in an error, except a redirect.
 pub async fn connect(mut stream: TcpStream, authority: &str, path: &str) -> io::Result<Connected> {
     let _ = stream.set_nodelay(true);
+    let since = Instant::now();
     let mut state = seed();
     let key_bytes: Vec<u8> = (0..2).flat_map(|_| next(&mut state).to_le_bytes()).collect();
     let key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
@@ -81,6 +101,9 @@ pub async fn connect(mut stream: TcpStream, authority: &str, path: &str) -> io::
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the connection closed during the handshake"));
         }
     };
+    // (the packets that open a connection, most of them acknowledged at once, are as many as those
+    // of six messages more, on Android 12)
+    let moved = Moved { since, sent: request.len() as u64, received: buf.len() as u64, messages: 8 };
     let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
     buf.advance(head_end);
     let mut lines = head.split("\r\n");
@@ -94,7 +117,10 @@ pub async fn connect(mut stream: TcpStream, authority: &str, path: &str) -> io::
             .map(|(_, v)| v.trim().to_string())
     };
     match status {
-        101 => Ok(Connected::Open(WebSocket { stream, buf, partial: Vec::new(), mask_state: state })),
+        101 => {
+            let (partial, mask_state, moved) = (Vec::new(), state, Some(moved));
+            Ok(Connected::Open(WebSocket { stream, buf, partial, mask_state, moved }))
+        }
         301 | 302 | 303 | 307 | 308 => match header("location") {
             Some(l) => Ok(Connected::Redirect(l)),
             None => Err(io::Error::other(format!("{status_line} without a Location"))),
@@ -129,28 +155,21 @@ pub fn encode(opcode: u8, payload: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
     out
 }
 
+/// The length of the payload of the frame at the front of `buf`, and where it begins (or its mask,
+/// if it has one), once that is here.
+fn size(buf: &[u8]) -> Option<(u64, usize)> {
+    let ([_, b1], rest) = buf.split_first_chunk()?;
+    Some(match b1 & 0x7f {
+        126 => (u16::from_be_bytes(*rest.first_chunk()?) as u64, 4),
+        127 => (u64::from_be_bytes(*rest.first_chunk()?), 10),
+        n => (n as u64, 2),
+    })
+}
+
 /// One frame from the front of `buf`, when it holds a whole one (masked frames unmasked).
 pub fn decode(buf: &mut BytesMut) -> io::Result<Option<Frame>> {
-    if buf.len() < 2 {
-        return Ok(None);
-    }
-    let (b0, b1) = (buf[0], buf[1]);
-    let masked = b1 & 0x80 != 0;
-    let (len, mut at) = match b1 & 0x7f {
-        126 => {
-            if buf.len() < 4 {
-                return Ok(None);
-            }
-            (u16::from_be_bytes([buf[2], buf[3]]) as u64, 4)
-        }
-        127 => {
-            if buf.len() < 10 {
-                return Ok(None);
-            }
-            (u64::from_be_bytes(buf[2..10].try_into().expect("8 bytes")), 10)
-        }
-        n => (n as u64, 2),
-    };
+    let Some((len, mut at)) = size(buf) else { return Ok(None) };
+    let (b0, masked) = (buf[0], buf[1] & 0x80 != 0);
     if len > MAX_MESSAGE as u64 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("a {len}-byte WebSocket frame")));
     }
@@ -185,7 +204,36 @@ impl WebSocket {
 
     async fn send(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
         let mask = (next(&mut self.mask_state) as u32).to_le_bytes();
-        self.stream.write_all(&encode(opcode, payload, Some(mask))).await
+        let frame = encode(opcode, payload, Some(mask));
+        let moved = self.moved();
+        moved.sent += frame.len() as u64;
+        moved.messages += 1;
+        self.stream.write_all(&frame).await
+    }
+
+    fn moved(&mut self) -> &mut Moved {
+        self.moved.get_or_insert_with(|| Moved::new(Instant::now()))
+    }
+
+    /// What was sent and received since the last call, once something came: the opening handshake
+    /// too, and what is here of a message that is not whole yet.
+    pub fn take_moved(&mut self) -> Option<Moved> {
+        // a message that came in one piece with the last one has no bytes left to count: it is said
+        // for its packet
+        let moved = self.moved.take_if(|m| m.received > 0 || (m.sent == 0 && m.messages > 0))?;
+        if !self.buf.is_empty() || !self.partial.is_empty() {
+            // the first of a message that is still coming went with the last one. (One that is here
+            // is over: what is sent next would seem to have begun with it)
+            let since = if self.has_next() { Instant::now() } else { moved.since };
+            self.moved = Some(Moved::new(since));
+        }
+        Some(moved)
+    }
+
+    /// Whether the whole next message is here.
+    fn has_next(&self) -> bool {
+        self.partial.is_empty()
+            && size(&self.buf).is_some_and(|(len, at)| len.saturating_add(at as u64) <= self.buf.len() as u64)
     }
 
     /// The next text message; `None` once the server closed. Cancel-safe: what has arrived stays
@@ -193,6 +241,7 @@ impl WebSocket {
     pub async fn recv_text(&mut self) -> io::Result<Option<String>> {
         loop {
             while let Some(f) = decode(&mut self.buf)? {
+                self.moved().messages += 1;
                 match f.opcode {
                     OP_TEXT | OP_BINARY | OP_CONTINUATION => {
                         if self.partial.len() + f.payload.len() > MAX_MESSAGE {
@@ -217,9 +266,11 @@ impl WebSocket {
                     }
                 }
             }
-            if self.stream.read_buf(&mut self.buf).await? == 0 {
+            let n = self.stream.read_buf(&mut self.buf).await?;
+            if n == 0 {
                 return Ok(None);
             }
+            self.moved().received += n as u64;
         }
     }
 
@@ -232,7 +283,71 @@ impl WebSocket {
 
 #[cfg(test)]
 mod tests {
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
     use super::*;
+
+    /// Every byte is counted once, and one of a message that is still coming as part of what
+    /// began when that did.
+    #[tokio::test]
+    async fn what_goes_over_a_connection_is_counted() {
+        const UP: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        // the server sends what it is given, and says how many bytes it got
+        let (say, mut said) = mpsc::unbounded_channel::<Vec<u8>>();
+        let got = tokio::spawn(async move {
+            let (mut got, mut buf) = (0, [0; 4096]);
+            loop {
+                tokio::select! {
+                    n = server.read(&mut buf) => match n.unwrap() { 0 => return got, n => got += n as u64 },
+                    bytes = said.recv() => if let Some(b) = bytes { server.write_all(&b).await.unwrap() },
+                }
+            }
+        });
+        say.send(UP.to_vec()).unwrap();
+        let Ok(Connected::Open(mut ws)) = connect(stream, "127.0.0.1:1", "/ws").await else { panic!("not open") };
+        let first = ws.take_moved().unwrap();
+        assert_eq!((first.received, first.messages), (UP.len() as u64, 8));
+        assert_eq!(ws.take_moved(), None);
+
+        // a call is counted with what comes back, though half of that is still to come
+        ws.send_text("a call").await.unwrap();
+        assert_eq!(ws.take_moved(), None);
+        let reply = encode(OP_TEXT, &[b'x'; 1000], None);
+        let (a, b) = reply.split_at(400);
+        say.send(a.to_vec()).unwrap();
+        let half = tokio::time::timeout(std::time::Duration::from_millis(200), ws.recv_text()).await;
+        assert!(half.is_err(), "it is not whole");
+        let (one, sent) = (ws.take_moved().unwrap(), encode(OP_TEXT, b"a call", Some([0; 4])).len() as u64);
+        assert_eq!((one.sent, one.received, one.messages), (sent, 400, 1));
+        say.send(b.to_vec()).unwrap();
+        assert_eq!(ws.recv_text().await.unwrap().unwrap().len(), 1000);
+        let two = ws.take_moved().unwrap();
+        assert_eq!((two.since, two.sent, two.received, two.messages), (one.since, 0, b.len() as u64, 1));
+        assert_eq!(ws.take_moved(), None);
+
+        // two that came in one piece are two messages, and what is sent after them is new
+        let small = encode(OP_TEXT, b"small", None);
+        say.send([&small[..], &small].concat()).unwrap();
+        for received in [2 * small.len() as u64, 0] {
+            assert_eq!(ws.recv_text().await.unwrap().as_deref(), Some("small"));
+            let m = ws.take_moved().unwrap();
+            assert_eq!((m.sent, m.received, m.messages), (0, received, 1));
+        }
+        assert_eq!(ws.take_moved(), None);
+        let now = Instant::now();
+        ws.send_text("a call").await.unwrap();
+        say.send(small).unwrap();
+        ws.recv_text().await.unwrap();
+        let three = ws.take_moved().unwrap();
+        assert!(three.since >= now);
+        assert_eq!((three.sent, three.messages), (sent, 2));
+        drop(ws);
+        assert_eq!(got.await.unwrap(), first.sent + one.sent + three.sent);
+    }
 
     #[test]
     fn frames_round_trip_masked_or_not_at_every_length_size() {

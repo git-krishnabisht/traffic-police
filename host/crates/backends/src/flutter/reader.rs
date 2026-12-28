@@ -28,6 +28,8 @@ use crate::made::{Made, Out, Process};
 
 /// How often each isolate's profile is read (DevTools reads it every 2 s).
 const POLL: Duration = Duration::from_secs(1);
+/// Every so many reads it is asked whether HTTP logging is still on.
+const LOOK: u32 = 5;
 const CALL: Duration = Duration::from_secs(5);
 /// After this long without a word, Android may have frozen the process.
 const QUIET: Duration = Duration::from_secs(3);
@@ -95,6 +97,10 @@ struct Isolate {
     ready: bool,
     /// Its profile was asked for and has not come.
     polling: bool,
+    /// How often it was asked for.
+    polls: u32,
+    /// Its logging was found turned off while requests were recorded, which was said.
+    turned_off: bool,
     /// The request whose bodies were asked for. One at a time: the app holds a body once more,
     /// as JSON, while it answers.
     fetching: Option<Ended>,
@@ -105,6 +111,8 @@ enum Asked {
     Version(String),
     /// Whether its logging was on before.
     Logging(String),
+    /// Whether it still is.
+    StillOn(String),
     Profile(String),
     Bodies(String),
 }
@@ -112,8 +120,8 @@ enum Asked {
 struct Connection<'a> {
     vm: &'a mut Vm,
     isolates: HashMap<String, Isolate>,
-    /// The calls whose replies matter, by number.
-    asked: HashMap<u64, Asked>,
+    /// The calls whose replies matter, by number, and when they were made.
+    asked: HashMap<u64, (Asked, Instant)>,
     frames: Vec<Frame>,
     opened: Instant,
     /// When something last came.
@@ -125,8 +133,9 @@ struct Connection<'a> {
 
 impl Connection<'_> {
     async fn ask(&mut self, method: &str, params: Value, what: Asked) -> Result<(), RpcError> {
+        let at = Instant::now();
         let n = self.vm.send(method, params).await?;
-        self.asked.insert(n, what);
+        self.asked.insert(n, (what, at));
         Ok(())
     }
 
@@ -141,6 +150,8 @@ impl Connection<'_> {
             number: isolate["number"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0),
             ready: false,
             polling: false,
+            polls: 0,
+            turned_off: false,
             fetching: None,
         };
         self.isolates.insert(id.to_string(), new);
@@ -224,6 +235,7 @@ impl Reader {
                 self.translator.finish(&Full::without_bodies(&e.entry), &mut c.frames);
             }
         }
+        self.own(&mut c, None);
         self.flush(&mut c).await;
         end
     }
@@ -233,9 +245,10 @@ impl Reader {
         let dart = info["version"].as_str().and_then(|v| v.split_whitespace().next());
         self.made.reads("dart:io", dart);
         self.translator.dart = dart.map(str::to_string);
-        for stream in ["Isolate", "Extension"] {
-            c.vm.send("streamListen", json!({ "streamId": stream })).await?;
-        }
+        // Not `Extension` too, which tells at once when logging is turned off: Flutter posts an event
+        // there for each frame that it draws, if someone listens. Until 2026-12-29 this did, and an
+        // app with nothing but a spinner sent 25 KB a second
+        c.vm.send("streamListen", json!({ "streamId": "Isolate" })).await?;
         for isolate in info["isolates"].as_array().map(Vec::as_slice).unwrap_or_default() {
             c.begin(isolate).await?;
         }
@@ -246,6 +259,12 @@ impl Reader {
                 m = c.vm.recv() => {
                     let m = m?;
                     c.heard = Instant::now();
+                    // before the next calls: a call and its reply are said as one
+                    let began = match &m {
+                        Message::Reply(n, _) => c.asked.get(n).map(|(_, at)| *at),
+                        Message::Event(_) => None,
+                    };
+                    self.own(c, began);
                     if std::mem::take(&mut c.frozen) {
                         self.live();
                     }
@@ -257,7 +276,11 @@ impl Reader {
                         return Ok(end);
                     }
                 }
-                _ = tick.tick() => self.tick(c).await?,
+                _ = tick.tick() => {
+                    // (a long reply that is still coming is said bit by bit)
+                    self.own(c, None);
+                    self.tick(c).await?;
+                }
                 cmd = commands.recv() => match cmd {
                     None | Some(BackendCommand::Shutdown) => {
                         if !commands.handed_over() {
@@ -281,6 +304,21 @@ impl Reader {
                 self.restore(c).await;
                 return Ok(End::Quit);
             }
+        }
+    }
+
+    /// What went over the connection itself, for a call that was made at `began`. It ends in a
+    /// socket of the app, so the counters that the capture samples have it as the app's: an app
+    /// that did nothing was drawn with a few hundred bytes a second, and each body that was
+    /// fetched as if the app had sent it.
+    fn own(&mut self, c: &mut Connection<'_>, began: Option<Instant>) {
+        if self.process.beside.is_none() || !self.made.is_up() {
+            return;
+        }
+        if let Some(mut moved) = c.vm.take_moved() {
+            // over a slow connection the app had sent it well before it was here
+            moved.since = began.map_or(moved.since, |at| at.min(moved.since));
+            c.frames.push(self.translator.own(&moved));
         }
     }
 
@@ -311,11 +349,17 @@ impl Reader {
     async fn poll(&mut self, c: &mut Connection<'_>, id: &str) -> Result<(), RpcError> {
         let Some(isolate) = c.isolates.get_mut(id).filter(|i| !i.polling) else { return Ok(()) };
         isolate.polling = true;
+        isolate.polls = isolate.polls.wrapping_add(1);
+        let look = self.recording && isolate.polls.is_multiple_of(LOOK);
         let mut params = json!({ "isolateId": id });
         if let Some(t) = self.cursors.get(id) {
             params["updatedSince"] = json!(t);
         }
-        c.ask(PROFILE, params, Asked::Profile(id.to_string())).await
+        c.ask(PROFILE, params, Asked::Profile(id.to_string())).await?;
+        if look {
+            c.ask(LOGGING, json!({ "isolateId": id }), Asked::StillOn(id.to_string())).await?;
+        }
+        Ok(())
     }
 
     /// Asks for the bodies of the isolate's next request that ended.
@@ -329,7 +373,7 @@ impl Reader {
 
     async fn reply(&mut self, c: &mut Connection<'_>, n: u64, reply: &Reply) -> Result<Option<End>, RpcError> {
         // replies that say nothing of interest (logging set, a stream listened to) are not awaited
-        let Some(asked) = c.asked.remove(&n) else { return Ok(None) };
+        let Some((asked, _)) = c.asked.remove(&n) else { return Ok(None) };
         match asked {
             Asked::Version(id) => {
                 let Ok(version) = reply.json() else {
@@ -362,6 +406,20 @@ impl Reader {
                 c.vm.send(LOGGING, json!({ "isolateId": id, "enabled": self.recording })).await?;
                 self.poll(c, &id).await?;
                 self.fetch(c, &id).await?;
+            }
+            Asked::StillOn(id) => {
+                let (Ok(state), Some(isolate)) = (reply.json(), c.isolates.get_mut(&id)) else { return Ok(None) };
+                let off = state["enabled"] == false;
+                // said once, until it was on again
+                if off && !isolate.turned_off && self.recording && self.made.is_up() {
+                    c.frames.push(self.translator.diag(
+                        self.translator.clock.now(),
+                        "warn",
+                        "flutter_logging_off",
+                        "another tool (or the app) turned dart:io's HTTP logging off: new requests are not recorded until it is on again",
+                    ));
+                }
+                isolate.turned_off = off;
             }
             Asked::Profile(id) => {
                 let Some(isolate) = c.isolates.get_mut(&id) else { return Ok(None) };
@@ -408,9 +466,8 @@ impl Reader {
         Ok(None)
     }
 
-    /// One `streamNotify`: a new isolate gets profiling, one that exits is dropped, DDS taking
-    /// over ends this connection (the next one goes through DDS), and logging turned off
-    /// elsewhere is said.
+    /// One `streamNotify`: a new isolate gets profiling, one that exits is dropped, and DDS taking
+    /// over ends this connection (the next one goes through DDS).
     async fn event(&mut self, c: &mut Connection<'_>, e: &Value) -> Result<Option<End>, RpcError> {
         let e = &e["params"]["event"];
         match e["kind"].as_str().unwrap_or_default() {
@@ -420,20 +477,6 @@ impl Reader {
             "DartDevelopmentServiceConnected" => {
                 let uri = e["uri"].as_str().unwrap_or_default();
                 return Ok(Some(End::Lost(format!("a Flutter tool's DDS took over the VM service ({uri})"))));
-            }
-            "Extension"
-                if e["extensionKind"] == "HttpTimelineLoggingStateChange"
-                    && self.recording
-                    && self.made.is_up()
-                    && e["extensionData"]["enabled"] == false =>
-            {
-                let at = self.translator.clock.now();
-                c.frames.push(self.translator.diag(
-                    at,
-                    "warn",
-                    "flutter_logging_off",
-                    "another tool (or the app) turned dart:io's HTTP logging off: new requests are not recorded until it is on again",
-                ));
             }
             _ => {}
         }

@@ -429,6 +429,55 @@ async fn a_request_that_two_sides_know_of_is_listed_once() {
     assert_eq!(store.txn(0).key.source, source(&store, "library").id);
 }
 
+/// Reading the Dart side goes over a socket of the app, so Android counts it for the app. The app
+/// did not do that: its graph stays empty while it does nothing, and a body that is fetched is
+/// not one that it sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_the_dart_side_is_not_drawn_as_the_apps_traffic() {
+    const OF_THE_APP: (u64, u64) = (1 << 20, 1 << 18);
+    let app = App::start().await;
+    // (as the library samples it: every 500 ms, and sent when it changed)
+    let sampler = {
+        let (java, state) = (app.java.clone(), app.dart.state.clone());
+        let (mut last, mut since) = (OF_THE_APP, java.traffic(None, OF_THE_APP.0, OF_THE_APP.1));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let (rx, tx) = state.lock().unwrap().counted;
+                let now = (OF_THE_APP.0 + rx, OF_THE_APP.1 + tx);
+                if now != last {
+                    java.traffic(Some(since), now.0, now.1);
+                    last = now;
+                }
+                since = java.now();
+            }
+        })
+    };
+    let counted = || app.dart.state.lock().unwrap().counted;
+    let mut h = Harness::start(&app.fake, target());
+    h.until("both", |s, _| parts(s).contains(&"flutter") && s.traffic().has_app_data()).await;
+    let (began, polls) = (counted(), app.dart.calls("ext.dart.io.getHttpProfile").len());
+    h.until("four more questions", |_, _| app.dart.calls("ext.dart.io.getHttpProfile").len() >= polls + 4).await;
+    assert!(counted().0 > began.0 + 4 * 200 && counted().1 > began.1 + 4 * 150, "{began:?} {:?}", counted());
+
+    // a body of 300,000 bytes, which comes as an array of numbers
+    serve_get_of(&app.dart, MAIN, "1");
+    app.dart.set(|st| {
+        let entry = st.full.values_mut().next().unwrap();
+        entry["responseBody"] = json!(vec![b'x'; 300_000]);
+    });
+    h.until("the request", |s, _| has(s, &["/v1/items"])).await;
+    let sent = counted().1;
+    assert!(sent > 1_200_000, "{sent}");
+    // (its last sample comes at most 500 ms later)
+    let end = Instant::now() + Duration::from_millis(1_500);
+    h.until("the samples", |_, _| Instant::now() > end).await;
+    sampler.abort();
+    let store = h.quit().await;
+    assert_eq!(store.txn(0).resp_body.total, 300_000);
+    assert_eq!(store.traffic().app_total(), (0, 0), "{:?} were counted", counted());
+}
+
 /// Neither is looked for when the settings say so, nor is an app without Flutter asked for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_what_may_be_read_is_looked_for() {

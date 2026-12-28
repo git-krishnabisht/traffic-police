@@ -698,6 +698,10 @@ impl SessionStore {
                 self.see(at);
                 self.traffic.add_app_sample(source, at, since, rx, tx);
             }
+            SessionEvent::OwnTraffic { source: _, at, since, rx, tx, messages } => {
+                self.see(at);
+                self.traffic.add_own(since, at, rx, tx, messages);
+            }
             SessionEvent::Dropped { source, at, events, bytes: _, txns } => {
                 self.see(at);
                 self.stats.dropped_events = self.stats.dropped_events.saturating_add(events);

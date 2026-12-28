@@ -247,6 +247,14 @@ impl Normalizer {
             DeviceMsg::Traffic(m) => {
                 out.push(SessionEvent::Traffic { source, at: m.ts, since: m.since, rx: m.rx, tx: m.tx })
             }
+            DeviceMsg::OwnTraffic(m) => out.push(SessionEvent::OwnTraffic {
+                source,
+                at: m.ts,
+                since: m.since,
+                rx: m.rx,
+                tx: m.tx,
+                messages: m.messages,
+            }),
             DeviceMsg::Diag(m) => out.push(SessionEvent::Diagnostic {
                 source,
                 at: m.ts,

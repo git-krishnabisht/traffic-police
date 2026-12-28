@@ -43,12 +43,23 @@ pub struct VmState {
     pub paused: HashSet<&'static str>,
     /// Bodies are asked for and do not come.
     pub keep_bodies: bool,
+    /// What Android counts for the app of all this: received, and sent.
+    pub counted: (u64, u64),
 }
 
 impl VmState {
     /// The wall clock now, in µs.
     fn now(&self) -> i64 {
         (1_790_000_000 + self.clock_set) * 1_000_000 + self.started.elapsed().as_micros() as i64
+    }
+
+    /// Packets of 64 KB that the app received or sent, their headers, and an empty one for each
+    /// that says it arrived.
+    fn count(&mut self, received: usize, sent: usize) {
+        let headers = |bytes: usize| bytes.div_ceil(65_484) as u64 * 52;
+        let both = headers(received) + headers(sent);
+        self.counted.0 += received as u64 + both;
+        self.counted.1 += sent as u64 + both;
     }
 
     fn waits(&self, req: &Value) -> bool {
@@ -83,6 +94,7 @@ impl FakeVm {
             isolates: vec![(MAIN, "main")],
             paused: HashSet::new(),
             keep_bodies: false,
+            counted: (0, 0),
         }));
         let (stop, stop_rx) = watch::channel(false);
         let (changed, changed_rx) = watch::channel(0);
@@ -140,9 +152,11 @@ async fn serve(
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break i + 4;
         }
-        if s.read_buf(&mut buf).await? == 0 {
+        let n = s.read_buf(&mut buf).await?;
+        if n == 0 {
             return Ok(());
         }
+        state.lock().unwrap().count(n, 0);
     };
     let head = String::from_utf8_lossy(&buf[..end]).into_owned();
     let _ = buf.split_to(end);
@@ -159,8 +173,9 @@ async fn serve(
     if !head.starts_with(&format!("GET /{token}/ws HTTP/1.1")) || !host_ok {
         return s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
     }
-    s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n")
-        .await?;
+    let up = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n";
+    state.lock().unwrap().count(0, up.len());
+    s.write_all(up).await?;
     let mut asked: Vec<Value> = Vec::new();
     loop {
         while let Some(f) = ws::decode(&mut buf)? {
@@ -187,11 +202,15 @@ async fn serve(
             let (a, b) = text.split_at(text.len() / 2);
             let mut first = ws::encode(ws::OP_TEXT, a.as_bytes(), None);
             first[0] &= 0x7f; // not the last fragment
+            first.extend(ws::encode(ws::OP_CONTINUATION, b.as_bytes(), None));
+            state.lock().unwrap().count(0, first.len());
             s.write_all(&first).await?;
-            s.write_all(&ws::encode(ws::OP_CONTINUATION, b.as_bytes(), None)).await?;
         }
         tokio::select! {
-            n = s.read_buf(&mut buf) => if n? == 0 { return Ok(()) },
+            n = s.read_buf(&mut buf) => match n? {
+                0 => return Ok(()),
+                n => state.lock().unwrap().count(n, 0),
+            },
             _ = changed.changed() => {}
             _ = stop.changed() => return Ok(()),
         }

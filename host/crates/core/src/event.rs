@@ -99,6 +99,16 @@ pub enum SessionEvent {
         rx: u64,
         tx: u64,
     },
+    /// Bytes of traffic-police itself that the app's samples ([`SessionEvent::Traffic`]) have too,
+    /// in so many messages.
+    OwnTraffic {
+        source: SourceId,
+        at: Ts,
+        since: Ts,
+        rx: u64,
+        tx: u64,
+        messages: u64,
+    },
     Dropped {
         source: SourceId,
         at: Ts,
@@ -166,6 +176,10 @@ impl SessionEvent {
             SessionEvent::Traffic { at, since, .. } => {
                 m(at);
                 since.iter_mut().for_each(m);
+            }
+            SessionEvent::OwnTraffic { at, since, .. } => {
+                m(at);
+                m(since);
             }
             SessionEvent::Logs(lines) => lines.iter_mut().for_each(|l| m(&mut l.ts)),
             SessionEvent::Clock { ts: at, .. }

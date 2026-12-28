@@ -1331,7 +1331,8 @@ impl FakeRuntime {
         *self.inner.clock.lock().unwrap() = (d.clocks.up as u64 * 10_000_000, d.clocks.since);
     }
 
-    fn now(&self) -> u64 {
+    /// The device's boot clock.
+    pub fn now(&self) -> u64 {
         let (up, since) = *self.inner.clock.lock().unwrap();
         up + since.elapsed().as_nanos() as u64
     }
@@ -1350,6 +1351,14 @@ impl FakeRuntime {
             "captured": 0, "state": "none"}));
         self.push(json!({"t": "done", "ts": ts + 2_000_000, "txn": txn}));
         txn
+    }
+
+    /// A sample of the app's counters: what it has received and sent. Gives its time, for the
+    /// next one's `since`.
+    pub fn traffic(&self, since: Option<u64>, rx: u64, tx: u64) -> u64 {
+        let ts = self.now();
+        self.push(json!({"t": "traffic", "ts": ts, "since": since, "rx": rx, "tx": tx}));
+        ts
     }
 
     fn push(&self, mut event: Value) {

@@ -384,6 +384,14 @@ A gRPC call (grpc-java, Phase 5) is one transaction:
 
 Cumulative `TrafficStats.getUidRxBytes/getUidTxBytes(Process.myUid())` for the app's uid (all sockets of the app, TCP and UDP, every interface; not only captured HTTP). Sampled every 500 ms and sent only when a value changed. `since` is the time of the previous sampling tick: because unchanged samples are not sent, the change since the previous `traffic` event happened within `(since, ts]`, not across the whole quiet gap. The host derives rates from these deltas; this is the default graph source (Android Studio plots the same counters). Absent when the platform reports the counters as unsupported.
 
+#### `own_traffic` — what of that is traffic-police's (host-made)
+
+```jsonc
+{ "t": "own_traffic", "seq": 12, "ts": 5824000004000, "since": 5824000000000, "rx": 158, "tx": 106, "messages": 2 }
+```
+
+An app's Dart code is read over a socket of the app (ARCHITECTURE.md §5.16), so its counters have that too. Between `since` and `ts` the app received `rx` and sent `tx` bytes of it, in `messages` messages both ways. Unlike `traffic` it is not cumulative, and it is without the headers of the packets, which the counters have (262 and 210 bytes for this one). The host takes it out of the samples before it draws them (ARCHITECTURE.md §5.6). `messages` is there for these headers: the opening of the connection counts as eight, and one that came in the same packet as the one before is said with no bytes. It comes from a source with a `part_of` (§7.2), and tells about the counters of that one.
+
 #### `diag` — runtime diagnostics
 
 ```jsonc

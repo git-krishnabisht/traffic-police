@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
-use crate::ws::{self, Connected, WebSocket};
+use crate::ws::{self, Connected, Moved, WebSocket};
 
 /// Why a call did not return a result.
 #[derive(Debug)]
@@ -191,6 +191,11 @@ impl Vm {
                 Ok(Ok(m)) => self.queue.push_back(m),
             }
         }
+    }
+
+    /// What went over the connection since the last call ([`WebSocket::take_moved`]).
+    pub fn take_moved(&mut self) -> Option<Moved> {
+        self.ws.take_moved()
     }
 
     pub async fn close(mut self) {

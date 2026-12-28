@@ -38,6 +38,8 @@ pub enum DeviceMsg {
     Ws(Ws),
     Dropped(Dropped),
     Traffic(Traffic),
+    /// What the app's counters have of traffic-police's own bytes (host-made).
+    OwnTraffic(OwnTraffic),
     Diag(Diag),
     RulesAck(RulesAck),
     ConfigAck(ConfigAck),
@@ -64,6 +66,7 @@ impl DeviceMsg {
             DeviceMsg::Ws(m) => m.ts,
             DeviceMsg::Dropped(m) => m.ts,
             DeviceMsg::Traffic(m) => m.ts,
+            DeviceMsg::OwnTraffic(m) => m.ts,
             DeviceMsg::Diag(m) => m.ts,
             _ => return None,
         })
@@ -84,6 +87,7 @@ impl DeviceMsg {
             DeviceMsg::Ws(m) => m.seq,
             DeviceMsg::Dropped(m) => m.seq,
             DeviceMsg::Traffic(m) => m.seq,
+            DeviceMsg::OwnTraffic(m) => m.seq,
             DeviceMsg::Diag(m) => m.seq,
             _ => return None,
         })
@@ -611,6 +615,24 @@ pub struct Traffic {
     pub since: Option<u64>,
 }
 
+/// Bytes that went between traffic-police and a socket of the app while it read the app: the
+/// app's counters ([`Traffic`]) have them too, with the headers of their packets. Unlike there
+/// they are not cumulative.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnTraffic {
+    pub seq: u64,
+    pub ts: u64,
+    /// They went between then and `ts`.
+    pub since: u64,
+    /// What the app received of them.
+    pub rx: u64,
+    /// What the app sent of them.
+    pub tx: u64,
+    /// In how many messages, both ways.
+    #[serde(default)]
+    pub messages: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Diag {
     pub seq: u64,
@@ -835,6 +857,7 @@ pub fn parse_device(json: &[u8]) -> serde_json::Result<DeviceMsg> {
         DeviceMsg::Pong(p) => p.clock.ts,
         DeviceMsg::Req(r) => r.marks.iter().map(|(_, t)| *t).fold(r.ts, u64::max),
         DeviceMsg::Traffic(t) => t.ts.max(t.since.unwrap_or(0)),
+        DeviceMsg::OwnTraffic(t) => t.ts.max(t.since),
         other => other.ts().unwrap_or(0),
     };
     if ts > MAX_DEVICE_TS {

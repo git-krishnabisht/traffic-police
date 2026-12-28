@@ -122,6 +122,34 @@ async fn reads_requests_with_their_bodies_and_follows_pause_and_exit() {
     assert!(fake.forwards().is_empty(), "none is made: {:?}", fake.forwards());
 }
 
+/// Another tool turns HTTP logging off: that is said, once. The app is asked now and then whether it
+/// is on. The stream that would tell is not listened to: Flutter posts an event there for each frame
+/// that it draws, so an app with a spinner sent 25 KB a second to nobody but us (until 2026-12-29).
+#[tokio::test(flavor = "multi_thread")]
+async fn logging_that_is_turned_off_is_noticed_without_an_event_for_each_frame() {
+    let fake = FakeAdb::start().await;
+    let vm = FakeVm::start(TOKEN).await;
+    the_app(&fake, &vm);
+    let mut h = Harness::start(&fake, target());
+    h.until("the app is live", |_, st| live(st)).await;
+    let is_on = |vm: &FakeVm| vm.state.lock().unwrap().logging.get(MAIN).copied();
+    vm.until_called("to log requests", |vm| is_on(vm) == Some(true)).await;
+
+    vm.state.lock().unwrap().logging.insert(MAIN.into(), false);
+    let said = |s: &SessionStore| s.diagnostics().iter().filter(|d| d.code == "flutter_logging_off").count();
+    h.until("it is said", |s, _| said(s) > 0).await;
+    let asked = |vm: &FakeVm| {
+        let calls = vm.calls("ext.dart.io.httpEnableTimelineLogging");
+        calls.iter().filter(|p| p.get("enabled").is_none()).count()
+    };
+    let before = asked(&vm);
+    vm.until_called("whether it is on now", |vm| asked(vm) > before).await;
+    assert_eq!((is_on(&vm), said(&h.store)), (Some(false), 1), "said once, and left to whoever turned it off");
+    let streams: Vec<_> = vm.calls("streamListen").iter().map(|p| p["streamId"].clone()).collect();
+    assert_eq!(streams, ["Isolate"]);
+    assert_eq!(said(&h.quit().await), 1);
+}
+
 /// The app exits and is opened again, as the UI follows it: its new process has another VM
 /// service, and what was read before stays. The first one was picked by its pid; the next one may
 /// have the same (the device was started again).

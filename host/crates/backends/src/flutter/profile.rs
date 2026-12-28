@@ -9,17 +9,23 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::time::Duration;
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use traffic_police_proto::BodyDir;
 use traffic_police_proto::frame::Frame;
 use traffic_police_proto::msg::{
-    self, Addr, CaptureConfig, ClientInfo, Conn, DeviceMsg, ErrorInfo, Headers, ReqBodyInfo, ThreadInfo,
+    self, Addr, CaptureConfig, ClientInfo, Conn, DeviceMsg, ErrorInfo, Headers, OwnTraffic, ReqBodyInfo, ThreadInfo,
 };
 
 use crate::clock::Timeline;
 use crate::made::Writer;
+use crate::ws::Moved;
+
+/// How long an exchange with the app is taken to have been under way at most: an isolate that was
+/// paused in a debugger answers after minutes, and its bytes did not go all that time.
+const LONGEST: Duration = Duration::from_secs(10);
 
 /// What one entry has sent so far.
 #[derive(Debug, Default)]
@@ -264,6 +270,15 @@ impl Translator {
     /// A diagnostic, as the runtime would send it.
     pub fn diag(&mut self, ts: u64, level: &str, code: &str, message: &str) -> Frame {
         self.w.diag(ts, level, code, message)
+    }
+
+    /// What went over the connection to the app until now: its counters have it too.
+    pub fn own(&mut self, moved: &Moved) -> Frame {
+        let (seq, ts) = (self.w.next_seq(), self.clock.now());
+        let took = moved.since.elapsed().min(LONGEST);
+        let since = ts.saturating_sub(took.as_nanos() as u64);
+        let (rx, tx, messages) = (moved.sent, moved.received, moved.messages);
+        self.w.json(DeviceMsg::OwnTraffic(OwnTraffic { seq, ts, since, rx, tx, messages }))
     }
 
     fn conn(&mut self, info: &Value) -> Option<Conn> {
