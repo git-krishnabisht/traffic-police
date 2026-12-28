@@ -1408,14 +1408,10 @@ impl FakeRuntime {
         self.inner.acks.lock().unwrap().push(ack.clone());
         let mine = self.inner.protocol.load(Ordering::Relaxed);
         if ack["protocol"] != json!(mine) {
-            let _ = send(
-                &mut s,
-                &json!({"t": "bye", "reason": "protocol_mismatch",
-                    "message": format!("host speaks protocol {}; this runtime supports {mine}", ack["protocol"]),
-                    "supported": [mine]}),
-            )
-            .await;
-            return;
+            let bye = json!({"t": "bye", "reason": "protocol_mismatch",
+                "message": format!("host speaks protocol {}; this runtime supports {mine}", ack["protocol"]),
+                "supported": [mine]});
+            return say_bye(s, &bye).await;
         }
         let ack_id = ack["id"].as_u64().unwrap_or(0);
         if send(&mut s, &json!({"t": "rules_ack", "id": ack_id, "active": 0})).await.is_err() {
@@ -1443,8 +1439,7 @@ impl FakeRuntime {
                 _ = hung_up.changed() => return,
                 _ = replaced.changed() => {
                     let bye = json!({"t": "bye", "reason": "replaced", "message": "another host connected"});
-                    let _ = send(&mut s, &bye).await;
-                    return;
+                    return say_bye(s, &bye).await;
                 }
                 _ = alive.changed() => {
                     if !*alive.borrow() {
@@ -1490,6 +1485,18 @@ async fn send(s: &mut TcpStream, msg: &Value) -> std::io::Result<()> {
     let mut out = BytesMut::new();
     traffic_police_proto::frame::encode_json(msg.to_string().as_bytes(), &mut out).expect("a small message");
     s.write_all(&out).await
+}
+
+/// Says goodbye and closes. What the host sent meanwhile is read first: TCP answers a close over
+/// unread data with a reset, and Windows then drops what had arrived, the goodbye too. (An app's
+/// own socket is not a TCP one, and loses nothing.)
+async fn say_bye(mut s: TcpStream, bye: &Value) {
+    if send(&mut s, bye).await.is_err() || s.shutdown().await.is_err() {
+        return;
+    }
+    let mut rest = [0u8; 1024];
+    let read = async { while s.read(&mut rest).await.is_ok_and(|n| n > 0) {} };
+    let _ = tokio::time::timeout(Duration::from_secs(2), read).await;
 }
 
 /// The next JSON message from the host, or `None` at the end of the connection.

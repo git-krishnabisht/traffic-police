@@ -54,14 +54,15 @@ impl Session {
     async fn until(&mut self, what: &str, done: impl Fn(&Session) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done(self) {
-            let batch = tokio::time::timeout_at(deadline, self.events.recv())
-                .await
-                .unwrap_or_else(|_| {
-                    panic!("timed out waiting for {what}; status {:?}; {:?}", *self.status.borrow(), self.paths())
-                })
-                .expect("the session runs");
-            for e in batch {
-                self.store.apply(e);
+            tokio::select! {
+                batch = self.events.recv() => {
+                    batch.expect("the session runs").into_iter().for_each(|e| self.store.apply(e));
+                }
+                // (the header can change after the last event)
+                Ok(()) = self.status.changed() => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    panic!("timed out waiting for {what}; status {:?}; {:?}", *self.status.borrow(), self.paths());
+                }
             }
         }
     }
