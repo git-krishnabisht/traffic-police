@@ -14,6 +14,7 @@ pub mod graph;
 pub mod images;
 pub mod input;
 pub mod logdawg;
+pub mod messages;
 pub mod palette;
 pub mod picker;
 pub mod ruleform;

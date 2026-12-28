@@ -1697,8 +1697,11 @@ fn a_websocket_lists_its_messages_and_enter_opens_one() {
     assert!(text.contains("closed · 2 sent (60 B)") && text.contains("6 received (374 B)"), "{text}");
     assert!(!text.contains("Response size"), "{text}");
 
+    // at the newest message; the handshake is above them
     let text = press(&mut app, MEDIUM, "<Right>");
     assert_eq!(app.detail.tab, Tab::Response);
+    assert!(text.contains("1000 bye") && text.contains(" 8/8 "), "{text}");
+    let text = press(&mut app, MEDIUM, "g");
     assert!(text.contains("101 Switching Protocols"), "{text}");
     assert!(text.contains("Messages (8 · 2 sent, 6 received"), "{text}");
     let doc = traffic_police_tui::detail::build_doc(&mut app);
@@ -3395,6 +3398,351 @@ fn the_body_box_says_why_a_body_is_not_there() {
         assert!(text.contains(want), "{path}: {text}");
         press(&mut app, LARGE, "<Esc>");
     }
+}
+
+/// A WebSocket's messages are in the body box, the newest in view as the log's newest line is:
+/// while the cursor is on it. (Until 0.5.3 the box of an open one was "waiting for the body…".)
+#[test]
+fn the_body_box_lists_a_websockets_messages_and_follows_new_ones() {
+    use traffic_police_tui::explorer::BodyTab;
+    let message = |i: u64| {
+        serde_json::json!({ "t": "ws", "ts": NS_PER_SEC + (100 + i) * NS_PER_MS, "txn": 1, "op": "text",
+            "dir": if i.is_multiple_of(2) { "out" } else { "in" }, "size": 11, "text": format!("message {i:03}") })
+    };
+    let open = |follow: bool| {
+        let mut app = empty_app();
+        app.prefs.follow = follow;
+        let source = feed(&mut app, "library", None, socket(1, "https://live.example.com/ws", "okhttp", 101));
+        let text = press(&mut app, LARGE, "<Enter>");
+        assert!(text.contains(" Messages ") && text.contains(" Request body "), "{text}");
+        assert!(text.contains("no messages yet") && !text.contains("waiting for the body"), "{text}");
+        feed_more(&mut app, source, (1..=40).map(message).collect());
+        (app, source)
+    };
+    // what the box shows: the detail pane has the Overview below it
+    let shows = |app: &mut App, i: u64| press(app, LARGE, "").contains(&format!("message {i:03}"));
+
+    let (mut app, source) = open(true);
+    let text = press(&mut app, LARGE, "");
+    assert!(text.contains("20 sent, 20 received · 40/40"), "{text}");
+    assert!(text.contains("message 040") && !text.contains("message 001"), "{text}");
+    feed_more(&mut app, source, vec![message(41)]);
+    assert!(shows(&mut app, 41), "the newest is followed");
+    // off the newest, the cursor and the view stay
+    let text = press(&mut app, LARGE, "<S-Tab>k");
+    assert_eq!(app.focus, Focus::Preview);
+    assert!(text.contains("G follow   Enter open"), "{text}");
+    feed_more(&mut app, source, (42..=60).map(message).collect());
+    assert!(shows(&mut app, 40) && !shows(&mut app, 60), "held on message 40");
+    assert_eq!(app.explorer.cursor, 39);
+    // Enter opens it, G goes to the newest and follows again
+    let text = press(&mut app, LARGE, "<Enter>");
+    assert_eq!(app.overlay, Overlay::Decoded, "{text}");
+    assert!(text.contains("message 40 · sent text · 11 B"), "{text}");
+    press(&mut app, LARGE, "<Esc>G");
+    feed_more(&mut app, source, vec![message(61)]);
+    assert!(shows(&mut app, 61), "G follows");
+    // a click stays on its message, also on the newest; the wheel goes on at the end
+    let r = app.hits.rect_of(Target::ExplorerLine(60)).expect("the newest on screen");
+    click(&mut app, r.x + 3, r.y);
+    feed_more(&mut app, source, vec![message(62)]);
+    assert!(!shows(&mut app, 62) && app.explorer.cursor == 60, "{}", app.explorer.cursor);
+    wheel(&mut app, r.x + 3, r.y, true);
+    wheel(&mut app, r.x + 3, r.y, true);
+    feed_more(&mut app, source, vec![message(63)]);
+    assert!(shows(&mut app, 63), "the wheel at the end follows");
+    wheel(&mut app, r.x + 3, r.y, false);
+    feed_more(&mut app, source, vec![message(64)]);
+    assert!(!shows(&mut app, 64), "the wheel up stays");
+    // the other tab is the request's body, as for any request
+    let text = press(&mut app, LARGE, "l");
+    assert_eq!(app.explorer.tab, BodyTab::Request);
+    assert!(text.contains("no request body") && !text.contains("message 064"), "{text}");
+    let text = press(&mut app, LARGE, "h");
+    assert!(text.contains("message 064"), "back on the messages, at the newest\n{text}");
+
+    // `[ui] follow = false`: from the first one on
+    let (mut app, source) = open(false);
+    assert!(shows(&mut app, 1) && !shows(&mut app, 40));
+    press(&mut app, LARGE, "<S-Tab>G");
+    feed_more(&mut app, source, (41..=60).map(message).collect());
+    assert!(shows(&mut app, 40) && !shows(&mut app, 60));
+}
+
+/// A WebSocket's Response tab goes on to new messages by itself, as the list of requests does to new
+/// requests. (Until 0.5.3 they came below the ones on the screen, and each `j` or `G` showed those
+/// that had come.)
+#[test]
+fn the_response_tab_goes_on_to_a_websockets_new_messages() {
+    use traffic_police_tui::app::Tab;
+    let message = |i: u64| {
+        serde_json::json!({ "t": "ws", "ts": NS_PER_SEC + (100 + i) * NS_PER_MS, "txn": 1, "op": "text",
+            "dir": if i.is_multiple_of(2) { "out" } else { "in" }, "size": 11, "text": format!("message {i:03}") })
+    };
+    let open = |follow: bool| {
+        let mut app = empty_app();
+        (app.prefs.follow, app.prefs.body_box) = (follow, false);
+        let source = feed(&mut app, "library", None, socket(1, "https://live.example.com/ws", "okhttp", 101));
+        let text = press(&mut app, MEDIUM, "<Enter><Right>");
+        assert_eq!(app.detail.tab, Tab::Response);
+        assert!(text.contains("101 ") && text.contains("no messages yet"), "from its start\n{text}");
+        feed_more(&mut app, source, (1..=40).map(message).collect());
+        (app, source)
+    };
+    let shows = |app: &mut App, i: u64| press(app, MEDIUM, "").contains(&format!("message {i:03}"));
+
+    let (mut app, source) = open(true);
+    let text = press(&mut app, MEDIUM, "");
+    assert!(text.contains("message 040") && !text.contains("message 001") && text.contains(" 40/40 "), "{text}");
+    feed_more(&mut app, source, vec![message(41)]);
+    assert!(shows(&mut app, 41), "the newest is followed");
+    // `j` on the newest goes on, also when others came since it was drawn
+    feed_more(&mut app, source, (42..=60).map(message).collect());
+    let text = press(&mut app, MEDIUM, "j");
+    assert!(text.contains("message 060") && text.contains("G follow   Enter open   p pretty"), "{text}");
+    // off the newest, the cursor and the view stay
+    press(&mut app, MEDIUM, "k");
+    feed_more(&mut app, source, (61..=90).map(message).collect());
+    assert!(shows(&mut app, 59) && !shows(&mut app, 90), "held on message 59");
+    // Enter opens it, G goes to the newest and follows again
+    let text = press(&mut app, MEDIUM, "<Enter>");
+    assert!(text.contains("message 59 · received text · 11 B"), "{text}");
+    press(&mut app, MEDIUM, "<Esc>G");
+    feed_more(&mut app, source, vec![message(91)]);
+    assert!(shows(&mut app, 91), "G follows");
+
+    // a click stays on its message, also on the newest; the wheel goes on at the end
+    let doc = traffic_police_tui::detail::build_doc(&mut app);
+    let r = app.hits.rect_of(Target::DetailLine(doc.len() - 1)).expect("the newest on screen");
+    click(&mut app, r.x + 3, r.y);
+    feed_more(&mut app, source, (92..=99).map(message).collect());
+    assert!(shows(&mut app, 91) && !shows(&mut app, 99), "the click holds");
+    for _ in 0..4 {
+        wheel(&mut app, r.x + 3, r.y, true);
+    }
+    feed_more(&mut app, source, vec![message(100)]);
+    assert!(shows(&mut app, 100), "the wheel at the end follows");
+    wheel(&mut app, r.x + 3, r.y, false);
+    feed_more(&mut app, source, vec![message(101)]);
+    assert!(!shows(&mut app, 101), "the wheel up stays");
+    // so does a search, on what it found
+    press(&mut app, MEDIUM, "G/message 080<Enter>");
+    feed_more(&mut app, source, vec![message(102)]);
+    assert!(shows(&mut app, 80) && !shows(&mut app, 102));
+    // back from another tab, it is at the newest again
+    let text = press(&mut app, MEDIUM, "<Left><Right>");
+    feed_more(&mut app, source, vec![message(103)]);
+    assert!(shows(&mut app, 103), "{text}");
+
+    // `[ui] follow = false`: the tab stays at its start
+    let (mut app, source) = open(false);
+    assert!(shows(&mut app, 1) && !shows(&mut app, 40));
+    press(&mut app, MEDIUM, "G");
+    feed_more(&mut app, source, (41..=60).map(message).collect());
+    assert!(shows(&mut app, 40) && !shows(&mut app, 60));
+}
+
+/// `p` shows a WebSocket's messages in pretty format, in the list as in the popup of one: JSON
+/// indented, also when Socket.IO's `42/chat,` stands before it.
+#[test]
+fn a_websockets_messages_show_in_pretty_format() {
+    let message = |i: u64, text: String| {
+        serde_json::json!({ "t": "ws", "ts": NS_PER_SEC + (100 + i) * NS_PER_MS, "txn": 1, "op": "text",
+            "dir": "in", "size": text.len(), "text": text })
+    };
+    let event = |i: u64| format!(r#"42/chat,["SAY",{{"to":"room {i}","words":["a","b"]}}]"#);
+    let mut app = empty_app();
+    app.prefs.body_box = false;
+    let source = feed(&mut app, "library", None, socket(1, "https://live.example.com/ws", "okhttp", 101));
+    feed_more(&mut app, source, vec![message(1, event(1)), message(2, "3".into()), message(3, event(3))]);
+    // where a text is on the screen: its row
+    let row = |text: &str, what: &str| {
+        text.lines().position(|l| l.contains(what)).unwrap_or_else(|| panic!("no {what:?} in\n{text}"))
+    };
+
+    // one row each, until `p`
+    let text = press(&mut app, LARGE, "<Enter><Right>");
+    assert!(text.contains(r#"42/chat,["SAY",{"to":"room 3""#) && !text.contains(r#""to": "room 3""#), "{text}");
+    let text = press(&mut app, LARGE, "p");
+    assert!(text.contains("messages in pretty format") && text.contains("p one row each"), "{text}");
+    let last = row(&text, r#""to": "room 3","#);
+    let lines: Vec<&str> = text.lines().skip(last - 4).take(10).collect();
+    for (line, what) in
+        lines.iter().zip(["  42/chat,", "  [", "    \"SAY\",", "    {", "      \"to\"", "      \"words\": ["])
+    {
+        assert!(line.contains(what), "{what:?} in {line:?}\n{text}");
+    }
+    assert!(row(&text, r#""to": "room 1","#) < row(&text, "  3  "), "each below its own row\n{text}");
+    // the cursor marks the message's row, not all that is below it
+    let marked = |app: &mut App| {
+        let ground = app.theme.selected().bg.expect("a color");
+        let mut term = Terminal::new(TestBackend::new(LARGE.0, LARGE.1)).unwrap();
+        term.draw(|f| traffic_police_tui::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        (0..LARGE.1).filter(|&y| buf[(LARGE.0 - 6, y)].bg == ground).count()
+    };
+    assert_eq!(marked(&mut app), 1);
+
+    // a search finds what is in the lines, and Enter opens the message
+    let text = press(&mut app, LARGE, "/room 1<Enter>");
+    assert!(text.contains("search room 1 · 1 of 1"), "{text}");
+    let text = press(&mut app, LARGE, "<Enter>");
+    assert!(text.contains("message 1 · received text") && text.contains("p as sent"), "{text}");
+    assert!(!text.contains(r#"["SAY",{"to""#), "{text}");
+    // `p` there: as it was sent, and so is the next one that is opened
+    let text = press(&mut app, LARGE, "p");
+    assert!(
+        text.contains(r#"42/chat,["SAY",{"to":"room 1","words":["a","b"]}]"#) && text.contains("p pretty"),
+        "{text}"
+    );
+    let text = press(&mut app, LARGE, "<Esc>G<Enter>");
+    assert!(text.contains("message 3 ·") && text.contains(r#"42/chat,["SAY",{"to":"room 3","#), "{text}");
+    let text = press(&mut app, LARGE, "p");
+    assert!(text.contains("p as sent") && !text.contains(r#"["SAY",{"to""#), "{text}");
+    // `y` copies what shows: the lines, or what was sent to the character (a tab is drawn as spaces)
+    let sent = "42[\"SAY\",\t{\"n\":1}]\u{1e}";
+    feed_more(&mut app, source, vec![message(4, sent.into())]);
+    press(&mut app, LARGE, "<Esc>G<Enter>y");
+    assert_eq!(app.copied.as_deref(), Some("42\n[\n  \"SAY\",\n  {\n    \"n\": 1\n  }\n]"));
+    press(&mut app, LARGE, "py");
+    assert_eq!(app.copied.as_deref(), Some(sent));
+    press(&mut app, LARGE, "p<Esc>k");
+    // one without JSON has one form
+    let text = press(&mut app, LARGE, "k<Enter>p");
+    assert!(text.contains("message 2 ·") && text.contains("nothing to format here"), "{text}");
+    assert_eq!(app.overlay, Overlay::Decoded);
+    let text = press(&mut app, LARGE, "<Esc>p");
+    assert!(text.contains("messages on one row each") && !text.contains(r#""to": "room 3""#), "{text}");
+}
+
+/// A long message in pretty format: the list shows its first 200 lines, each cut where it is very
+/// long, `j` goes through it, and a new one is still followed.
+#[test]
+fn a_long_message_in_pretty_format_is_read_with_j() {
+    let message = |i: u64, text: String| {
+        serde_json::json!({ "t": "ws", "ts": NS_PER_SEC + (100 + i) * NS_PER_MS, "txn": 1, "op": "text",
+            "dir": "out", "size": text.len(), "text": text })
+    };
+    let items = (0..500).map(|i| format!("\"item {i:03}\"")).collect::<Vec<_>>().join(",");
+    let long = format!(r#"{{"image":"{}","items":[{items}]}}"#, "x".repeat(100_000));
+    for wrap in [true, false] {
+        let mut app = empty_app();
+        (app.prefs.body_box, app.prefs.wrap) = (false, wrap);
+        let source = feed(&mut app, "library", None, socket(1, "https://live.example.com/ws", "okhttp", 101));
+        feed_more(&mut app, source, vec![message(1, "first".into()), message(2, long.clone())]);
+        // from its start, also when it is the newest
+        let text = press(&mut app, MEDIUM, "<Enter><Right>p");
+        assert!(text.contains(r#""image": "xxxx"#) && !text.contains("first") && text.contains(" 2/2 "), "{text}");
+        assert!(wrap || text.contains(r#""item 003""#), "{text}");
+        let text = press(&mut app, MEDIUM, &"j".repeat(60));
+        assert!(text.contains(r#""item 0"#) && !text.contains("xxxx") && text.contains(" 2/2 "), "{text}");
+        assert!(!text.contains("item 180"), "{text}");
+        // still on the newest: the next one shows when it comes
+        feed_more(&mut app, source, vec![message(3, r#"{"next":1}"#.into())]);
+        let text = press(&mut app, MEDIUM, "");
+        assert!(text.contains(r#""next": 1"#) && text.contains(" 3/3 "), "{text}");
+        assert!(text.contains("… Enter shows all of it") && text.contains("item 19"), "{text}");
+        assert!(!text.contains("item 499"), "{text}");
+        // in the popup it is all there
+        let text = press(&mut app, MEDIUM, "k<Enter>G");
+        assert!(text.contains("message 2 ·") && text.contains("item 499"), "{text}");
+    }
+}
+
+/// The body box shows its messages in pretty format too, with the same key.
+#[test]
+fn the_body_box_shows_messages_in_pretty_format_too() {
+    let message = |i: u64| {
+        let text = format!(r#"42["SAY",{{"to":"room {i}"}}]"#);
+        serde_json::json!({ "t": "ws", "ts": NS_PER_SEC + (100 + i) * NS_PER_MS, "txn": 1, "op": "text",
+            "dir": "in", "size": text.len(), "text": text })
+    };
+    let mut app = empty_app();
+    let source = feed(&mut app, "library", None, socket(1, "https://live.example.com/ws", "okhttp", 101));
+    feed_more(&mut app, source, (1..=5).map(message).collect());
+    let text = press(&mut app, LARGE, "<Enter><S-Tab>");
+    assert_eq!(app.focus, Focus::Preview);
+    assert!(text.contains(r#"42["SAY",{"to":"room 5"}]"#) && text.contains("p pretty"), "{text}");
+    let text = press(&mut app, LARGE, "p");
+    assert!(text.contains(r#""to": "room 5""#) && text.contains("p one row each"), "{text}");
+    // still at the newest, and its next one is followed
+    feed_more(&mut app, source, vec![message(6)]);
+    let text = press(&mut app, LARGE, "");
+    assert!(text.contains(r#""to": "room 6""#), "{text}");
+    let text = press(&mut app, LARGE, "p");
+    assert!(text.contains(r#"42["SAY",{"to":"room 6"}]"#), "{text}");
+}
+
+/// A long message wraps in the box as it does in the Response tab, and every row of it is its own.
+#[test]
+fn a_long_message_wraps_in_the_body_box() {
+    let mut app = empty_app();
+    let source = feed(&mut app, "library", None, socket(1, "https://live.example.com/ws", "okhttp", 101));
+    let words = |n: usize| (0..n).map(|i| format!("word{i:02}")).collect::<Vec<_>>().join(" ");
+    let text = |i: u64, text: String| {
+        serde_json::json!({ "t": "ws", "ts": NS_PER_SEC + (100 + i) * NS_PER_MS, "txn": 1, "op": "text",
+            "dir": "in", "size": text.len(), "text": text })
+    };
+    feed_more(&mut app, source, vec![text(1, words(30)), text(2, "the next one".into())]);
+    press(&mut app, LARGE, "<Enter>");
+    let rows = |app: &App, i: usize| {
+        (0..LARGE.1).filter(|&y| (0..LARGE.0).any(|x| app.hits.at(x, y) == Some(Target::ExplorerLine(i)))).count()
+    };
+    assert!(rows(&app, 0) >= 3 && rows(&app, 1) == 1, "{} and {} rows", rows(&app, 0), rows(&app, 1));
+    let shown = press(&mut app, LARGE, "");
+    assert!(shown.contains("word00") && shown.contains("word29") && shown.contains("the next one"), "{shown}");
+    app.prefs.wrap = false;
+    let shown = press(&mut app, LARGE, "");
+    assert_eq!((rows(&app, 0), rows(&app, 1)), (1, 1), "{shown}");
+    assert!(shown.contains("word00") && !shown.contains("word29"), "{shown}");
+}
+
+/// A handshake that the server refused is a response as any other, with its body in both boxes.
+/// (Until 0.5.3 the Response tab listed its messages, none, in the body's place.)
+#[test]
+fn a_refused_websocket_shows_its_body() {
+    let mut app = empty_app();
+    let mut messages = socket(1, "https://live.example.com/ws", "okhttp", 403);
+    messages.push(serde_json::json!({ "t": "done", "ts": 2 * NS_PER_SEC, "txn": 1 }));
+    let source = feed(&mut app, "library", None, messages);
+    let key = traffic_police_core::model::TxnKey { source, txn: 1 };
+    let (at, bytes) = (NS_PER_SEC + 30 * NS_PER_MS, bytes::Bytes::from_static(b"{\"error\":\"no token\"}"));
+    let (dir, len) = (traffic_police_proto::BodyDir::Response, bytes.len() as u64);
+    app.ingest(vec![
+        traffic_police_core::SessionEvent::Body { key, dir, at, offset: 0, bytes },
+        traffic_police_core::SessionEvent::BodyEnd {
+            key,
+            dir,
+            at,
+            total: len,
+            captured: len,
+            state: "complete".into(),
+            decoded: false,
+        },
+    ]);
+    let text = press(&mut app, LARGE, "<Enter>");
+    assert!(text.contains(" Response body ") && !text.contains(" Messages "), "{text}");
+    assert!(text.contains("Response size") && !text.contains("the messages are on"), "{text}");
+    assert_eq!(text.matches("\"no token\"").count(), 1, "in the box\n{text}");
+    let text = press(&mut app, LARGE, "l");
+    assert_eq!(text.matches("\"no token\"").count(), 2, "and in the Response tab\n{text}");
+    assert!(!text.contains("Messages ("), "{text}");
+}
+
+/// Of a WebSocket that the app's Dart code opened only the handshake is known: it says so, and
+/// not that nothing was sent.
+#[test]
+fn a_dart_websocket_says_that_its_messages_are_not_captured() {
+    let mut app = empty_app();
+    let mut messages = socket(1, "https://live.example.com/ws", "dart:io", 101);
+    messages.push(serde_json::json!({ "t": "done", "ts": 2 * NS_PER_SEC, "txn": 1 }));
+    feed(&mut app, "flutter", None, messages);
+    let says = "messages not captured: Dart tells only of a socket's handshake";
+    let text = press(&mut app, LARGE, "<Enter>");
+    assert_eq!(text.matches(says).count(), 2, "in the box and the Overview\n{text}");
+    assert!(!text.contains("0 sent") && !text.contains("no messages"), "{text}");
+    let text = press(&mut app, LARGE, "l");
+    assert_eq!(text.matches(says).count(), 2, "in the box and the Response tab\n{text}");
 }
 
 /// Where a request of the app's Flutter code or of a web page came from, what became of a body

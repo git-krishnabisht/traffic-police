@@ -67,7 +67,7 @@ In `[ui]`:
 | `columns` | none | Columns shown besides the default ones: `method`, `host`, `path`, `thread`, `start`, `req-size`, `protocol`, `client` |
 | `sort` | `"timeline"` | The order at start: [a column's name](#the-lists-order), with `desc` for the reverse |
 | `collapse` | `false` | Starts with repeated calls collapsed |
-| `follow` | `true` | Follows new requests while the cursor is on the newest |
+| `follow` | `true` | Follows new requests, log lines and WebSocket messages while the cursor is on the newest |
 
 ### An open request
 
@@ -78,7 +78,7 @@ In `[ui]`:
 | `side_by_side` | `140` | From this width on, the detail pane sits beside the list, 100 to 500 |
 | `divider` | `55` | The list's share of the width, in percent, 25 to 80 |
 | `tab` | `"overview"` | The tab a request opens on: `overview`, `response`, `request`, `call-stack` or `logs` |
-| `body_box` | `true` | The body box above the tabs, with the response and request bodies; `false` hides it (`B` shows or hides it) |
+| `body_box` | `true` | The body box above the tabs, with the response and request bodies, or a WebSocket's messages; `false` hides it (`B` shows or hides it) |
 | `body` | `"response"` | The body box's tab at start: `response` or `request` (`b` switches) |
 | `body_height` | `40` | The body box's share of the detail pane, in percent, 15 to 85 |
 

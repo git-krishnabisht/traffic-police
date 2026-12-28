@@ -43,6 +43,8 @@ runs (`flutter run`, an IDE) works too: traffic-police connects through the tool
 
 - **[Rules](rules.md):** the VM service cannot change a response.
 - **gRPC and dio's HTTP/2 adapter:** they use sockets directly, so they are not captured.
+- **The messages of a WebSocket:** dart:io tells only of its handshake, which is listed. (Those of a
+  web page's WebSocket are listed, each message.)
 - **Some details:** the call stack (Dart does not report it), TLS details, and the order of headers
   with different names (dart:io keeps them in a hash map).
 - **Anything on the Java side:** [attach](attach-mode.md) and [library mode](library-mode.md) have

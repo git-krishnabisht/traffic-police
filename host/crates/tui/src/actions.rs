@@ -231,7 +231,14 @@ pub const ACTIONS: &[Info] = &[
     info!(Copy, "copy", Session, "copy", "Copy: cURL, URL, headers, body, value", ["y"]),
     info!(Save, "save", Session, "save body", "Save a body to a file", ["w"]),
     info!(Export, "export", Session, "export", "Export: HAR or session file", ["e"]),
-    info!(Parsed, "parsed", Detail, "parsed/source", "Parsed or source view of the body", ["p"]),
+    info!(
+        Parsed,
+        "parsed",
+        Detail,
+        "parsed/source",
+        "Parsed or source view of the body; pretty format of WebSocket messages",
+        ["p"]
+    ),
     info!(Original, "original", Detail, "original", "Original or rule-modified response", ["o"]),
     info!(BodyTab, "body-tab", Detail, "req/resp body", "Body box: the response body or the request body", ["b"]),
     info!(

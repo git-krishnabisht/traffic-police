@@ -66,7 +66,7 @@ peak.
 |---|---|
 | `h` `l` or `←` `→` | switch tabs: Overview, Response, Request, Call Stack, Logs |
 | `/` | searches the tab; `n` `N` go to the next and the previous match |
-| `p` | the body parsed, or its source |
+| `p` | the body parsed, or its source; a WebSocket's messages in pretty format, or on one row each |
 | `o` | the original response, or the one a rule changed |
 | `Enter` on a header or a JSON value | copies it, decodes a JWT, base64 or URL encoding, or filters by it |
 | `Enter` on a token in the Overview | decodes the JWT. The Overview lists them with their expiry |
@@ -84,6 +84,20 @@ from the tabs (or `Tab` from the list, or a click) goes there.
 | `Enter` | folds or unfolds, or opens the value menu on a single value |
 | `[` `]` | fold or unfold all |
 | `B` | hides the box, whose room the tabs take, and shows it again; `[ui] body_box = false` starts without it |
+
+### A WebSocket's messages
+
+The Response tab and the body box list them, sent (`↑`) and received (`↓`). New ones are followed
+while the cursor is on the newest.
+
+| Key | What it does |
+|---|---|
+| `G` | goes to the newest message, and follows new ones again |
+| `g` | goes to the headers (in the body box, to the first message) |
+| `p` | shows JSON in pretty format, also behind a prefix like Socket.IO's `42/chat,`; again: one row each |
+| `Enter` | opens the message, in pretty format; there `p` shows it as it was sent, and `y` copies it |
+
+The filter `type:ws` lists the sockets only.
 
 ## Bodies
 

@@ -8,6 +8,7 @@ pub mod hex;
 pub mod json;
 pub mod kind;
 pub mod markup;
+pub mod message;
 pub mod multipart;
 pub mod protobuf;
 

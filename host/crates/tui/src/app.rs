@@ -179,7 +179,8 @@ pub struct DetailSearch {
 struct Searched {
     txn: TxnIdx,
     tab: Tab,
-    parsed: bool,
+    /// The view: parsed, and messages in pretty format.
+    parsed: (bool, bool),
     head: usize,
     len: usize,
     rev: (u64, u64),
@@ -284,7 +285,14 @@ pub struct DetailState {
     pub scroll: usize,
     pub scroll_part: usize,
     pub hscroll: u16,
+    /// The cursor stays where it is when a WebSocket has new messages: it was moved off the last
+    /// one, or put there with a click.
+    pub held: bool,
     pub parsed: bool,
+    /// A WebSocket's messages are listed in pretty format, here and in the body box.
+    pub pretty: bool,
+    /// One that is opened shows as it was sent, not in pretty format: as the last one was left.
+    pub as_sent: bool,
     pub original: bool,
     pub expanded_runs: HashSet<usize>,
 }
@@ -297,7 +305,10 @@ impl Default for DetailState {
             scroll: 0,
             scroll_part: 0,
             hscroll: 0,
+            held: false,
             parsed: true,
+            pretty: false,
+            as_sent: false,
             original: false,
             expanded_runs: HashSet::new(),
         }
@@ -563,6 +574,7 @@ pub struct App {
     /// the pane has room for it.
     pub body_box_shown: bool,
     pub detail: DetailState,
+    pub(crate) formatted: crate::messages::Formatted,
     pub detail_height: usize,
     /// The detail tabs' width when last drawn, for wrapping.
     pub detail_width: usize,
@@ -703,6 +715,7 @@ impl App {
             detail_open: false,
             body_box_shown: true,
             detail: DetailState::default(),
+            formatted: crate::messages::Formatted::default(),
             detail_height: 10,
             detail_width: 0,
             explorer: crate::explorer::Explorer::default(),
@@ -1057,7 +1070,7 @@ impl App {
 
     /// Another request in the detail pane starts at its top.
     fn reset_detail_position(&mut self) {
-        self.detail.cursor = 0;
+        (self.detail.cursor, self.detail.held) = (0, false);
         self.set_detail_top(wrap::Top::default());
         self.detail.hscroll = 0;
         self.detail.expanded_runs.clear();
@@ -1955,7 +1968,7 @@ impl App {
         if self.search.query.is_empty() {
             return;
         }
-        let (tab, parsed) = (self.detail.tab, self.detail.parsed);
+        let (tab, parsed) = (self.detail.tab, (self.detail.parsed, self.detail.pretty));
         let now = Searched { txn, tab, parsed, head: doc.head.len(), len: doc.len(), rev: doc.rev };
         let before = self.search.searched;
         if before == Some((now, now.len)) {
@@ -2045,20 +2058,16 @@ impl App {
         let Some(m) = self.search.matches.get(k).copied() else { return };
         self.search.current = Some(k);
         self.focus = Focus::Detail;
-        self.detail.cursor = m.row;
+        (self.detail.cursor, self.detail.held) = (m.row, true);
         let Some(txn) = self.selected else { return };
         let doc = detail::build_doc(self);
-        if self.prefs.wrap {
-            // the row of a wrapped line the match is on
-            let part = detail::row_part_at(self, &doc, m.row, txn, self.detail_width.max(1), m.start);
-            self.show_detail_row(&doc, txn, part);
-            return;
-        }
-        self.show_detail_row(&doc, txn, 0);
+        // the row that the match is on, of a line that wraps or a message of several
+        let (part, start) = detail::row_part_at(self, &doc, m.row, txn, self.detail_width.max(1), m.start);
+        self.show_detail_row(&doc, txn, part);
         // keep a match on a long line in view
-        let hs = usize::from(self.detail.hscroll);
-        if m.start < hs || m.end > hs + self.detail_width.max(20) {
-            self.detail.hscroll = m.start.saturating_sub(10).min(u16::MAX as usize) as u16;
+        let (hs, end) = (usize::from(self.detail.hscroll), start + (m.end - m.start));
+        if !self.prefs.wrap && (start < hs || end > hs + self.detail_width.max(20)) {
+            self.detail.hscroll = start.saturating_sub(10).min(u16::MAX as usize) as u16;
         }
     }
 
@@ -2423,6 +2432,7 @@ impl App {
                 return self.set_tab(Tab::ALL[(self.detail.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()]);
             }
             Action::Right => return self.set_tab(Tab::ALL[(self.detail.tab.index() + 1) % Tab::ALL.len()]),
+            Action::Parsed if self.detail_lists_messages() => return self.toggle_pretty(),
             Action::Parsed => {
                 self.detail.parsed = !self.detail.parsed;
                 self.flash(if self.detail.parsed { "parsed view" } else { "source view" });
@@ -2468,9 +2478,15 @@ impl App {
         let len = doc.len();
         let cur = self.detail.cursor.min(len.saturating_sub(1));
         let page = self.detail_height.max(2) - 1;
+        // down from a WebSocket's newest message goes on with the ones that came since that was drawn
+        let follows = self.detail_follows(&doc);
         match a {
-            Action::Up => self.detail.cursor = cur.saturating_sub(1),
-            Action::Down => self.detail.cursor = (cur + 1).min(len.saturating_sub(1)),
+            Action::Up | Action::Down => {
+                let (top, down) = (self.detail_top(), a == Action::Down);
+                let (top, cursor) = self.with_detail_lines(&doc, txn, |l| l.step(top, cur, down));
+                self.set_detail_top(top);
+                (self.detail.cursor, self.detail.held) = (cursor, !(follows && down) && cursor + 1 < len);
+            }
             // the view moves by rows (a page, or half the box), and the cursor with it
             Action::PageUp | Action::PageDown | Action::HalfPageUp | Action::HalfPageDown => {
                 let n = if matches!(a, Action::PageUp | Action::PageDown) {
@@ -2482,11 +2498,13 @@ impl App {
                 let top = self.detail_top();
                 let (top, cursor) = self.with_detail_lines(&doc, txn, |l| l.half_page(top, cur, n, down));
                 self.set_detail_top(top);
-                self.detail.cursor = cursor;
-                return;
+                (self.detail.cursor, self.detail.held) = (cursor, !(follows && down) && cursor + 1 < len);
             }
-            Action::Top => self.detail.cursor = 0,
-            Action::Bottom => self.detail.cursor = len.saturating_sub(1),
+            Action::Top | Action::Bottom => {
+                let cursor = if a == Action::Top { 0 } else { len.saturating_sub(1) };
+                (self.detail.cursor, self.detail.held) = (cursor, cursor + 1 < len);
+                self.show_detail_row(&doc, txn, 0);
+            }
             Action::FoldAll | Action::UnfoldAll => {
                 if let Some(dir) = doc.body_dir {
                     let fold = a == Action::FoldAll;
@@ -2525,10 +2543,29 @@ impl App {
             },
             _ => {}
         }
-        // what changed the rows (a fold) is shown as drawn; a move brings the cursor into view
-        if matches!(a, Action::Up | Action::Down | Action::Top | Action::Bottom) {
+    }
+
+    /// The tab lists messages now: the Response tab of a WebSocket.
+    pub(crate) fn detail_lists_messages(&self) -> bool {
+        self.detail.tab == Tab::Response && self.selected.is_some_and(|txn| self.view_store().txn(txn).upgraded())
+    }
+
+    /// The tab goes on to a WebSocket's new messages as they come.
+    pub(crate) fn detail_follows(&self, doc: &detail::Doc) -> bool {
+        doc.messages && doc.body_len > 0 && self.prefs.follow && !self.detail.held
+    }
+
+    /// `p` where a WebSocket's messages are listed: each in pretty format, or on a row.
+    pub(crate) fn toggle_pretty(&mut self) {
+        self.detail.pretty = !self.detail.pretty;
+        self.flash(if self.detail.pretty { "messages in pretty format" } else { "messages on one row each" });
+        // each now has more rows, or fewer: the view begins with the same one
+        (self.detail.scroll_part, self.explorer.scroll_part) = (0, 0);
+        if let (true, Some(txn)) = (self.detail_lists_messages(), self.selected) {
+            let doc = detail::build_doc(self);
             self.show_detail_row(&doc, txn, 0);
         }
+        self.show_explorer_cursor();
     }
 
     /// The detail pane's top: a row, and how many of its rows are above the pane.
@@ -2565,7 +2602,7 @@ impl App {
     fn set_tab(&mut self, t: Tab) {
         if self.detail.tab != t {
             self.detail.tab = t;
-            self.detail.cursor = 0;
+            (self.detail.cursor, self.detail.held) = (0, false);
             self.set_detail_top(wrap::Top::default());
             self.detail.hscroll = 0;
         }
@@ -2750,17 +2787,23 @@ impl App {
         }
     }
 
-    /// The detail tab's view moves `by` rows; the cursor stays on it.
+    /// The detail tab's view moves `by` rows; the cursor stays on it. In a WebSocket's messages the
+    /// wheel up stays there, and one more turn at their end goes on to new ones, as in the log.
     fn detail_scroll(&mut self, by: isize) {
         let Some(txn) = self.selected else { return };
         let doc = detail::build_doc(self);
         let (top, cursor) = (self.detail_top(), self.detail.cursor);
-        let (top, cursor) = self.with_detail_lines(&doc, txn, |l| {
-            let (top, _) = l.scroll(top, by);
-            (top, l.keep_cursor(top, cursor))
+        let (top, cursor, moved) = self.with_detail_lines(&doc, txn, |l| {
+            let (top, moved) = l.scroll(top, by);
+            (top, l.keep_cursor(top, cursor), moved)
         });
         self.set_detail_top(top);
         self.detail.cursor = cursor;
+        if by < 0 && moved > 0 {
+            self.detail.held = true;
+        } else if by > 0 && moved == 0 && doc.messages {
+            (self.detail.cursor, self.detail.held) = (doc.len().saturating_sub(1), false);
+        }
     }
 
     pub fn handle_mouse(&mut self, m: MouseEvent) {
@@ -2813,7 +2856,7 @@ impl App {
                     Some(Target::ExplorerLine(i)) => self.explorer_click(i, double),
                     Some(Target::DetailLine(i)) => {
                         self.focus = Focus::Detail;
-                        self.detail.cursor = i;
+                        (self.detail.cursor, self.detail.held) = (i, true);
                         if double {
                             self.run(Action::Activate);
                         }

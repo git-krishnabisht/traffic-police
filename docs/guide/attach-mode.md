@@ -63,6 +63,8 @@ app's other requests:
 - [Rules](rules.md) do not change them.
 - Those from before traffic-police connected are missing.
 - A Flutter request has no call stack. A page's request has the one of its script.
+- Of a WebSocket that Flutter code opens only the handshake is listed: dart:io does not tell the
+  messages. A page's WebSocket has them all.
 - What a page gets from its cache, a service worker or the app itself (`shouldInterceptRequest`) is
   not listed, because it does not go over the network.
 - The video and audio of a call (WebRTC) are not HTTP. The graph counts their bytes, and the list

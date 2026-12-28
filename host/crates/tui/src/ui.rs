@@ -1683,10 +1683,10 @@ fn draw_tabs_box(app: &mut App, r: Rect, buf: &mut Buffer) {
     for (rect, tab) in at.iter().zip(Tab::ALL) {
         app.hits.add(*rect, Target::DetailTab(tab));
     }
-    let detail::Drawn { path, shown } = detail::draw(app, inner, buf);
+    let detail::Drawn { place, shown } = detail::draw(app, inner, buf);
     scroll_bar(buf, r, &t, focused, shown);
     // bottom border: the search and where in its matches the cursor is; on the right, the JSON
-    // path of the cursor line, its end when there is no room for all of it
+    // path of the cursor line, its end when there is no room for all of it (or which message it is)
     let bottom = r.y + r.height.saturating_sub(1);
     let mut left = Vec::new();
     if !app.search.query.is_empty() {
@@ -1697,11 +1697,11 @@ fn draw_tabs_box(app: &mut App, r: Rect, buf: &mut Buffer) {
         ];
         left = border_labels(buf, r, bottom, false, vec![label]);
     }
-    if let Some(path) = path {
+    if let Some(place) = place {
         let used: u16 = left.iter().map(|l| l.width + 1).sum();
         let room = usize::from(r.width.saturating_sub(used + 6));
-        let path = if room < 8 { String::new() } else { truncate_start(&path, room) };
-        border_note(buf, r, bottom, &left, [vec![Span::styled(path, t.accent())]]);
+        let shown = if room < 8 { String::new() } else { truncate_start(&place.content, room) };
+        border_note(buf, r, bottom, &left, [vec![Span::styled(shown, place.style)]]);
     }
 }
 
@@ -1712,6 +1712,7 @@ fn draw_tabs_box(app: &mut App, r: Rect, buf: &mut Buffer) {
 fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
     use Action as A;
     let pause: &'static str = if app.recording { "pause" } else { "resume" };
+    let pretty: &'static str = if app.detail.pretty { "one row each" } else { "pretty" };
     match (app.overlay, app.focus, app.view) {
         (Overlay::Columns { .. }, ..) => {
             vec![(&[A::Up, A::Down], "move"), (&[A::Activate], "show/hide"), (&[A::Back], "close")]
@@ -1731,7 +1732,16 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
         (Overlay::Palette, ..) => {
             vec![(&[A::Up, A::Down], "move"), (&[A::Activate], "run"), (&[A::Back], "close")]
         }
-        (Overlay::Decoded, ..) => vec![(&[A::Up, A::Down], "scroll"), (&[A::Copy], "copy"), (&[A::Back], "close")],
+        (Overlay::Decoded, ..) => {
+            let other = app.decoded.as_ref().and_then(|d| d.other.as_ref());
+            let hints: [(bool, &'static [Action], &'static str); 4] = [
+                (true, &[A::Up, A::Down], "scroll"),
+                (other.is_some(), &[A::Parsed], if other.is_some_and(|o| o.pretty) { "pretty" } else { "as sent" }),
+                (true, &[A::Copy], "copy"),
+                (true, &[A::Back], "close"),
+            ];
+            hints.into_iter().filter(|(shows, ..)| *shows).map(|(_, keys, does)| (keys, does)).collect()
+        }
         (Overlay::Diff, ..) => vec![
             (&[A::Up, A::Down], "scroll"),
             (&[A::FindNext, A::FindPrev], "next/previous change"),
@@ -1752,6 +1762,19 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
             (&[A::Back], "back"),
             (&[A::Help], "help"),
         ],
+        (_, Focus::Preview, _) if app.explorer_lists_messages() => vec![
+            (&[A::Up, A::Down], "move"),
+            (&[A::Bottom], "follow"),
+            (&[A::Activate], "open"),
+            (&[A::Parsed], pretty),
+            (&[A::HalfPageDown], "half page"),
+            (&[A::Find], "search"),
+            (&[A::Copy], "copy"),
+            (&[A::FocusNext], "tabs"),
+            (&[A::BodyBox], "hide"),
+            (&[A::Back], "close"),
+            (&[A::Help], "help"),
+        ],
         (_, Focus::Preview, _) => vec![
             (&[A::Up, A::Down], "move"),
             (&[A::Left, A::Right], "the bodies"),
@@ -1765,11 +1788,15 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
             (&[A::Help], "help"),
         ],
         (_, Focus::Detail, _) => {
-            let body = matches!(app.detail.tab, Tab::Request | Tab::Response);
+            let messages = app.detail_lists_messages();
+            let body = matches!(app.detail.tab, Tab::Request | Tab::Response) && !messages;
             let searching = !app.search.query.is_empty();
-            let hints: [(bool, &'static [Action], &'static str); 12] = [
+            let hints: [(bool, &'static [Action], &'static str); 15] = [
                 (true, &[A::Left, A::Right], "tabs"),
                 (true, &[A::Up, A::Down], "move"),
+                (messages, &[A::Bottom], "follow"),
+                (messages, &[A::Activate], "open"),
+                (messages, &[A::Parsed], pretty),
                 (body, &[A::Activate], "fold/decode"),
                 (app.detail.tab == Tab::CallStack, &[A::Activate], "expand/source"),
                 (true, &[A::Find], "search"),

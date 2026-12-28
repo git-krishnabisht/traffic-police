@@ -493,6 +493,12 @@ impl Transaction {
             || header(&self.req_headers, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
     }
 
+    /// A WebSocket whose handshake was accepted: messages take the place of a body. (One that was
+    /// refused has a body, as any response.)
+    pub fn upgraded(&self) -> bool {
+        !self.ws.is_empty() || (self.is_websocket() && self.resp.as_ref().is_some_and(|r| r.status == 101))
+    }
+
     /// Status as the app saw it (after rules).
     pub fn status(&self) -> Option<u16> {
         self.delivered.as_ref().map(|d| d.status).or(self.resp.as_ref().map(|r| r.status))

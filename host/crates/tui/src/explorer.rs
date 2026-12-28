@@ -3,6 +3,11 @@
 //! With focus `j`/`k` move through it, Ctrl+D and Ctrl+U by half the box, Enter folds or opens
 //! the value menu on a single value, `[` `]` fold and unfold all. Long lines wrap (`[ui] wrap`).
 //! `B` hides the box and shows it again (`[ui] body_box = false` starts without it).
+//!
+//! A WebSocket has no body: the box lists its messages, as the log its lines (the newest in view
+//! while the cursor is on it, `[ui] follow`), Enter opens one, and `p` shows them in pretty format.
+//! (Until 0.5.3 it said "waiting for the body…" while the socket was open; the messages were only
+//! below the headers of the Response tab.)
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -14,6 +19,7 @@ use traffic_police_core::model::{BodyDir, TxnIdx};
 use crate::actions::Action;
 use crate::app::{App, Focus, Target};
 use crate::cells::{cols, draw_line, truncate};
+use crate::messages::{Message, Rows};
 use crate::{detail, wrap};
 
 /// Which body the box shows.
@@ -52,6 +58,9 @@ pub struct Explorer {
     /// The body shown; it stays as chosen when another request is selected.
     pub tab: BodyTab,
     pub cursor: usize,
+    /// The cursor stays where it is when a WebSocket has new messages: it was moved off the last
+    /// one, or put there with a click.
+    held: bool,
     /// The line at the top of the box, and (`[ui] wrap`) how many of its rows are above it.
     pub scroll: usize,
     pub scroll_part: usize,
@@ -69,6 +78,35 @@ impl App {
             BodyTab::Request => (txn, BodyDir::Request),
             BodyTab::Response => (txn, self.response_dir(txn)),
         })
+    }
+
+    /// The box lists messages now: those of a WebSocket.
+    pub(crate) fn explorer_lists_messages(&self) -> bool {
+        self.explorer_body().is_some_and(|(txn, dir)| self.lists_messages(txn, dir))
+    }
+
+    fn lists_messages(&self, txn: TxnIdx, dir: BodyDir) -> bool {
+        dir != BodyDir::Request && self.view_store().txn(txn).upgraded()
+    }
+
+    /// The box's lines: the body's, or one for each message.
+    fn explorer_len(&mut self, txn: TxnIdx, dir: BodyDir) -> usize {
+        if self.lists_messages(txn, dir) {
+            return self.view_store().txn(txn).ws.len();
+        }
+        self.body_view(txn, dir).map_or(0, |v| v.len(true))
+    }
+
+    /// The box goes on to a WebSocket's new messages as they come.
+    fn explorer_follows(&self, txn: TxnIdx, dir: BodyDir) -> bool {
+        self.lists_messages(txn, dir) && self.prefs.follow && !self.explorer.held
+    }
+
+    /// The cursor goes there; on a WebSocket's last message it goes on to the new ones. (`on`: it
+    /// did, and moved down: ones that came since that was drawn do not end it.)
+    fn set_explorer_cursor(&mut self, cursor: usize, len: usize, on: bool) {
+        self.explorer.cursor = cursor;
+        self.explorer.held = !on && cursor + 1 < len;
     }
 
     /// Starts over when the request or body changed.
@@ -120,11 +158,22 @@ impl App {
 
     pub fn explorer_action(&mut self, a: Action) {
         let Some((txn, dir)) = self.explorer_sync() else { return };
+        let len = self.explorer_len(txn, dir);
+        let last = len.saturating_sub(1);
+        let cur = self.explorer.cursor.min(last);
+        let follows = self.explorer_follows(txn, dir);
         match a {
             Action::Back => return self.close_detail(),
             // the two bodies, as the tabs below are switched
             Action::Left => return self.set_body_tab(BodyTab::Response),
             Action::Right => return self.set_body_tab(BodyTab::Request),
+            Action::Parsed if self.lists_messages(txn, dir) => return self.toggle_pretty(),
+            Action::Up | Action::Down => {
+                let (top, down) = (self.explorer_top(), a == Action::Down);
+                let (top, cursor) = self.with_explorer_lines(txn, dir, |l| l.step(top, cur, down));
+                self.set_explorer_top(top);
+                return self.set_explorer_cursor(cursor, len, follows && down);
+            }
             Action::PageUp | Action::PageDown | Action::HalfPageUp | Action::HalfPageDown => {
                 // the view moves by rows (a page, or half the box), and the cursor with it
                 let n = if matches!(a, Action::PageUp | Action::PageDown) {
@@ -133,51 +182,44 @@ impl App {
                     self.half_page(self.explorer.height)
                 };
                 let down = matches!(a, Action::PageDown | Action::HalfPageDown);
-                let (top, cursor) = (self.explorer_top(), self.explorer.cursor);
-                let (top, cursor) = self.with_explorer_lines(txn, dir, |l| l.half_page(top, cursor, n, down));
+                let top = self.explorer_top();
+                let (top, cursor) = self.with_explorer_lines(txn, dir, |l| l.half_page(top, cur, n, down));
                 self.set_explorer_top(top);
-                self.explorer.cursor = cursor;
-                return;
+                return self.set_explorer_cursor(cursor, len, follows && down);
             }
             _ => {}
         }
-        let cur = self.explorer.cursor;
         let mut value_menu = false;
-        let next = {
-            let Some(v) = self.body_view(txn, dir) else { return };
-            let len = v.len(true);
-            let cur = cur.min(len.saturating_sub(1));
-            match a {
-                Action::Up => cur.saturating_sub(1),
-                Action::Down => (cur + 1).min(len.saturating_sub(1)),
-                Action::Top => 0,
-                Action::Bottom => len.saturating_sub(1),
-                Action::Activate => {
-                    if !v.toggle_fold(cur) {
-                        value_menu = true;
-                    }
-                    cur
+        let next = match a {
+            Action::Top => 0,
+            Action::Bottom => last,
+            Action::Activate if self.lists_messages(txn, dir) => return self.open_ws_message(txn, cur),
+            _ => {
+                let Some(v) = self.body_view(txn, dir) else { return };
+                match a {
+                    Action::Activate => value_menu = !v.toggle_fold(cur),
+                    Action::FoldAll => v.fold_all(),
+                    Action::UnfoldAll => v.unfold_all(),
+                    _ => {}
                 }
-                Action::FoldAll => {
-                    v.fold_all();
-                    0
-                }
-                Action::UnfoldAll => {
-                    v.unfold_all();
-                    cur
-                }
-                _ => cur,
+                if a == Action::FoldAll { 0 } else { cur }
             }
         };
-        self.explorer.cursor = next;
-        if matches!(a, Action::Up | Action::Down | Action::Top | Action::Bottom | Action::FoldAll) {
-            let top = self.explorer_top();
-            let top = self.with_explorer_lines(txn, dir, |l| l.show(top, next, 0));
-            self.set_explorer_top(top);
+        self.set_explorer_cursor(next, len, false);
+        if matches!(a, Action::Top | Action::Bottom | Action::FoldAll) {
+            self.show_explorer_cursor();
         }
         if value_menu {
             self.open_value_menu(txn);
         }
+    }
+
+    /// Brings the cursor's line into view: all of it when it fits.
+    pub(crate) fn show_explorer_cursor(&mut self) {
+        let Some((txn, dir)) = self.explorer_sync() else { return };
+        let (top, cursor) = (self.explorer_top(), self.explorer.cursor);
+        let top = self.with_explorer_lines(txn, dir, |l| l.show(top, cursor, 0));
+        self.set_explorer_top(top);
     }
 
     fn explorer_top(&self) -> wrap::Top {
@@ -189,50 +231,65 @@ impl App {
         self.explorer.scroll_part = top.part;
     }
 
-    /// Runs `f` over the body's lines as the box sees them: one row each, or (`[ui] wrap`) the
-    /// rows each takes at the box's width.
+    /// Runs `f` over the body's lines (or the messages) as the box sees them: one row each, or
+    /// (`[ui] wrap`, a message in pretty format) the rows each takes at the box's width.
     fn with_explorer_lines<R>(&mut self, txn: TxnIdx, dir: BodyDir, f: impl FnOnce(&mut wrap::Lines) -> R) -> R {
         let (width, view, wrapping) = (self.explorer.width.max(1), self.explorer.height.max(1), self.prefs.wrap);
-        let len = self.body_view(txn, dir).map_or(0, |v| v.len(true));
-        let mut rows = |i: usize| match self.body_view(txn, dir) {
-            Some(v) if wrapping => v.breaks(i, true, width).len(),
-            _ => 1,
+        let (len, messages) = (self.explorer_len(txn, dir), self.lists_messages(txn, dir));
+        let one_row = !wrapping && !(messages && self.detail.pretty);
+        let mut rows = |i: usize| {
+            if one_row {
+                1
+            } else if messages {
+                Message::new(self, txn, i).map_or(1, |m| m.height(width, wrapping))
+            } else {
+                self.body_view(txn, dir).map_or(1, |v| v.breaks(i, true, width).len())
+            }
         };
         let mut lines = wrap::Lines { len, view, rows: &mut rows };
         f(&mut lines)
     }
 
-    /// The mouse wheel over the explorer: the view moves three rows, the cursor stays on it.
+    /// The mouse wheel over the explorer: the view moves three rows, the cursor stays on it. In a
+    /// WebSocket's messages the wheel up stays there, and one more turn at their end goes on to new
+    /// ones, as in the log.
     pub fn explorer_scroll(&mut self, by: isize) {
         let Some((txn, dir)) = self.explorer_sync() else { return };
         let (top, cursor) = (self.explorer_top(), self.explorer.cursor);
-        let (top, cursor) = self.with_explorer_lines(txn, dir, |l| {
-            let (top, _) = l.scroll(top, by);
-            (top, l.keep_cursor(top, cursor))
+        let (top, cursor, moved) = self.with_explorer_lines(txn, dir, |l| {
+            let (top, moved) = l.scroll(top, by);
+            (top, l.keep_cursor(top, cursor), moved)
         });
         self.set_explorer_top(top);
         self.explorer.cursor = cursor;
+        if by < 0 && moved > 0 {
+            self.explorer.held = true;
+        } else if by > 0 && moved == 0 && self.lists_messages(txn, dir) {
+            let last = self.explorer_len(txn, dir).saturating_sub(1);
+            (self.explorer.cursor, self.explorer.held) = (last, false);
+        }
     }
 
-    /// A click on explorer line `i`.
+    /// A click on explorer line `i`: the cursor stays on it, also on a WebSocket's newest message.
     pub fn explorer_click(&mut self, i: usize, double: bool) {
         self.explorer_sync();
         self.focus = Focus::Preview;
-        self.explorer.cursor = i;
+        (self.explorer.cursor, self.explorer.held) = (i, true);
         if double {
             self.explorer_action(Action::Activate);
         }
     }
 }
 
-/// The explorer's box: the request's name, its two bodies as tabs, and what the body is on its
-/// border.
+/// The explorer's box: the request's name, its two bodies as tabs (a WebSocket's messages in place
+/// of the first), and what the body is on its border.
 pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
     let Some((txn, dir)) = app.explorer_sync() else { return };
     let t = app.theme.clone();
     let focused = app.focus == Focus::Preview;
     let content = crate::ui::panel(buf, r, focused, &t);
     app.hits.add(r, Target::Pane(Focus::Preview));
+    let upgraded = app.view_store().txn(txn).upgraded();
     let (name, qualifier) = {
         let tx = app.view_store().txn(txn);
         let qualifier = match dir {
@@ -248,7 +305,8 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
         BodyTab::ALL
             .into_iter()
             .map(|tab| {
-                let mut label = vec![Span::styled(tab.title(), t.tab(app.explorer.tab == tab, focused))];
+                let title = if upgraded && tab == BodyTab::Response { "Messages" } else { tab.title() };
+                let mut label = vec![Span::styled(title, t.tab(app.explorer.tab == tab, focused))];
                 if qualified && app.explorer.tab == tab && tab == BodyTab::Response && !qualifier.is_empty() {
                     label.push(Span::styled(qualifier, t.dim()));
                 }
@@ -273,8 +331,12 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
     labels.extend(tab_labels);
     app.explorer.height = content.height as usize;
     app.explorer.width = content.width as usize;
+    let messages = app.lists_messages(txn, dir);
     let message = |app: &App| -> Option<String> {
         let tx = app.view_store().txn(txn);
+        if messages {
+            return Some(detail::no_messages(tx).into());
+        }
         let has_body = match dir {
             BodyDir::Request => tx.req_body.id.is_some(),
             _ => tx.resp_body.id.is_some() || tx.delivered_body.is_some(),
@@ -306,49 +368,62 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
         let notes = (0..info.len()).map(|from| vec![Span::styled(info[from..].join(" · "), t.dim())]);
         crate::ui::border_note(buf, r, r.y, &at, notes);
     };
-    let Some(view) = app.body_view(txn, dir) else {
+    let len = app.explorer_len(txn, dir);
+    let (mut info, mut partial) = (Vec::new(), false);
+    if messages && len > 0 {
+        let ws = &app.view_store().txn(txn).ws;
+        info.push(format!("{} sent, {} received", ws.sent, ws.received));
+    } else if let Some(view) = app.body_view(txn, dir) {
+        info = vec![view.decoded.kind.label().to_string(), fmt::bytes(view.decoded.bytes.len() as u64)];
+        // the last line says what is not shown
+        partial = view.partial;
+        if let Some(img) = view.image().and_then(|i| i.image.clone()) {
+            title(app, buf, labels, &info);
+            app.images.render(&img, content, buf, app.overlay.is_dialog());
+            return;
+        }
+    } else {
         title(app, buf, labels, &[]);
         let l = Line::styled(note.unwrap_or_default(), t.dim());
         draw_line(buf, content.x, content.y, content.width, &l, Style::default());
         return;
-    };
-    let len = view.len(true);
-    let mut info = vec![view.decoded.kind.label().to_string(), fmt::bytes(view.decoded.bytes.len() as u64)];
-    // the last line says what is not shown
-    let partial = view.partial;
-    if let Some(img) = view.image().and_then(|i| i.image.clone()) {
-        title(app, buf, labels, &info);
-        app.images.render(&img, content, buf, app.overlay.is_dialog());
-        return;
     }
-    let cursor = app.explorer.cursor.min(len.saturating_sub(1));
+    let last = len.saturating_sub(1);
+    let (follows, was) = (app.explorer_follows(txn, dir), app.explorer.cursor);
+    let cursor = if follows { last } else { was.min(last) };
     app.explorer.cursor = cursor;
     // the view within the lines as they are now, with the cursor's line on it
     let top = app.explorer_top();
     let (top, shown) = app.with_explorer_lines(txn, dir, |l| {
-        let top = l.clamp(top);
+        let top = if follows { l.newest(top, was) } else { l.clamp(top) };
         let top = if cursor >= top.line && l.row_of(top, cursor) < l.view { top } else { l.show(top, cursor, 0) };
         (top, l.shown(top))
     });
     app.set_explorer_top(top);
     crate::ui::scroll_bar(buf, r, &t, focused, shown);
     let (width, height, wrapping) = (usize::from(content.width), usize::from(content.height), app.prefs.wrap);
-    let Some(view) = app.body_view(txn, dir) else { return };
-    // the rows on screen: each line's rows from the top on
-    let mut rows: Vec<(usize, Line<'static>)> = Vec::new();
+    // the rows on screen: each line's rows from the top on, and whether the cursor marks them
+    let mut rows: Vec<(usize, Line<'static>, bool)> = Vec::new();
     let (mut i, mut skip) = (top.line, top.part);
     while rows.len() < height && i < len {
-        if wrapping {
-            let left = height - rows.len();
-            rows.extend(view.wrapped(i, true, &t, width, skip, left).into_iter().map(|(l, _)| (i, l)));
+        let left = height - rows.len();
+        if messages {
+            let Some(m) = Message::new(app, txn, i) else { break };
+            let Rows { rows: parts, own } = m.rows(&t, width, wrapping, 0, skip, left);
+            rows.extend(parts.into_iter().enumerate().map(|(k, (l, _))| (i, l, k < own)));
         } else {
-            rows.push((i, view.window(i, true, &t, 0, width).0));
+            let Some(view) = app.body_view(txn, dir) else { return };
+            if wrapping {
+                rows.extend(view.wrapped(i, true, &t, width, skip, left).into_iter().map(|(l, _)| (i, l, true)));
+            } else {
+                rows.push((i, view.window(i, true, &t, 0, width).0, true));
+            }
         }
         (i, skip) = (i + 1, 0);
     }
-    for (row, (i, l)) in rows.iter().enumerate() {
+    for (row, (i, l, own)) in rows.iter().enumerate() {
         let (i, y) = (*i, content.y + row as u16);
-        let selected = focused && i == cursor;
+        let selected = focused && i == cursor && *own;
         let base = if selected { t.selected() } else { Style::default() };
         if selected {
             crate::ui::row_ground(buf, content, y, t.selected());

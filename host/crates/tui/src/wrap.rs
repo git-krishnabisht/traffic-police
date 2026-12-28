@@ -410,6 +410,38 @@ impl Lines<'_> {
         if h > view { at_bottom.max(Top { line, part: 0 }) } else { at_bottom }
     }
 
+    /// The top of a view that goes on to the last line as lines come, when its cursor was on line
+    /// `cursor`: all of the last line at the box's end, or its start when it is taller than the box.
+    /// Whoever reads on in such a line stays where they are in it.
+    pub fn newest(&mut self, top: Top, cursor: usize) -> Top {
+        let Some(last) = self.len.checked_sub(1) else { return Top::default() };
+        if cursor == last && top.line == last {
+            return self.clamp(top);
+        }
+        let end = self.last_top();
+        self.show(end, last, 0)
+    }
+
+    /// `j` and `k`: the cursor on the next line, or the one before, brought into view. In a line
+    /// taller than the box the view first moves a row at a time, to its end or back to its start.
+    /// (Until 0.5.3 such a line could not be read with them.)
+    pub fn step(&mut self, top: Top, cursor: usize, down: bool) -> (Top, usize) {
+        let Some(last) = self.len.checked_sub(1) else { return (Top::default(), 0) };
+        let (top, cursor) = (self.clamp(top), cursor.min(last));
+        let h = self.rows_of(cursor);
+        if h > self.view.max(1) {
+            // its rows from the box's first one of it on
+            let left = if cursor == top.line { h - top.part } else { h };
+            let below = cursor >= top.line && self.row_of(top, cursor) + left > self.view.max(1);
+            let above = cursor == top.line && top.part > 0;
+            if if down { below } else { above } {
+                return (self.scroll(top, if down { 1 } else { -1 }).0, cursor);
+            }
+        }
+        let next = if down { (cursor + 1).min(last) } else { cursor.saturating_sub(1) };
+        (self.show(top, next, 0), next)
+    }
+
     /// What is on row `y` of the box: the line, and which of its rows (none below the end).
     pub fn at(&mut self, top: Top, y: usize) -> Option<Top> {
         let mut t = top;
@@ -474,6 +506,54 @@ mod tests {
     use ratatui::style::Modifier;
 
     const LABEL_W: usize = 18;
+
+    /// Runs `f` over lines that take so many rows each, in a box `view` rows high.
+    fn with<R>(heights: &[usize], view: usize, f: impl FnOnce(&mut Lines) -> R) -> R {
+        f(&mut Lines { len: heights.len(), view, rows: &mut |i| heights[i] })
+    }
+
+    fn at(line: usize, part: usize) -> Top {
+        Top { line, part }
+    }
+
+    #[test]
+    fn a_view_that_follows_shows_the_newest_line() {
+        // all of it at the box's end, with what is above it
+        assert_eq!(with(&[1, 1, 3, 1, 4], 6, |l| l.newest(at(0, 0), 3)), at(2, 2));
+        // one that is taller than the box from its start, and there it stays when it is read on
+        let tall = [1, 1, 20];
+        assert_eq!(with(&tall, 6, |l| l.newest(at(0, 0), 1)), at(2, 0));
+        assert_eq!(with(&tall, 6, |l| l.newest(at(2, 5), 2)), at(2, 5));
+        assert_eq!(with(&tall, 6, |l| l.newest(at(2, 19), 2)), at(2, 14), "not past its end");
+        // until the next one comes
+        assert_eq!(with(&[1, 1, 20, 1], 6, |l| l.newest(at(2, 5), 2)), at(2, 15));
+        assert_eq!(with(&[1, 1], 6, |l| l.newest(at(0, 0), 0)), at(0, 0));
+        assert_eq!(with(&[], 6, |l| l.newest(at(3, 1), 3)), at(0, 0));
+    }
+
+    #[test]
+    fn a_line_taller_than_the_box_is_read_row_by_row() {
+        let heights = [1, 1, 8, 1, 1, 1, 1, 1];
+        let mut view = (at(0, 0), 0);
+        let mut steps = |down: bool, n: usize| {
+            for _ in 0..n {
+                view = with(&heights, 5, |l| l.step(view.0, view.1, down));
+            }
+            view
+        };
+        // to the tall one, then through it, then on
+        assert_eq!(steps(true, 2), (at(0, 0), 2));
+        assert_eq!(steps(true, 1), (at(1, 0), 2));
+        assert_eq!(steps(true, 4), (at(2, 3), 2), "its last row is on the box's last");
+        assert_eq!((steps(false, 1), steps(true, 1)), ((at(2, 2), 2), (at(2, 3), 2)));
+        assert_eq!(steps(true, 1), (at(2, 4), 3));
+        // back to it, it is read from its start again
+        assert_eq!(steps(false, 1), (at(2, 0), 2));
+        assert_eq!(steps(false, 1), (at(1, 0), 1));
+        // a line that fits is one step
+        assert_eq!(with(&[1, 4, 1], 5, |l| l.step(at(0, 0), 1, true)), (at(1, 0), 2));
+        assert_eq!(with(&[], 5, |l| l.step(at(0, 0), 0, true)), (at(0, 0), 0));
+    }
 
     fn rows(text: &str, width: usize, indent: usize, items: bool) -> Vec<String> {
         let t = Text { text: Cow::Borrowed(text), runs: Vec::new(), base: Style::default() };

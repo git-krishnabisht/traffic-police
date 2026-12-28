@@ -69,6 +69,29 @@ pub fn feed(app: &mut App, mode: &str, part_of: Option<&str>, messages: Vec<Valu
     source
 }
 
+/// More of a capture that [`feed`] started.
+pub fn feed_more(app: &mut App, source: SourceId, messages: Vec<Value>) {
+    let mut events = Vec::new();
+    let mut normalizer = Normalizer::new(source);
+    for (i, mut m) in messages.into_iter().enumerate() {
+        m["seq"] = json!(1_000 + i);
+        normalizer.message(serde_json::from_value(m).expect("a message"), &mut events);
+    }
+    app.ingest(events);
+}
+
+/// The handshake of a WebSocket that `client` opened at the app's first second, answered with
+/// `status`: its messages.
+pub fn socket(txn: u64, url: &str, client: &str, status: u16) -> Vec<Value> {
+    let upgrade = json!([["Upgrade", "websocket"], ["Connection", "Upgrade"]]);
+    vec![
+        json!({ "t": "req", "ts": NS_PER_SEC, "txn": txn, "method": "GET", "url": url, "headers": upgrade,
+            "client": { "kind": client } }),
+        json!({ "t": "resp", "ts": NS_PER_SEC + 20 * NS_PER_MS, "txn": txn, "status": status, "message": "",
+            "protocol": "http/1.1", "headers": if status == 101 { upgrade } else { json!([]) } }),
+    ]
+}
+
 /// A GET that was answered `ms` after the app's first second, by `client`: its messages.
 pub fn answered(txn: u64, ms: u64, url: &str, client: &str, thread: Value) -> Vec<Value> {
     let ts = |more: u64| json!(NS_PER_SEC + (ms + more) * NS_PER_MS);
