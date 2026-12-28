@@ -32,6 +32,7 @@ use crate::apps::Ask;
 use crate::bodycache::BodyJob;
 use crate::bodyview::BodyView;
 use crate::images::Images;
+pub use crate::leftoff::Back;
 use crate::picker::{Attach, InSession, Learned, Offer, Picked, pick_in_session, watch_apps};
 use crate::screen::Screen;
 pub use crate::sessions::Session;
@@ -140,6 +141,9 @@ impl Pacer {
 /// The most waiting input events taken in one turn of the loop, so that a flood of them still
 /// lets frames through.
 const WAITING_INPUT: usize = 256;
+
+/// The sessions that are kept are saved this often, and when the UI ends.
+const SAVED_EVERY: Duration = Duration::from_secs(5);
 
 /// The longest a turn of the loop takes in data before it reads input and draws again
 /// (ARCHITECTURE.md §5.2). What is left waits in the channel for the next turn, which comes at
@@ -396,6 +400,8 @@ async fn event_loop(
     let mut offer: Option<Offer> = None;
     let learned = Learned::default();
     let mut stop = StopSignals::new()?;
+    let mut saving = tokio::time::interval(SAVED_EVERY);
+    saving.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut pacer = Pacer::new(sessions.app().fps);
     // input or data changed what the next frame shows (the clock does that without a flag)
     let mut dirty = true;
@@ -424,9 +430,11 @@ async fn event_loop(
                 dirty = true;
                 pacer.reset();
             }
-            (id, batch) = sessions.next(), if sessions.any_live() => {
-                dirty |= batch.is_some() && sessions.shows(id);
-                sessions.take(id, batch);
+            (id, came) = sessions.next(), if sessions.any_live() => dirty |= sessions.take(id, came),
+            _ = saving.tick(), if sessions.any_kept() => {
+                for save in sessions.saves() {
+                    tokio::task::spawn_blocking(save);
+                }
             }
             Some((id, now)) = status.recv() => {
                 sessions.connection(id, now);
@@ -524,7 +532,9 @@ async fn event_loop(
                         loop {
                             tokio::select! {
                                 picked = &mut picker => break picked,
-                                (id, batch) = sessions.next(), if sessions.any_live() => sessions.take(id, batch),
+                                (id, came) = sessions.next(), if sessions.any_live() => {
+                                    sessions.take(id, came);
+                                }
                             }
                         }
                     };

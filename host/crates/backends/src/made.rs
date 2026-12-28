@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use traffic_police_adb::Device;
 use traffic_police_core::model::{SourceId, SourceInfo};
 use traffic_police_core::normalize::Normalizer;
-use traffic_police_core::session::{DeviceRecord, StreamSink};
+use traffic_police_core::session::{DeviceRecord, Past, StreamSink};
 use traffic_police_core::store::SourceIds;
 use traffic_police_core::{SessionEvent, Ts};
 use traffic_police_proto::BodyDir;
@@ -53,8 +53,9 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub fn new(capture: CaptureConfig) -> Writer {
-        Writer { seq: 0, capture }
+    /// Numbers them from the first, or after those of the source that is gone on with.
+    pub fn new(capture: CaptureConfig, past: Option<&Past>) -> Writer {
+        Writer { seq: past.map_or(0, |p| p.last_seq), capture }
     }
 
     pub fn next_seq(&mut self) -> u64 {
@@ -205,6 +206,23 @@ impl Made {
             normalizer: Normalizer::new(id),
             up: false,
             was: false,
+        }
+    }
+
+    /// The source that an earlier traffic-police made of the same process: it goes on, beside what
+    /// captures the process now.
+    pub fn again(past: &Past, p: &Process, capture: &CaptureConfig) -> Made {
+        Made {
+            id: past.source,
+            hello: msg::Hello {
+                config: Some(capture.clone()),
+                part_of: p.beside.as_ref().map(|(_, instance)| instance.clone()),
+                ..past.hello.clone()
+            },
+            device: past.device.clone(),
+            normalizer: Normalizer::resume_after(past.source, past.last_seq),
+            up: false,
+            was: true,
         }
     }
 

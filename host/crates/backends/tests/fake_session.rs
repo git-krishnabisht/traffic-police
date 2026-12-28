@@ -41,8 +41,18 @@ impl Session {
             LogdawgTarget { serial: Some(SERIAL.into()), package: Some(package.into()), ..LogdawgTarget::default() };
         let control = LogdawgControl { time: time.clone(), ..LogdawgControl::default() };
         tokio::spawn(run_logdawg(fake.client(), log, control, event_tx.clone()));
-        let capture =
-            run_session(fake.client(), target(package), ids, event_tx, command_rx, again_rx, status_tx, None, time);
+        let capture = run_session(
+            fake.client(),
+            target(package),
+            ids,
+            event_tx,
+            command_rx,
+            again_rx,
+            status_tx,
+            None,
+            time,
+            Vec::new(),
+        );
         Session { store, events, commands, again, status, task: tokio::spawn(capture) }
     }
 

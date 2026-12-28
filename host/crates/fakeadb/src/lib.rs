@@ -88,6 +88,9 @@ struct Dev {
     run_as_refused: HashSet<String>,
     /// `ro.boot.disable_runas` is 1: `run-as` works for no package.
     run_as_disabled: bool,
+    /// Android has not started yet, and the apps' files are locked until the device is unlocked.
+    starting: bool,
+    locked: bool,
     /// No process is debuggable (`jdwp:<pid>` is refused).
     no_debuggers: bool,
     clocks: Clocks,
@@ -207,6 +210,8 @@ impl FakeAdb {
                 flutter: HashSet::new(),
                 run_as_refused: HashSet::new(),
                 run_as_disabled: false,
+                starting: false,
+                locked: false,
                 no_debuggers: false,
                 clocks: Clocks { up: BASE_UP, wall: 1_790_000_000 * 100, since: Instant::now(), run: false, set: 0 },
                 stalled: None,
@@ -348,6 +353,11 @@ impl FakeAdb {
         self.with_device(serial, |d| {
             d.run_as_refused.insert(package.to_string());
         });
+    }
+
+    /// Android is `starting`, or has not been unlocked since: `run-as` finds no app's folder.
+    pub fn set_starting(&self, serial: &str, starting: bool, locked: bool) {
+        self.with_device(serial, |d| (d.starting, d.locked) = (starting, locked));
     }
 
     /// `ro.boot.disable_runas` is 1: `run-as` works for no package, and the device says so.
@@ -1113,6 +1123,8 @@ fn run_shell(d: &mut Dev, command: &str) -> (String, String, u8) {
         let package = unquote(package);
         return if d.run_as_disabled {
             (String::new(), "run-as: run-as is disabled from the kernel commandline\n".into(), 1)
+        } else if d.starting || d.locked {
+            (String::new(), format!("run-as: couldn't stat /data/user/0/{package}: No such file or directory\n"), 1)
         } else if d.run_as_refused.contains(&package) {
             (String::new(), format!("run-as: package not debuggable: {package}\n"), 1)
         } else if let Some(script) = what.strip_prefix("sh -c ") {
@@ -1157,6 +1169,7 @@ fn run_shell(d: &mut Dev, command: &str) -> (String, String, u8) {
                 "ro.product.model" => d.model.clone(),
                 "ro.product.cpu.abi" => "arm64-v8a".to_string(),
                 "ro.boot.disable_runas" if d.run_as_disabled => "1".to_string(),
+                "sys.boot_completed" if !d.starting => "1".to_string(),
                 _ => String::new(),
             };
             out.push_str(&value);

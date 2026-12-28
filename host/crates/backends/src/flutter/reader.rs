@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use traffic_police_adb::Adb;
 use traffic_police_core::backend::{BackendCommand, ConnectionStatus};
+use traffic_police_core::session::Past;
 use traffic_police_proto::frame::Frame;
 
 use super::find::{Trouble, Why};
@@ -164,9 +165,10 @@ impl Connection<'_> {
 }
 
 impl Reader {
-    /// A reader of the process, whose source begins when an isolate has answered.
-    pub fn new(ctx: &Ctx, process: Process, recording: bool) -> Reader {
-        let mut translator = Translator::new(process.clock.clone(), ctx.capture.clone());
+    /// A reader of the process, whose source begins when an isolate has answered: that of an
+    /// earlier traffic-police, when it read the same process.
+    pub fn new(ctx: &Ctx, process: Process, recording: bool, past: Option<Past>) -> Reader {
+        let mut translator = Translator::new(process.clock.clone(), ctx.capture.clone(), past.as_ref());
         if process.beside.is_some() {
             // its requests are OkHttp's, which the app's capture has
             translator.leave_out("package:ok_http");
@@ -174,7 +176,10 @@ impl Reader {
         Reader {
             adb: ctx.adb.clone(),
             out: ctx.out.clone(),
-            made: Made::new(&ctx.ids, &process, "flutter", &ctx.capture),
+            made: match &past {
+                Some(p) => Made::again(p, &process, &ctx.capture),
+                None => Made::new(&ctx.ids, &process, super::MODE, &ctx.capture),
+            },
             translator,
             process,
             recording,

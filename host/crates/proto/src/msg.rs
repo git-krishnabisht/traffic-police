@@ -326,6 +326,10 @@ pub struct Req {
     pub marks: Vec<(String, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conn: Option<Conn>,
+    /// What the app's VM service or its web page calls the request, where traffic-police made this
+    /// message from what they say: the next one that reads them goes on with it.
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

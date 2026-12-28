@@ -26,6 +26,10 @@ traffic-police doctor -p com.example.app
   library, or start with `--mode attach`.
 - **DETACHED "another traffic-police took over":** a second traffic-police connected to the same
   process. Pick the app again (`A`) to take it back.
+- **"not kept when you quit: another traffic-police has this app's session":** two of them watch the
+  same app, and the first one has [what is kept of it](commands.md#when-you-quit). Quit that one, and
+  start this one again. Any other reason there comes from the disk: it is full, say, or the folder
+  cannot be written.
 - **The graph moves, but the list is empty:** the graph counts every byte of the app, also what goes
   past the HTTP clients that can be read. The list then says how much that is, and why when it is
   known. `doctor` looks at each part of the app.
@@ -46,6 +50,8 @@ traffic-police doctor -p com.example.app
 - **FAILED "... is not debuggable (run-as refused)":** attach mode works only with debuggable
   builds. A release build cannot be attached to, and neither can apps on a device where `run-as` is
   disabled.
+- **WAITING "... is starting…" or "unlock the device":** after a restart Android keeps the apps' files
+  locked until it is ready and you have unlocked the device once. Then it goes on by itself.
 - **FAILED "the agent did not start in ...":** the reason after the colon comes from the app's log
   (`adb logcat --pid=<pid>` shows all of it). An agent stays in a process until it exits, so restart
   the app (or use `--launch`) before trying again.

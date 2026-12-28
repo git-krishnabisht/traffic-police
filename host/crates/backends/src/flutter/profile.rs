@@ -13,6 +13,9 @@ use std::time::Duration;
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
+use traffic_police_core::Ts;
+use traffic_police_core::model::TxnState;
+use traffic_police_core::session::Past;
 use traffic_police_proto::BodyDir;
 use traffic_police_proto::frame::Frame;
 use traffic_police_proto::msg::{
@@ -195,17 +198,47 @@ pub struct Translator {
     isolates: HashMap<String, (String, i64)>,
     /// Local ports seen: a connection seen again was reused.
     connections: HashSet<String>,
+    /// The profile has every request since the app started. Those from before this time that are
+    /// not known here were listed by an earlier traffic-police, and cleared.
+    cleared: Ts,
+}
+
+/// What the entry `id` of an isolate is called in what is recorded, for the next traffic-police.
+fn reference(isolate: &str, id: &str) -> String {
+    format!("{isolate} {id}")
+}
+
+/// What was sent of the entries that an earlier traffic-police read.
+fn entries(past: &Past) -> HashMap<(String, String), Entry> {
+    let txns: HashMap<u64, _> = past.txns.iter().map(|t| (t.key.txn, t)).collect();
+    let known = |(name, txn): (&String, &u64)| {
+        let (isolate, id) = name.split_once(' ')?;
+        let t = txns.get(txn)?;
+        let of_events = |m: &&(String, Ts)| EVENTS.iter().any(|(_, mark)| *mark == m.0);
+        let entry = Entry {
+            txn: *txn,
+            req: true,
+            resp: t.resp.is_some(),
+            events: t.marks.iter().filter(of_events).count(),
+            req_ended: t.marks.iter().any(|(m, _)| m == "req_body_end"),
+            ending: false,
+            finished: matches!(t.state, TxnState::Complete | TxnState::Failed),
+        };
+        Some(((isolate.to_string(), id.to_string()), entry))
+    };
+    past.refs.iter().filter_map(known).collect()
 }
 
 /// The phases dart:io's events mark the end of (research notes: each fires as its phase ends).
+const EVENTS: [(&str, &str); 4] = [
+    ("Connection established", "connect_end"),
+    ("Request sent", "req_headers_end"),
+    ("Waiting (TTFB)", "resp_headers_start"),
+    ("Content Download", "resp_body_end"),
+];
+
 fn mark_of(event: &str) -> Option<&'static str> {
-    match event {
-        "Connection established" => Some("connect_end"),
-        "Request sent" => Some("req_headers_end"),
-        "Waiting (TTFB)" => Some("resp_headers_start"),
-        "Content Download" => Some("resp_body_end"),
-        _ => None,
-    }
+    EVENTS.iter().find(|(name, _)| *name == event).map(|(_, mark)| *mark)
 }
 
 /// `{name: [values…]}` as pairs, in the profile's order (dart:io keeps no order across names;
@@ -240,16 +273,19 @@ fn error_info(text: &str) -> ErrorInfo {
 }
 
 impl Translator {
-    pub fn new(clock: Timeline, capture: CaptureConfig) -> Translator {
+    /// `past` is what an earlier traffic-police read of the same process.
+    pub fn new(clock: Timeline, capture: CaptureConfig, past: Option<&Past>) -> Translator {
+        let ports = past.iter().flat_map(|p| &p.txns).filter_map(|t| t.conn.as_ref()?.id.clone());
         Translator {
             clock,
-            w: Writer::new(capture),
+            w: Writer::new(capture, past),
             dart: None,
             leave: None,
-            next_txn: 1,
-            entries: HashMap::new(),
+            next_txn: past.map_or(1, |p| p.last_numbers().0 + 1),
+            entries: past.map(entries).unwrap_or_default(),
             isolates: HashMap::new(),
-            connections: HashSet::new(),
+            connections: ports.collect(),
+            cleared: past.and_then(|p| p.cleared).map_or(0, |c| c.ts),
         }
     }
 
@@ -303,7 +339,8 @@ impl Translator {
         if !self.entries.contains_key(&key) {
             let txn = self.next_txn;
             self.next_txn += 1;
-            self.entries.insert(key.clone(), Entry { txn, ..Entry::default() });
+            let finished = e["startTime"].as_i64().is_some_and(|start| self.ts(start) < self.cleared);
+            self.entries.insert(key.clone(), Entry { txn, finished, ..Entry::default() });
         }
         if self.leave.is_some() && e["request"]["connectionInfo"]["package"].as_str() == self.leave {
             self.entries.get_mut(&key).expect("present").finished = true;
@@ -331,7 +368,6 @@ impl Translator {
                     .collect()
             })
             .unwrap_or_default();
-        let event_count = e["events"].as_array().map_or(0, Vec::len);
 
         if !req_sent {
             if !ready {
@@ -382,17 +418,18 @@ impl Translator {
                 }),
                 marks,
                 conn,
+                reference: Some(reference(isolate, id)),
             });
             out.push(self.w.json(req));
             let en = self.entries.get_mut(&key).expect("present");
             en.req = true;
-            en.events = event_count;
+            en.events = events.len();
         } else {
             let done = self.entries[&key].events;
             for (t, m) in events.iter().skip(done) {
                 self.w.mark(txn, *t, m, out);
             }
-            self.entries.get_mut(&key).expect("present").events = event_count.max(done);
+            self.entries.get_mut(&key).expect("present").events = events.len().max(done);
         }
 
         if let Some(end) = e["endTime"].as_i64()
@@ -545,7 +582,7 @@ mod tests {
     /// A GET as dart:io reports it over three polls: sent, answered, done.
     #[test]
     fn a_dart_io_get_becomes_one_transaction() {
-        let mut t = Translator::new(clock(1_790_000_000_000_000_000), CaptureConfig::default());
+        let mut t = Translator::new(clock(1_790_000_000_000_000_000), CaptureConfig::default(), None);
         t.dart = Some("3.13.5".into());
         t.isolate("isolates/1", "main", 1);
         let base = json!({ "type": "@HttpProfileRequest", "id": "-42", "isolateId": "isolates/1", "method": "GET",
@@ -614,7 +651,7 @@ mod tests {
 
     #[test]
     fn errors_fail_and_an_upgrade_is_done() {
-        let mut t = Translator::new(clock(0), CaptureConfig::default());
+        let mut t = Translator::new(clock(0), CaptureConfig::default(), None);
         let failed = json!({ "id": "7", "isolateId": "isolates/1", "method": "GET", "uri": "https://nope.invalid/",
             "startTime": 1000, "endTime": 2000,
             "request": { "error": "SocketException: Failed host lookup: 'nope.invalid'" } });
@@ -638,7 +675,7 @@ mod tests {
     #[test]
     fn bodies_over_the_cap_are_cut_and_counted() {
         let cfg = CaptureConfig { body_cap: 100_000, ..CaptureConfig::default() };
-        let mut t = Translator::new(clock(0), cfg);
+        let mut t = Translator::new(clock(0), cfg, None);
         let body: Vec<u8> = (0..150_000u32).map(|i| (i % 7) as u8).collect();
         let e = json!({ "id": "9", "isolateId": "isolates/1", "method": "POST", "uri": "http://10.0.2.2:8080/up",
             "startTime": 1, "endTime": 2, "request": { "headers": {}, "contentLength": 150000 },
@@ -663,7 +700,7 @@ mod tests {
     /// Beside an agent, a request that a Dart package makes through OkHttp is there already.
     #[test]
     fn requests_of_a_package_can_be_left_out() {
-        let mut t = Translator::new(clock(0), CaptureConfig::default());
+        let mut t = Translator::new(clock(0), CaptureConfig::default(), None);
         t.leave_out("package:ok_http");
         let entry = |id: &str, package: &str| {
             json!({ "id": id, "isolateId": "isolates/1", "method": "GET", "uri": "https://api.example.com/", "startTime": 1,
@@ -683,7 +720,7 @@ mod tests {
     #[test]
     fn bodies_are_read_as_bytes_up_to_the_cap() {
         let cfg = CaptureConfig { body_cap: 1 << 20, capture_request_bodies: false, ..CaptureConfig::default() };
-        let t = Translator::new(clock(0), cfg);
+        let t = Translator::new(clock(0), cfg, None);
         let body: Vec<u8> = (0..3 << 20).map(|i: u32| (i % 251) as u8).collect();
         let entry = json!({ "id": "9", "isolateId": "isolates/1", "method": "POST", "uri": "http://10.0.2.2:8080/up",
             "requestBody": [1, 2, 3], "responseBody": body, "response": { "statusCode": 200 } });

@@ -56,6 +56,14 @@ impl GraphSource {
         }
     }
 
+    /// What [`GraphSource::parse`] reads.
+    pub fn name(self) -> &'static str {
+        match self {
+            GraphSource::AppTotal => "app",
+            GraphSource::Captured => "requests",
+        }
+    }
+
     pub fn toggled(self) -> Self {
         match self {
             GraphSource::AppTotal => GraphSource::Captured,

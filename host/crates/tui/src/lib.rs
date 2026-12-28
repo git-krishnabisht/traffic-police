@@ -14,6 +14,7 @@ pub mod explorer;
 pub mod graph;
 pub mod images;
 pub mod input;
+mod leftoff;
 pub mod logdawg;
 pub mod messages;
 pub mod palette;

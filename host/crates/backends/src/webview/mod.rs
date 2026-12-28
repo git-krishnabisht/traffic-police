@@ -21,6 +21,7 @@ use traffic_police_adb::{Adb, Device};
 use traffic_police_core::SessionEvent;
 use traffic_police_core::backend::BackendCommand;
 use traffic_police_core::model::SourceId;
+use traffic_police_core::session::Past;
 use traffic_police_proto::frame::Frame;
 
 use crate::beside::{Commands, Ctx, Heard, Reads, say_why, unless_told};
@@ -28,6 +29,9 @@ use crate::clock::DeviceClock;
 use crate::made::{Made, Out, Process};
 use cdp::{Cdp, Message};
 use network::{Ask, Key, Translator};
+
+/// What a source is called that was read this way.
+pub(crate) const MODE: &str = "webview";
 
 /// How often to look for the socket while nothing says that there is one: an app may let its
 /// pages be read (`setWebContentsDebuggingEnabled`) long after it loaded its WebView.
@@ -74,12 +78,16 @@ enum Asked {
 
 impl Reader {
     /// A reader of the process, whose source begins when its WebView has answered.
-    pub fn new(ctx: &Ctx, process: Process, recording: bool) -> Reader {
+    /// That source is an earlier traffic-police's, when it read the same process.
+    pub fn new(ctx: &Ctx, process: Process, recording: bool, past: Option<Past>) -> Reader {
         Reader {
             adb: ctx.adb.clone(),
             out: ctx.out.clone(),
-            made: Made::new(&ctx.ids, &process, "webview", &ctx.capture),
-            translator: Translator::new(process.clock.clone(), ctx.capture.clone(), recording),
+            made: match &past {
+                Some(p) => Made::again(p, &process, &ctx.capture),
+                None => Made::new(&ctx.ids, &process, MODE, &ctx.capture),
+            },
+            translator: Translator::new(process.clock.clone(), ctx.capture.clone(), recording, past.as_ref()),
             process,
             said: false,
         }

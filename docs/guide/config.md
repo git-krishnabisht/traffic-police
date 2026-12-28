@@ -181,6 +181,7 @@ In `[storage]`:
 |---|---|---|
 | `memory` | `"256mb"` | Body bytes kept in memory, of all attached apps together, before the rest goes to disk |
 | `spill_dir` | the system's temporary directory | Where that goes (a private directory, removed on exit) |
+| `keep_sessions` | `7` | The days an app's session is kept after you last used it, to [go on where you left off](commands.md#when-you-quit): 1 to 365. With `0` nothing is kept when you quit, and what is there already is removed |
 
 ### The gap between boxes
 

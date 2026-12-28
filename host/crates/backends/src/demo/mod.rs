@@ -1361,6 +1361,7 @@ impl DemoDevice {
                 body: None,
                 marks: vec![("call_start".into(), at)],
                 conn: None,
+                reference: None,
             }),
         );
         let open = at + 42 * MS;
@@ -1467,6 +1468,7 @@ impl DemoDevice {
                 body: body_info,
                 marks,
                 conn: Some(conn.clone()),
+                reference: None,
             }),
         );
         self.mark(t, txn, "req_headers_start");

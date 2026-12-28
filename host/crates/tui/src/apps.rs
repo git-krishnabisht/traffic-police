@@ -89,6 +89,8 @@ pub struct Attached {
     pub new: usize,
     /// A file is being written from it.
     pub writes: bool,
+    /// Its session is kept: once it is attached again, it goes on.
+    pub kept: bool,
 }
 
 /// An app that can be attached, for its line in the list.
@@ -211,6 +213,7 @@ impl App {
             requests: self.store.len(),
             new: self.store.len().saturating_sub(seen),
             writes: !self.exports.is_empty(),
+            kept: self.saved.is_some(),
         }
     }
 
@@ -335,7 +338,7 @@ impl App {
         if a.writes {
             return self.flash(format!("a file is being written from {}: detach it after that", a.process));
         }
-        if a.requests == 0 {
+        if a.requests == 0 || a.kept {
             self.ask = Some(Ask::Detach(a.id));
             return;
         }

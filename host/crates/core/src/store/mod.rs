@@ -8,7 +8,7 @@ pub mod body;
 pub mod spill;
 pub mod traffic;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -32,6 +32,11 @@ pub struct SourceIds(Arc<AtomicU32>);
 impl SourceIds {
     pub fn next(&self) -> SourceId {
         self.0.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// `id` is taken (a session that goes on has its sources already): the next ones come after it.
+    pub fn past(&self, id: SourceId) {
+        self.0.fetch_max(id.saturating_add(1), Ordering::Relaxed);
     }
 }
 
@@ -107,6 +112,7 @@ pub struct SessionStore {
     logs: crate::logdawg::LogStore,
     /// What the slot of a request let go holds ([`SessionStore::forget`]), one for all of them.
     gone: Option<Arc<Transaction>>,
+    pins: BTreeSet<TxnIdx>,
 }
 
 /// Approximate size of a header block on the wire (for the captured-traffic series).
@@ -190,13 +196,13 @@ impl SessionStore {
         self.sources.get(&id)
     }
 
-    /// The source that came last, not counting those that are a part of another
-    /// ([`SessionStore::parts`]). (Until 0.5.3 the one that started last by its device's clock,
+    /// The source that is captured now, or that came last, not counting those that are a part of
+    /// another ([`SessionStore::parts`]). (Until 0.5.3 the one that started last by its device's clock,
     /// which begins again when the device is started again: an app that was captured from then on
     /// was said to be detached.)
     pub fn current_source(&self) -> Option<&SourceInfo> {
-        let newest = || self.sources.values().rev();
-        newest().find(|s| s.part_of.is_none()).or_else(|| newest().next())
+        let apps = || self.sources.values().rev().filter(|s| s.part_of.is_none());
+        apps().find(|s| s.ended.is_none()).or_else(|| apps().next()).or_else(|| self.sources.values().next_back())
     }
 
     /// What is read of the source's process beside it now: its Dart side, its web pages.
@@ -330,12 +336,34 @@ impl SessionStore {
     pub fn set_pinned(&mut self, idx: TxnIdx, on: bool) {
         self.generation += 1;
         self.touch(idx).pinned = on;
+        match on {
+            true => self.pins.insert(idx),
+            false => self.pins.remove(&idx),
+        };
+    }
+
+    /// The requests that are pinned. (Asked for every few seconds, so not looked for among all.)
+    pub fn pinned(&self) -> impl Iterator<Item = &Arc<Transaction>> {
+        self.pins.iter().map(|i| &self.txns[*i as usize]).filter(|t| t.pinned)
     }
 
     fn touch(&mut self, idx: TxnIdx) -> &mut Transaction {
         let t = Arc::make_mut(&mut self.txns[idx as usize]);
         t.rev = self.generation;
         t
+    }
+
+    /// A request that was open when its app went out of reach is open again: the app is back.
+    fn reopen(&mut self, idx: TxnIdx) {
+        let t = self.touch(idx);
+        t.end = None;
+        t.state = if t.resp.is_some() {
+            TxnState::Receiving
+        } else if !t.placeholder && matches!(t.req_body.state, BodyState::Pending | BodyState::Streaming) {
+            TxnState::Sending
+        } else {
+            TxnState::Waiting
+        };
     }
 
     fn lane_for(&mut self, thread: &ThreadInfo) -> u32 {
@@ -409,10 +437,33 @@ impl SessionStore {
             return;
         }
         self.generation += 1;
+        // what was open when the app went out of reach, and goes on now that it is back: a web
+        // page's socket with its next message
+        if let Some(key) = event.txn_key()
+            && let Some(&i) = self.index.get(&key)
+            && self.txns[i as usize].state == TxnState::Detached
+            && self.sources.get(&key.source).is_some_and(|s| s.ended.is_none())
+        {
+            self.reopen(i);
+        }
         match event {
             // `apply` gives these to the log
             SessionEvent::Logs(_) | SessionEvent::LogInfo(_) => {}
             SessionEvent::SourceUp(info) => {
+                // The same process again, after the device was unplugged or traffic-police was
+                // closed: what ended with the connection is still open, and the app says next how
+                // it went on. (Not what a page loads: nobody tells what became of that.)
+                if let Some((down, _)) = self.sources.get(&info.id).and_then(|s| s.ended.as_ref())
+                    && info.mode != "webview"
+                {
+                    let cut = |t: &Transaction| {
+                        t.key.source == info.id && t.state == TxnState::Detached && t.end == Some(*down)
+                    };
+                    let open: Vec<usize> = (0..self.txns.len()).filter(|&i| cut(&self.txns[i])).collect();
+                    for i in open {
+                        self.reopen(i as TxnIdx);
+                    }
+                }
                 self.see(info.started);
                 // the device's clock at the handshake is device time that has certainly passed
                 if let Some((ts, _)) = info.clock {
@@ -808,6 +859,61 @@ mod tests {
         let mut alone = SessionStore::new();
         alone.apply(SessionEvent::SourceUp(Box::new(part(2, "flutter"))));
         assert_eq!(alone.current_source().map(|s| s.id), Some(2));
+    }
+
+    /// The device was unplugged, or traffic-police was closed, and the app is attached to again: a
+    /// request that was open then is open again, and gets its end when it has one. (Until
+    /// 2026-12-29 it stayed detached, whatever came for it.)
+    #[test]
+    fn what_was_open_goes_on_when_its_app_is_back() {
+        let key = |source, txn| TxnKey { source, txn };
+        let mark = |source, txn, at| SessionEvent::Mark { key: key(source, txn), at, name: "call_start".into() };
+        let down = |source, at| SessionEvent::SourceDown { source, at, reason: "the device was unplugged".into() };
+        let web =
+            |started| SourceInfo { mode: "webview".into(), part_of: Some("i".into()), ..source(2, started, started) };
+        let mut s = SessionStore::new();
+        s.apply(SessionEvent::SourceUp(Box::new(source(1, 1_000, 1_000))));
+        s.apply(SessionEvent::SourceUp(Box::new(web(1_000))));
+        s.apply_all([mark(1, 1, 1_100), mark(1, 2, 1_200), mark(2, 1, 1_300), mark(2, 2, 1_300)]);
+        s.apply(SessionEvent::Completed { key: key(1, 2), at: 1_250 });
+        s.apply_all([down(2, 2_000), down(1, 2_000)]);
+        let states = |s: &SessionStore| s.txns().iter().map(|t| (t.state, t.end)).collect::<Vec<_>>();
+        let cut = (TxnState::Detached, Some(2_000));
+        assert_eq!(states(&s), [cut, (TxnState::Complete, Some(1_250)), cut, cut]);
+
+        s.apply(SessionEvent::SourceUp(Box::new(source(1, 3_000, 3_000))));
+        s.apply(SessionEvent::SourceUp(Box::new(web(3_000))));
+        assert_eq!(states(&s)[0], (TxnState::Waiting, None), "the app says how it went on");
+        assert_eq!(states(&s)[1], (TxnState::Complete, Some(1_250)));
+        assert_eq!(states(&s)[2..], [cut, cut], "nobody says what became of a page's request");
+        let message = SessionEvent::WsMessage {
+            key: key(2, 2),
+            at: 3_500,
+            out: false,
+            op: "text".into(),
+            size: 2,
+            data: Bytes::from_static(b"hi"),
+            truncated: false,
+            code: None,
+            reason: None,
+        };
+        s.apply(message.clone());
+        assert_eq!(states(&s)[2..], [cut, (TxnState::Waiting, None)], "but a socket that still talks is open");
+        s.apply(SessionEvent::Completed { key: key(1, 1), at: 3_600 });
+        assert_eq!(states(&s)[0], (TxnState::Complete, Some(3_600)));
+        // what comes late, for a source that is not back, changes nothing about its end
+        s.apply(down(2, 4_000));
+        s.apply(message);
+        assert_eq!(states(&s)[3], (TxnState::Detached, Some(4_000)));
+    }
+
+    /// A session that goes on has its sources already, and the next ones do not take their ids.
+    #[test]
+    fn ids_go_on_after_those_that_are_taken() {
+        let ids = SourceIds::default();
+        ids.past(4);
+        ids.past(2);
+        assert_eq!((ids.next(), ids.next()), (5, 6));
     }
 
     /// A web page's request is listed when it starts; what the network stack added to it (its

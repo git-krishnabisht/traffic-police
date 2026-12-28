@@ -199,6 +199,7 @@ Sent when a transaction starts: OkHttp network-interceptor entry, or the first H
 - `marks` carries timing marks that happened before the transaction existed (OkHttp resolves DNS and connects before network interceptors run). Marks after `req` arrive as `mark` events.
 - `stack` is capped at the configured depth (default 64) after removing the runtime's own frames; `stack_truncated` says whether frames were cut.
 - `conn` MAY appear on `req` (OkHttp: the connection already exists when network interceptors run) or on `resp` (HttpURLConnection). The host keeps the latest.
+- `ref` is not sent by an app. The host sets it in a `req` that it makes itself, from what the app's Dart VM service or its web page says (ARCHITECTURE.md §5.18): what those call the request. A kept session (§10) is gone on with by it.
 
 `Conn` object:
 
@@ -697,6 +698,7 @@ Frame types inside the gzip stream:
 | 19 | JSON `{"t":"annotations", "pins":[{"source":N,"txn":T}], "markers":[{"at":…,"kind":"pause","label":…}], "notes":{}}` — written when a recording finishes; may repeat, and the last one wins. Marker kinds: `pause`, `resume`, `note` |
 | 20 | JSON `{"t":"log", "info":{"device":…, "package":…, "uid":…, "processes":[[pid, name], …]}, "lines":[[ts, wall_ms, pid, tid, uid, level, buffer, tag, message], …]}` — the device's log (Logdawg, ARCHITECTURE.md 5.17), before the annotations: `info` in the first frame, then lines in batches of up to 2,000 lines and 4 MiB. `ts` is on the session's line of time, as the requests are once `ts_offset` is added, `uid` may be null, `level` is logcat's letter (`V` … `A`), `buffer` logcat's id. Readers skip a line that is not one; readers before type 20 skip the frames |
 
+- **Kept sessions.** The host also keeps the sessions of its UI, to go on with them later (ARCHITECTURE.md §5.19). Those files are for this computer only: the same frames, without the magic and the gzip, in `stream-<n>.bin` (types 1, 2, 16, 17 and 18) and `log-<n>.bin` (type 20). The source numbers in them are the session's own and stay. After a clear a stream begins with the sources that are attached, whose records have `"cleared":{"seq":…, "ts":…}`: the last frame before it, and when it was, on the session's line of time.
 - Source numbers are the writing host's; a reader gives sources its own numbers (pins are mapped along).
 - All times of a session are on one line, so that what came later is later on it, also after the device was started again. The frames, the `hello` and the end of a source are as the device sent them, and a reader adds the source's `ts_offset` to each of their times. The log's lines (type 20) and the markers (type 19) are on that line already. A reader that does not know `ts_offset` (up to 0.5.3) shows such a source at its device's own times.
 - The log (type 20) comes from the UI's `e` menu: all of it, or with some requests the lines from the first one's start to the last one's end.

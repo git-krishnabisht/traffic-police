@@ -24,12 +24,12 @@ use traffic_police_adb::{Adb, Device, DeviceList};
 use traffic_police_core::SessionEvent;
 use traffic_police_core::backend::{BackendCommand, ConnectionStatus};
 use traffic_police_core::model::SourceId;
-use traffic_police_core::session::StreamSink;
+use traffic_police_core::session::{Past, StreamSink};
 use traffic_police_core::store::SourceIds;
 use traffic_police_proto::msg;
 
 use crate::attach::{Problem, start_app};
-use crate::beside::{Commands, Ctx, Heard, Reads, WebSide, say_why, unless_told};
+use crate::beside::{Commands, Ctx, Heard, Reads, WebSide, say_why, take_past, unless_told};
 use crate::clock::{DeviceClock, SessionTime, Timeline};
 use crate::device::{DeviceTarget, ENDED, EXITED, Exited, Launch, choose_device, find_pid, set_status};
 use crate::made::{Out, Process};
@@ -39,6 +39,9 @@ use reader::End;
 pub use find::{Service, Trouble, check, vm_service_uri};
 pub(crate) use reader::Reader;
 pub use vm::ws_target;
+
+/// What a source is called that was read this way.
+pub(crate) const MODE: &str = "flutter";
 
 /// How often to look for the app, and for its VM service's address.
 const LOOK: Duration = Duration::from_secs(1);
@@ -92,6 +95,8 @@ struct Run {
     reader: Option<Reader>,
     /// The app exited, and its next start is waited for.
     exited: Option<Exited>,
+    /// What an earlier traffic-police read of its last process, which may still run.
+    past: Vec<Past>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -104,6 +109,7 @@ pub async fn run_flutter(
     status: watch::Sender<ConnectionStatus>,
     log: Option<Arc<dyn StreamSink>>,
     time: SessionTime,
+    past: Vec<Past>,
 ) {
     let mut commands = Commands::new(commands);
     let mut run = Run {
@@ -115,7 +121,8 @@ pub async fn run_flutter(
         target,
         status,
         reader: None,
-        exited: None,
+        exited: (!past.is_empty()).then(Exited::now),
+        past,
     };
     let (why, said) = loop {
         let (said, d) = match run.look(&mut commands).await {
@@ -224,12 +231,17 @@ impl Run {
             let (info, clock) = facts.map_err(|e| format!("cannot read the device's clock: {e}"))?;
             // (the times that are made here are on the session's line as they are)
             let by = self.ctx.out.time.shows(&device.serial, clock.ts());
+            // the process that was captured last still runs: what is there of it goes on
+            let mut past = std::mem::take(&mut self.past);
+            past.retain(|p| p.hello.app.pid == pid && self.ctx.out.time.same_boot());
+            let web = take_past(&mut past, crate::webview::MODE);
+            let past = take_past(&mut past, MODE);
             let clock = Timeline::new(&clock.moved(by));
             let package = self.target.package.clone();
             let process = Process { device: device.clone(), package, name, pid, info, clock, by, beside: None };
-            let mut r = Reader::new(&self.ctx, process, self.recording);
+            let mut r = Reader::new(&self.ctx, process, self.recording, past);
             r.status = Some(self.status.clone());
-            r.web = self.target.beside.webview.then(|| WebSide::new(self.ctx.clone()));
+            r.web = self.target.beside.webview.then(|| WebSide::new(self.ctx.clone(), web));
             self.reader = Some(r);
         }
         let r = self.reader.as_mut().expect("just made");

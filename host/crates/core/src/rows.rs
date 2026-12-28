@@ -59,6 +59,11 @@ impl Column {
             Column::Client => "Client",
         }
     }
+
+    /// As the settings name it: `status`, `req-size`.
+    pub fn name(self) -> String {
+        self.title().to_ascii_lowercase().replace(' ', "-")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,8 +87,13 @@ impl Sort {
             return None;
         }
         let all = Column::DEFAULT.into_iter().chain(Column::OPTIONAL);
-        let column = all.into_iter().find(|c| c.title().to_ascii_lowercase().replace(' ', "-") == name)?;
+        let column = all.into_iter().find(|c| c.name() == name)?;
         Some(Sort { column, descending })
+    }
+
+    /// What [`Sort::parse`] reads.
+    pub fn name(self) -> String {
+        format!("{}{}", self.column.name(), if self.descending { " desc" } else { "" })
     }
 }
 

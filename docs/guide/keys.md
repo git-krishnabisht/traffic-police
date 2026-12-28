@@ -188,9 +188,9 @@ The form's last line lists the captured requests that the rule's match selects.
 | `:` | the command palette: every command by name, and the graph's styles and layouts |
 | `Ctrl+T` then `l` (or `:apps`) | lists the [apps](commands.md#several-apps-at-once): go to an attached one, and it is as you left it, or attach another that runs |
 | `A` (or `:app`) | attaches [another app](commands.md#several-apps-at-once), beside the ones that are attached |
-| `x` | clears the session (asks first) |
+| `x` | clears the session (asks first), also what is [kept of it](commands.md#when-you-quit) |
 | `?` | help |
-| `:q` `Enter` | quits, as in Neovim (`:q!`, `:qa`, `:wq` and `:x` too), also in the device and app pickers |
+| `:q` `Enter` | quits, as in Neovim (`:q!`, `:qa`, `:wq` and `:x` too), also in the device and app pickers. The next time, an app goes on [where you left off](commands.md#when-you-quit) |
 
 ## The mouse
 

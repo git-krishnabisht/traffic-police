@@ -624,6 +624,12 @@ pub struct App {
     pub palette: Option<crate::palette::Palette>,
     /// The captured stream, for saving the session (`e`).
     pub session_log: Option<Arc<traffic_police_core::session::SessionLog>>,
+    /// Where the session is kept when traffic-police is closed, if it is.
+    pub(crate) saved: Option<Arc<traffic_police_core::kept::Saved>>,
+    /// The layout as `config.toml` has it, before keys changed it ([`App::looks`]).
+    pub(crate) configured: serde_json::Value,
+    /// The place in the request that was open when traffic-police was closed, until it is drawn.
+    pub(crate) detail_at: Option<(TxnIdx, crate::leftoff::Place)>,
     /// Files being written on workers, and those queued for the event loop to start.
     pub(crate) exports: Vec<Exporting>,
     pub(crate) export_jobs: Vec<crate::share::ExportJob>,
@@ -697,17 +703,17 @@ pub struct App {
     pub editor_request: Option<(PathBuf, u32)>,
     pub area: Rect,
     frozen: Option<Box<Frozen>>,
-    live_anchor: Option<(Ts, Instant)>,
+    pub(crate) live_anchor: Option<(Ts, Instant)>,
     bodies: BodyCache,
     /// The Overview's JWT scan of a body: the token found, by body, for the body's content then
     /// ([`body_key`]).
     jwt_scans: std::collections::HashMap<(TxnIdx, BodyDir), (u64, Option<String>)>,
     last_click: Option<(Instant, u16, u16)>,
     drag: Option<Drag>,
-    follow_list: bool,
+    pub(crate) follow_list: bool,
     /// The user went to the bottom (G) with a request open: the list, and so the open request,
     /// follows new ones until the cursor moves away.
-    follow_open: bool,
+    pub(crate) follow_open: bool,
 }
 
 impl App {
@@ -752,6 +758,9 @@ impl App {
             clipboard: crate::share::ClipboardMode::default(),
             copied: None,
             session_log: None,
+            saved: None,
+            configured: serde_json::Value::Null,
+            detail_at: None,
             exports: Vec::new(),
             export_jobs: Vec::new(),
             quit_when_written: false,
@@ -1298,6 +1307,7 @@ impl App {
         self.images = other.images.like();
         self.others = other.others.clone();
         self.area = other.area;
+        self.configured = other.configured.clone();
     }
 
     /// Another session comes to the screen. What was over this one closes, and the rest is as it
@@ -1310,7 +1320,20 @@ impl App {
     }
 
     pub(crate) fn clear_session(&mut self) {
-        self.store = self.store.restarted();
+        // (until 0.5.3 a session saved to a file after this still had what was cleared)
+        if let Some(log) = &self.session_log
+            && let Err(e) = log.clear(self.store.latest())
+        {
+            tracing::warn!("the recording was not cleared: {e}");
+        }
+        self.begin_with(self.store.restarted());
+        self.flash("session cleared");
+    }
+
+    /// Shows this store from now on. How the UI is set up stays; what it knew of the one before
+    /// goes.
+    pub(crate) fn begin_with(&mut self, store: SessionStore) {
+        self.store = store;
         self.logdawg.reset();
         self.stop_searches();
         // the filter, the sort and what is collapsed stay, as the bar and the header show them
@@ -1332,12 +1355,16 @@ impl App {
         self.graph.pinned_right = None;
         self.graph.cursor = None;
         self.graph.anchor = None;
-        self.flash("session cleared");
     }
 
     /// Logdawg's `x`: the log goes, the requests stay.
     pub(crate) fn clear_logs(&mut self) {
         self.store.logs_mut().clear();
+        if let Some(saved) = &self.saved
+            && let Err(e) = saved.clear_lines(self.store.logs().end_id())
+        {
+            tracing::warn!("the log that is kept was not cleared: {e}");
+        }
         if let Some(f) = &mut self.frozen {
             f.store.logs_mut().clear();
         }

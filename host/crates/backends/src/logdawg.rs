@@ -28,7 +28,7 @@ use tokio::time::Instant;
 use traffic_police_adb::logcat::{self, Parser, Record, Start};
 use traffic_police_adb::{Adb, AdbError, Device};
 use traffic_police_core::SessionEvent;
-use traffic_police_core::logdawg::{Level, LogInfo, LogLine};
+use traffic_police_core::logdawg::{Level, LogInfo, LogLine, LogStore};
 
 use crate::clock::{DeviceClock, JUMP, MOVED, SessionTime};
 use crate::device::choose_device;
@@ -66,6 +66,39 @@ pub struct LogdawgControl {
     pub paused: Option<watch::Receiver<bool>>,
     /// The session's time, which its capture has too.
     pub time: SessionTime,
+    /// Where an earlier traffic-police left the log of this session: the reader goes on there, as
+    /// after a pause.
+    pub left: Option<LeftLog>,
+}
+
+/// Where the reading of a kept session's log ended.
+#[derive(Debug)]
+pub struct LeftLog {
+    serial: String,
+    /// The last line's wall clock, in nanoseconds, and that minus the device's boot clock.
+    wall: i128,
+    offset: i128,
+    /// The last lines that are there, to know them by when they come again: how many of each. (A
+    /// kept line has its wall clock in milliseconds only.)
+    lines: HashMap<LineId, u32>,
+}
+
+impl LeftLog {
+    /// `logs` are the lines that are there. They are of the device with this serial, and its
+    /// times were moved by `by`.
+    pub(crate) fn of(serial: &str, by: i64, logs: &LogStore) -> Option<LeftLog> {
+        let last = logs.get(logs.end_id().checked_sub(1)?)?;
+        let wall = i128::from(last.wall_ms) * 1_000_000;
+        let boot = i128::from(last.ts) - i128::from(by);
+        let mut lines = HashMap::new();
+        // (they come a little out of order: a few more than the stream brings again)
+        let first = logs.end_id().saturating_sub(Position::LINES as u64);
+        let from = last.wall_ms - 2 * (Position::MARGIN / 1_000_000) as i64;
+        for l in logs.iter_from(first).filter(|l| l.wall_ms >= from) {
+            *lines.entry((l.wall_ms, l.pid, l.tid, (l.tag.len() + l.message.len()) as u32)).or_default() += 1;
+        }
+        Some(LeftLog { serial: serial.to_string(), wall, offset: wall - boot, lines })
+    }
 }
 
 impl LogdawgControl {
@@ -118,6 +151,8 @@ struct Position {
     /// whose clock was set back until the clock had caught up.)
     lines: VecDeque<LineId>,
     read: HashSet<LineId>,
+    /// Those of a kept session ([`LeftLog`]) that did not come again yet.
+    left: HashMap<LineId, u32>,
 }
 
 /// What tells a line from the others: its wall clock, pid, tid and length.
@@ -129,12 +164,18 @@ impl Position {
     /// Lines come a little out of order: the next stream starts this much before the last one.
     const MARGIN: i128 = 100_000_000;
 
+    fn left(l: LeftLog) -> Position {
+        Position { wall: Some(l.wall), offset: l.offset, left: l.lines, ..Position::default() }
+    }
+
     /// Takes a line; false when it was read already.
     fn take(&mut self, r: &Record, wall: i128) -> bool {
         let line = (wall as i64, r.pid, r.tid, (r.tag.len() + r.message.len()) as u32);
         if !self.read.insert(line) {
             return false;
         }
+        let kept = ((wall / 1_000_000) as i64, line.1, line.2, line.3);
+        let is_kept = self.left.get_mut(&kept).filter(|n| **n > 0).map(|n| *n -= 1).is_some();
         self.wall = Some(wall);
         if self.lines.len() == Self::LINES
             && let Some(oldest) = self.lines.pop_front()
@@ -142,7 +183,7 @@ impl Position {
             self.read.remove(&oldest);
         }
         self.lines.push_back(line);
-        true
+        !is_kept
     }
 
     /// Where the next stream starts; `None` when nothing was read.
@@ -184,8 +225,9 @@ pub async fn run_logdawg(
     let mut devices = adb.watch_devices();
     // where to go on, and the device it was read on (another device's log starts with its own
     // history)
-    let mut position = Position::default();
-    let mut read_on: Option<String> = None;
+    let left = control.left.take();
+    let mut read_on: Option<String> = left.as_ref().map(|l| l.serial.clone());
+    let mut position = left.map(Position::left).unwrap_or_default();
     let mut said = String::new();
     loop {
         if events.is_closed() {

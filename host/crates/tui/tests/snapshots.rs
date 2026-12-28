@@ -177,6 +177,7 @@ fn beside_others(at_s: f64) -> App {
         requests,
         new,
         writes: false,
+        kept: false,
     };
     let me = app.store.current_source().expect("the demo's app");
     let (process, pid, requests) = (me.process.clone(), me.pid, app.store.len());

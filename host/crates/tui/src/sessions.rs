@@ -5,16 +5,19 @@
 //! (Until 0.5.3 picking another app moved the one capture there, and the two shared a session.)
 
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, watch};
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot, watch};
 use traffic_police_core::SessionEvent;
 use traffic_police_core::backend::ConnectionStatus;
 use traffic_police_core::rules::RulesFile;
 
 use crate::app::{App, Overlay};
 use crate::apps::Attached;
+use crate::leftoff::Back;
 use crate::picker::Picked;
 use crate::terminal::{AbortOnDrop, ingest_waiting};
 
@@ -28,6 +31,16 @@ pub struct Session {
     /// Starts its capture again, when its app is picked once more after that ended or did not
     /// find it; none where nothing can be picked.
     pub again: Option<Box<dyn Fn(Picked) + Send>>,
+    /// The app's session from before, while it is being read. What its backends send waits until
+    /// it is here, for that goes on after it.
+    pub back: Option<oneshot::Receiver<Back>>,
+}
+
+/// What a session gets ([`Sessions::next`]).
+pub(crate) enum Came {
+    Back(Option<Back>),
+    /// None: its backends are gone.
+    Data(Option<Vec<SessionEvent>>),
 }
 
 /// A session in the event loop.
@@ -39,6 +52,10 @@ struct Open {
     /// Its backends are there.
     live: bool,
     again: Option<Box<dyn Fn(Picked) + Send>>,
+    /// The session from before while it is read, and how the UI was when that began.
+    back: Option<(oneshot::Receiver<Back>, Value)>,
+    /// It is the run's first one.
+    first: bool,
     /// How many requests it had when it was left.
     seen: usize,
     /// Passes its status on.
@@ -68,10 +85,15 @@ impl Sessions {
     }
 
     fn push(&mut self, s: Session) {
-        let Session { mut app, events, status, again } = s;
+        let Session { mut app, events, status, again, back } = s;
         let id = self.next_id;
         self.next_id += 1;
         app.session = id;
+        let first = id == 0;
+        if first {
+            app.configured = app.looks();
+        }
+        let back = back.map(|b| (b, app.left()));
         let forward = status.map(|mut status| {
             app.connection = Some(status.borrow().clone());
             let to = self.status.clone();
@@ -85,7 +107,8 @@ impl Sessions {
                 }
             })
         });
-        self.open.push(Open { id, app, events, live: true, again, seen: 0, _status: AbortOnDrop(forward) });
+        let _status = AbortOnDrop(forward);
+        self.open.push(Open { id, app, events, live: true, again, back, first, seen: 0, _status });
         self.share_memory();
     }
 
@@ -129,17 +152,22 @@ impl Sessions {
         self.open.iter().any(|s| s.live)
     }
 
-    /// The next batch of any session, and whose it is; none when that one's backends are gone.
-    pub async fn next(&mut self) -> (u64, Option<Vec<SessionEvent>>) {
+    /// What any of the sessions gets next, and whose it is: its session from before, then the
+    /// batches of its backends.
+    pub async fn next(&mut self) -> (u64, Came) {
         std::future::poll_fn(|cx| {
             let n = self.open.len();
             for i in (0..n).map(|k| (self.first + k) % n) {
                 let s = &mut self.open[i];
-                if s.live
+                if let Some((back, _)) = &mut s.back {
+                    if let Poll::Ready(back) = Pin::new(back).poll(cx) {
+                        return Poll::Ready((s.id, Came::Back(back.ok())));
+                    }
+                } else if s.live
                     && let Poll::Ready(batch) = s.events.poll_recv(cx)
                 {
                     self.first = (i + 1) % n;
-                    return Poll::Ready((s.id, batch));
+                    return Poll::Ready((s.id, Came::Data(batch)));
                 }
             }
             Poll::Pending
@@ -147,13 +175,25 @@ impl Sessions {
         .await
     }
 
-    /// Takes in what [`Sessions::next`] brought.
-    pub fn take(&mut self, id: u64, batch: Option<Vec<SessionEvent>>) {
-        let Some(i) = self.at(id) else { return };
-        match batch {
-            Some(b) => self.open[i].app.ingest(b),
-            None => self.open[i].live = false,
+    /// Takes in what [`Sessions::next`] brought; true when some of it shows.
+    pub fn take(&mut self, id: u64, came: Came) -> bool {
+        let Some(i) = self.at(id) else { return false };
+        let s = &mut self.open[i];
+        match came {
+            Came::Data(Some(batch)) => s.app.ingest(batch),
+            Came::Data(None) => {
+                s.live = false;
+                return false;
+            }
+            Came::Back(back) => {
+                if let (Some(back), Some((_, began))) = (back, s.back.take()) {
+                    s.app.go_on(back, &began, s.first);
+                }
+                s.seen = s.app.store.len();
+                self.share_memory();
+            }
         }
+        self.shows(id)
     }
 
     /// Takes in the data that waits in all sessions, for about `budget`; true when some of it
@@ -163,7 +203,7 @@ impl Sessions {
         let mut shows = false;
         for i in 0..self.open.len() {
             let s = &mut self.open[i];
-            if !s.live {
+            if !s.live || s.back.is_some() {
                 continue;
             }
             let taken = ingest_waiting(&mut s.events, &mut s.app, budget / live);
@@ -263,12 +303,17 @@ impl Sessions {
         }
     }
 
-    /// Ends a session: its backends stop as what they talk to goes, and its requests are gone.
-    /// The last one stays.
+    /// Ends a session: its backends stop as what they talk to goes. Its requests are gone, or
+    /// kept as they are when traffic-police is closed. The last one stays.
     pub fn detach(&mut self, id: u64) {
         let Some(i) = self.at(id).filter(|_| self.open.len() > 1) else { return };
         let mut gone = self.open.remove(i);
         gone.app.stop_searches();
+        let save = gone.app.save();
+        let kept = if save.is_some() { " · its session is kept" } else { "" };
+        if let Some(save) = save {
+            save();
+        }
         let name = gone.app.attached_as(id, 0).process;
         if i == self.shown {
             // the one after it takes its place, with the list
@@ -285,7 +330,7 @@ impl Sessions {
         if let Some(list) = &mut app.apps {
             list.cursor = list.cursor.min(last);
         }
-        app.flash(format!("detached {name}"));
+        app.flash(format!("detached {name}{kept}"));
     }
 
     // --- files being written, and quitting -----------------------------------------------------
@@ -330,14 +375,25 @@ impl Sessions {
         app.should_quit || app.quit_when_written && writing.is_empty()
     }
 
-    /// The UI ends: what workers still do for it is not wanted any more. Searches stop, and so do
-    /// files that quitting did not wait for (a signal, a second quit, the terminal gone), which
-    /// are removed.
+    /// Whether any of them is kept, and so has something to save.
+    pub fn any_kept(&self) -> bool {
+        self.open.iter().any(|s| s.app.saved.is_some())
+    }
+
+    /// What the sessions that are kept have to write now ([`App::save`]).
+    pub fn saves(&self) -> impl Iterator<Item = impl FnOnce() + Send + 'static> + '_ {
+        self.open.iter().filter_map(|s| s.app.save())
+    }
+
+    /// The UI ends: the sessions are saved as they are now, and what workers still do for them is
+    /// not wanted any more. Searches stop, and so do files that quitting did not wait for (a
+    /// signal, a second quit, the terminal gone), which are removed.
     pub fn stop(&mut self) {
         for s in &mut self.open {
             s.app.stop_searches();
             s.app.stop_exports();
         }
+        self.saves().for_each(|save| save());
     }
 }
 
@@ -399,7 +455,7 @@ mod tests {
         let (again_tx, again) = sync::channel();
         let demo = DemoSession::new(DemoConfig::default(), app.store.source_ids());
         let again_fn = move |p| again_tx.send(p).unwrap();
-        let session = Session { app, events: rx, status: Some(status_rx), again: Some(Box::new(again_fn)) };
+        let session = Session { app, events: rx, status: Some(status_rx), again: Some(Box::new(again_fn)), back: None };
         (session, Backend { process: process.into(), demo, at: 0, events, status, commands, again })
     }
 

@@ -5,6 +5,7 @@
 //! ([`SessionTime`]).
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::time::Instant;
 use traffic_police_adb::{Adb, Device};
@@ -85,11 +86,22 @@ struct Boot {
     serial: String,
     /// The latest time its clock is known to have shown, and when that was.
     shown: (Ts, Instant),
+    /// It was as much earlier than that, as an earlier traffic-police saw it.
+    away: Duration,
     /// What its times are moved by.
     by: i64,
+    /// It is the one in which an earlier traffic-police left the session.
+    left: bool,
 }
 
 impl SessionTime {
+    /// The line of a session that is gone on with. When it was left, `away` ago, the clock of
+    /// this device had shown `ts`, and its times were moved by `by`.
+    pub(crate) fn left(serial: &str, ts: Ts, by: i64, away: Duration) -> SessionTime {
+        let boot = Boot { serial: serial.to_string(), shown: (ts, Instant::now()), away, by, left: true };
+        SessionTime(Arc::new(Mutex::new(Some(boot))))
+    }
+
     /// The device's boot clock shows `ts` now: what its times are moved by.
     pub(crate) fn shows(&self, serial: &str, ts: Ts) -> i64 {
         self.shows_at(Instant::now(), serial, ts)
@@ -102,26 +114,33 @@ impl SessionTime {
             // (two readers may bring what they read in the other order)
             Some(b) if b.serial == serial && i128::from(b.shown.0) - i128::from(ts) < JUMP => {
                 if ts > b.shown.0 {
-                    b.shown = (ts, at);
+                    (b.shown, b.away) = ((ts, at), Duration::ZERO);
                 }
                 return b.by;
             }
             Some(b) => {
-                let line = i128::from(moved(b.shown.0, b.by)) + (at - b.shown.1).as_nanos() as i128;
+                let since = at - b.shown.1 + b.away;
+                let line = i128::from(moved(b.shown.0, b.by)) + since.as_nanos() as i128;
                 let by = i64::try_from(line - i128::from(ts)).unwrap_or(0);
                 tracing::info!(serial, "the device was started again: its times are moved by {by} ns");
                 by
             }
         };
-        *boot = Some(Boot { serial: serial.to_string(), shown: (ts, at), by });
+        *boot = Some(Boot { serial: serial.to_string(), shown: (ts, at), away: Duration::ZERO, by, left: false });
         by
+    }
+
+    /// The device has not been started again since an earlier traffic-police left the session: a
+    /// process that has a number from then is the one from then.
+    pub(crate) fn same_boot(&self) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|b| b.left)
     }
 
     /// The same boot's clock (its times are moved by `by`) has shown `ts` since.
     pub(crate) fn has_shown(&self, by: i64, ts: Ts) {
         let mut boot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(b) = boot.as_mut().filter(|b| b.by == by && ts > b.shown.0) {
-            b.shown = (ts, Instant::now());
+            (b.shown, b.away) = ((ts, Instant::now()), Duration::ZERO);
         }
     }
 }

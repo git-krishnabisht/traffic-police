@@ -628,6 +628,25 @@ async fn attach_mode_says_why_an_app_cannot_be_attached_to() {
     h.quit().await;
 }
 
+/// The phone was started again, and adb sees it before Android is ready, and then before it is
+/// unlocked: `run-as` does not find the app's folder. That passes. (Until 0.5.3 it was a failure,
+/// and the app was not attached to any more.)
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_mode_waits_for_a_device_that_is_starting() {
+    let fake = FakeAdb::start().await;
+    fake.add_device(SERIAL, 34);
+    fake.set_starting(SERIAL, true, true);
+    let mut h = Harness::start(&fake, attach_target());
+    let waits = |text: &'static str| move |_: &SessionStore, st: &ConnectionStatus| matches!(st, ConnectionStatus::Waiting(m) if m.contains(text));
+    h.until("Android to start", waits("is starting")).await;
+    fake.set_starting(SERIAL, false, true);
+    h.until("the device to be unlocked", waits("unlock the device")).await;
+    fake.start_process(SERIAL, 4312, PACKAGE);
+    fake.set_starting(SERIAL, false, false);
+    h.until("the agent to be sent", |_, _| !sent_agents(&fake).is_empty()).await;
+    h.quit().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn waits_for_a_device_and_for_the_app() {
     let fake = FakeAdb::start().await;

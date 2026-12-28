@@ -53,7 +53,32 @@ the graph marks where it exited and where it started. The same happens after the
 emulator restarts, and in every [mode](../../README.md#watch-your-app). An app that only goes to the
 background stays attached.
 
-What was captured is kept until you quit; `e` saves it to a [file](keys.md#copy-save-and-export).
+### When you quit
+
+The next time you watch the app, traffic-police goes on where you left off. Its requests and its log
+are there, and so are your filter, your pins, the request you had open and your place in it.
+
+- **If the app kept running**, the requests it made meanwhile are added (it keeps its last 1,000),
+  and so is what the device logged. A WebSocket that stayed open goes on in its row. What
+  [Flutter code and web pages](attach-mode.md#flutter-apps-and-web-pages) did while traffic-police
+  was closed is missing: nothing on the device keeps it.
+- **If the app was started again**, its new requests go on below the earlier ones, as when it
+  [exits](#when-the-app-exits) while you watch.
+
+Sessions are kept on your computer, in `~/.local/state/traffic-police/sessions` (on Windows
+`%LOCALAPPDATA%\traffic-police\sessions`), one for each app on each device. Only your user can read
+them, and they hold everything as it was captured, **tokens and passwords too**.
+
+| To | Do this |
+|---|---|
+| remove what is kept of an app | press `x` in its session: it is cleared on the disk too. In [the log](logdawg.md), `x` clears the log |
+| keep sessions for longer, or none at all | set [`keep_sessions`](config.md#storage). A session that you have not used for 7 days is removed when traffic-police starts |
+| see how many there are, and their size | run `traffic-police doctor`. A session takes 512 MB at most when you go on with it, and as much log as [`[logdawg] keep`](config.md#the-log) says; the oldest requests and lines go first, and pinned requests stay |
+| keep one for good, or share it | save it to a [file](keys.md#copy-save-and-export) with `e` |
+
+This is so in the UI only: `tail`, `record`, `export`, `open` and `demo` keep nothing. When two
+traffic-polices watch the same app, the first one has its session; the second begins an empty one,
+which is not kept, and says so.
 
 ### Several apps at once
 
@@ -72,7 +97,7 @@ to attach**, are the other apps you can attach.
 |---|---|
 | `Enter`, or its number | goes to the app. It is as you left it: its requests, log, view, filter, open request and place in the list. An app that is ready to attach is attached first |
 | `A` | opens the app picker |
-| `Delete` or `Backspace` | detaches the app, and asks first when that discards its requests |
+| `Delete` or `Backspace` | detaches the app. Attach it again, and it goes on [where you left off](#when-you-quit) (with `keep_sessions = 0` its requests are gone, so it asks first) |
 | `Esc` | closes the list |
 
 Ready to attach is every debuggable app that runs on one of your devices, whether capture runs in it

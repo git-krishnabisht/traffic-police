@@ -2022,6 +2022,7 @@ fn beside(id: u64, process: &str, state: State, requests: usize, new: usize) -> 
         requests,
         new,
         writes: false,
+        kept: false,
     }
 }
 

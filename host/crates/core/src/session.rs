@@ -5,9 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -19,12 +19,12 @@ use serde_json::{Value, json};
 use traffic_police_proto::frame::{self, Frame, kind};
 use traffic_police_proto::{Decoder, msg};
 
-use crate::event::{MarkerKind, SessionEvent};
+use crate::event::{MarkerKind, SessionEvent, moved};
 use crate::fmt::Ts;
-use crate::logdawg::{Level, LogInfo, LogLine};
-use crate::model::{SourceId, SourceInfo, TxnKey};
+use crate::logdawg::{Level, Line, LogInfo, LogLine, LogStore};
+use crate::model::{SourceId, SourceInfo, Transaction, TxnKey};
 use crate::normalize::{Control, Normalizer};
-use crate::store::spill::PrivateDir;
+use crate::store::spill::{PrivateDir, create_file};
 use crate::store::{SessionStore, SourceIds};
 
 pub const MAGIC: &[u8; 7] = b"TPSESS\0";
@@ -35,6 +35,13 @@ pub const VERSION: u8 = 1;
 pub const MAX_INFLATED: u64 = 4 << 30;
 /// A recording's gzip stream is flushed at least this often.
 const FLUSH_EVERY: Duration = Duration::from_secs(5);
+/// A kept session's is on the disk after this long: that is what is lost when traffic-police is
+/// killed.
+const KEPT_FLUSH_EVERY: Duration = Duration::from_secs(1);
+/// The most that the stream of a kept session holds when it is gone on with. Past it the oldest
+/// requests go, until half of that is left: it would be longer with each day, and so would the
+/// start.
+const KEPT_MAX: u64 = 512 << 20;
 /// Lines of the device's log in one frame of a session file (type 20)...
 const LOG_BATCH: usize = 2000;
 /// ...and at most this many bytes of them, well under the 16 MiB frame limit: a message can be
@@ -50,22 +57,55 @@ pub struct DeviceRecord {
 }
 
 enum Sink {
-    /// Plain frames in a private temporary file, for exporting later. The directory is last, so
-    /// that the file in it is closed when it goes.
-    Temp {
+    /// Plain frames in a file of `folder`, for exporting later. The folder is last, so that the
+    /// file in it is closed when it goes.
+    Plain {
         out: BufWriter<File>,
         path: PathBuf,
-        _dir: PrivateDir,
+        /// The file's number: each time the session is cleared, the next one begins.
+        n: u32,
+        folder: Folder,
     },
     /// A session file being written as the capture happens.
     File(GzEncoder<BufWriter<File>>),
     Closed,
 }
 
+/// Where a log for exporting is.
+enum Folder {
+    /// A private temporary one, that goes with the log.
+    Temp(PrivateDir),
+    /// That of a session that is kept ([`crate::kept`]).
+    Kept(PathBuf),
+}
+
+impl Folder {
+    fn path(&self) -> &Path {
+        match self {
+            Folder::Temp(dir) => dir.path(),
+            Folder::Kept(dir) => dir,
+        }
+    }
+}
+
+/// What the stream said of the app that was attached to last, or of a part of it: a stream that
+/// begins again begins with it.
+struct Head {
+    source: SourceId,
+    /// Its record, with the device and the hello.
+    record: Value,
+    /// The number of its last frame.
+    seq: u64,
+    /// The record of its end, when it has one.
+    end: Option<Value>,
+}
+
 struct Inner {
     sink: Sink,
     /// The source following device frames belong to.
     current: Option<SourceId>,
+    /// The last main source and its parts.
+    heads: Vec<Head>,
     last_flush: Instant,
     buf: BytesMut,
     error: Option<String>,
@@ -86,6 +126,9 @@ pub trait StreamSink: Send + Sync {
 /// Keeps the captured stream: backends hand it every frame, with the source it came from.
 pub struct SessionLog {
     inner: Mutex<Inner>,
+    /// The lock of a session that is kept: the folder is this traffic-police's until the last one
+    /// that can write here is gone.
+    pub(crate) lock: Option<File>,
 }
 
 fn session_record(created_wall_ms: i64) -> Value {
@@ -103,9 +146,8 @@ fn now_wall_ms() -> i64 {
 }
 
 /// The user's annotations: pins, and markers not tied to a source (pause, resume).
-fn annotations(store: &SessionStore) -> Value {
-    let pins: Vec<Value> =
-        store.txns().iter().filter(|t| t.pinned).map(|t| json!({ "source": t.key.source, "txn": t.key.txn })).collect();
+pub(crate) fn annotations(store: &SessionStore) -> Value {
+    let pins: Vec<Value> = store.pinned().map(|t| json!({ "source": t.key.source, "txn": t.key.txn })).collect();
     let markers: Vec<Value> = store
         .markers()
         .iter()
@@ -120,9 +162,59 @@ impl SessionLog {
     /// the log: when an app is detached, or at exit.
     pub fn temporary() -> io::Result<SessionLog> {
         let dir = PrivateDir::create()?;
-        let path = dir.path().join("stream.bin");
-        let out = BufWriter::new(File::create(&path)?);
-        Ok(SessionLog::with(Sink::Temp { out, path, _dir: dir }))
+        let path = dir.path().join(stream_name(0));
+        let out = BufWriter::new(create_file(&path)?);
+        Ok(SessionLog::with(Sink::Plain { out, path, n: 0, folder: Folder::Temp(dir) }))
+    }
+
+    /// The log of a session that is kept in `folder`: it goes on after what is there, which
+    /// `store` gets as it is read. Its sources have ended when this returns; those that capture
+    /// can go on with are given, the app that was attached to last before what was read beside it.
+    pub(crate) fn kept(folder: &Path, store: &mut SessionStore) -> io::Result<(SessionLog, Vec<Past>)> {
+        Self::kept_within(folder, store, KEPT_MAX)
+    }
+
+    fn kept_within(folder: &Path, store: &mut SessionStore, max: u64) -> io::Result<(SessionLog, Vec<Past>)> {
+        let mut streams = streams_in(folder)?;
+        // (two are there when it was stopped in the moment that it began the next one, which has
+        // all that is wanted of it by then: it is written first, and named after)
+        let Some(mut n) = streams.pop() else {
+            let path = folder.join(stream_name(0));
+            let out = BufWriter::new(create_file(&path)?);
+            let log = SessionLog::with(Sink::Plain { out, path, n: 0, folder: Folder::Kept(folder.into()) });
+            log.record(kind::SESSION, &session_record(now_wall_ms()));
+            return Ok((log, Vec::new()));
+        };
+        for old in streams {
+            let _ = std::fs::remove_file(folder.join(stream_name(old)));
+        }
+        let mut path = folder.join(stream_name(n));
+        let mut file = File::options().read(true).write(true).open(&path)?;
+        let mut read = read_own(&mut file, store)?;
+        if read.whole > max {
+            let next = folder.join(stream_name(n + 1));
+            let unfinished = next.with_extension("new");
+            file.rewind()?;
+            shorten(&mut file, read.whole, store, &read, max / 2, &unfinished)?;
+            std::fs::rename(&unfinished, &next)?;
+            let _ = std::fs::remove_file(std::mem::replace(&mut path, next));
+            n += 1;
+            *store = store.restarted();
+            file = File::options().read(true).write(true).open(&path)?;
+            read = read_own(&mut file, store)?;
+        }
+        // the end of a stream that was cut short: what comes next has to begin at a frame
+        file.set_len(read.whole)?;
+        file.seek(SeekFrom::End(0))?;
+        let out = BufWriter::new(file);
+        let log = SessionLog::with(Sink::Plain { out, path, n, folder: Folder::Kept(folder.into()) });
+        log.inner.lock().unwrap_or_else(|e| e.into_inner()).heads = read.heads;
+        // traffic-police was stopped before it could write how they ended
+        for (source, at) in read.open {
+            log.record_source_end(source, at, STOPPED);
+        }
+        log.flush()?;
+        Ok((log, read.past))
     }
 
     /// A session file written as the capture happens (`traffic-police record`).
@@ -140,17 +232,26 @@ impl SessionLog {
             inner: Mutex::new(Inner {
                 sink,
                 current: None,
+                heads: Vec::new(),
                 last_flush: Instant::now(),
                 buf: BytesMut::new(),
                 error: None,
             }),
+            lock: None,
         }
     }
 
     fn write(inner: &mut Inner) {
         let bytes = inner.buf.split();
         let result = match &mut inner.sink {
-            Sink::Temp { out, .. } => out.write_all(&bytes),
+            Sink::Plain { out, folder, .. } => out.write_all(&bytes).and_then(|_| {
+                if matches!(folder, Folder::Kept(_)) && inner.last_flush.elapsed() >= KEPT_FLUSH_EVERY {
+                    inner.last_flush = Instant::now();
+                    out.flush()
+                } else {
+                    Ok(())
+                }
+            }),
             Sink::File(gz) => gz.write_all(&bytes).and_then(|_| {
                 if inner.last_flush.elapsed() >= FLUSH_EVERY {
                     inner.last_flush = Instant::now();
@@ -202,7 +303,9 @@ impl SessionLog {
             v["ts_offset"] = json!(ts_offset);
         }
         self.record(kind::SOURCE, &v);
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).current = Some(source);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.current = Some(source);
+        head_of(&mut inner.heads, source, v);
     }
 
     /// A device frame from `source`.
@@ -215,6 +318,11 @@ impl SessionLog {
                 inner.current = Some(source);
             }
         }
+        if let Some(seq) = seq_of(f)
+            && let Some(head) = inner.heads.iter_mut().find(|h| h.source == source)
+        {
+            head.seq = head.seq.max(seq);
+        }
         // a device frame was decoded within the limit; a backend's own (Flutter) might not be
         if let Err(e) = frame::encode(f, &mut inner.buf) {
             Self::failed(&mut inner, format!("a frame left out: {e}"));
@@ -223,7 +331,57 @@ impl SessionLog {
     }
 
     pub fn record_source_end(&self, source: SourceId, at: Ts, reason: &str) {
-        self.record(kind::SOURCE_END, &json!({ "t": "source_end", "source": source, "ts": at, "reason": reason }));
+        let end = json!({ "t": "source_end", "source": source, "ts": at, "reason": reason });
+        self.record(kind::SOURCE_END, &end);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(head) = inner.heads.iter_mut().find(|h| h.source == source) {
+            head.end = Some(end);
+        }
+    }
+
+    /// What was recorded is in the file after this.
+    pub fn flush(&self) -> io::Result<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.last_flush = Instant::now();
+        match &mut inner.sink {
+            Sink::Plain { out, .. } => out.flush(),
+            Sink::File(gz) => gz.flush(),
+            Sink::Closed => Ok(()),
+        }
+    }
+
+    /// The session was cleared at `at` (on its own line of time): what was recorded goes, from
+    /// the disk too, and the stream begins again with the app that is attached to. (Until
+    /// 2026-12-29 the file of a session that was saved after it still held all of that.) A session
+    /// file that is written as the capture happens stays as it is.
+    pub fn clear(&self, at: Ts) -> io::Result<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Inner { sink: Sink::Plain { out, path, n, folder }, current, heads, .. } = &mut *inner else {
+            return Ok(());
+        };
+        let mut buf = BytesMut::new();
+        let mut put = |kind, v: &Value| -> io::Result<()> {
+            frame::encode_raw(kind, &serde_json::to_vec(v)?, &mut buf).map_err(io::Error::other)
+        };
+        put(kind::SESSION, &session_record(now_wall_ms()))?;
+        for h in heads {
+            h.record["cleared"] = json!({ "seq": h.seq, "ts": at });
+            put(kind::SOURCE, &h.record)?;
+            if let Some(end) = &h.end {
+                put(kind::SOURCE_END, end)?;
+            }
+        }
+        // whole before it has its name, so that one that has it can be gone on with
+        let next = folder.path().join(stream_name(*n + 1));
+        let unfinished = next.with_extension("new");
+        let mut file = create_file(&unfinished)?;
+        file.write_all(&buf)?;
+        std::fs::rename(&unfinished, &next)?;
+        *out = BufWriter::new(file);
+        *n += 1;
+        *current = None;
+        let _ = std::fs::remove_file(std::mem::replace(path, next));
+        Ok(())
     }
 
     /// Ends a recording: the device's log (when it was read), the annotations, then the end of
@@ -237,7 +395,7 @@ impl SessionLog {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match std::mem::replace(&mut inner.sink, Sink::Closed) {
             Sink::File(gz) => gz.finish()?.flush(),
-            Sink::Temp { mut out, .. } => out.flush(),
+            Sink::Plain { mut out, .. } => out.flush(),
             Sink::Closed => Ok(()),
         }
     }
@@ -279,12 +437,13 @@ impl SessionLog {
         stop: &dyn Fn() -> bool,
     ) -> io::Result<usize> {
         let stopped = || io::Error::new(io::ErrorKind::Interrupted, "stopped");
-        let path = {
+        // (opened before anything else can happen to it: the session may be cleared meanwhile)
+        let stream = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             match &mut inner.sink {
-                Sink::Temp { out, path, .. } => {
+                Sink::Plain { out, path, .. } => {
                     out.flush()?;
-                    path.clone()
+                    File::open(path)?
                 }
                 _ => return Err(io::Error::other("only a temporary log can be exported")),
             }
@@ -297,36 +456,7 @@ impl SessionLog {
         frame::encode_raw(kind::SESSION, &serde_json::to_vec(&session_record(now_wall_ms()))?, &mut buf)
             .map_err(io::Error::other)?;
         gz.write_all(&buf)?;
-        let mut reader = BufReader::new(File::open(&path)?);
-        let mut decoder = Decoder::new();
-        let mut chunk = vec![0u8; 256 * 1024];
-        let mut current: Option<SourceId> = None;
-        loop {
-            if stop() {
-                return Err(stopped());
-            }
-            let n = reader.read(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
-            decoder.push(&chunk[..n]);
-            while let Some(f) = decoder.next_frame().map_err(io::Error::other)? {
-                if let Frame::Other { kind: kind::SOURCE, payload } = &f
-                    && let Ok(v) = serde_json::from_slice::<SourceProbe>(payload)
-                {
-                    current = Some(v.source);
-                }
-                if let (Some(keep), Some(source)) = (keep, current)
-                    && let Some(txn) = txn_of(&f)
-                    && !keep.contains(&TxnKey { source, txn })
-                {
-                    continue;
-                }
-                buf.clear();
-                frame::encode(&f, &mut buf).map_err(io::Error::other)?;
-                gz.write_all(&buf)?;
-            }
-        }
+        copy_stream(stream, keep, &mut gz, stop)?;
         log_records(store, span, |record| {
             if stop() {
                 return Err(stopped());
@@ -344,6 +474,105 @@ impl SessionLog {
     }
 }
 
+/// Copies the frames of a stream: all of them, or with `keep` only those of its requests, and
+/// those that belong to no request. The stream's own first record is left out.
+fn copy_stream(
+    stream: impl Read,
+    keep: Option<&HashSet<TxnKey>>,
+    out: &mut impl Write,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    copy_frames(stream, out, stop, |f, source| match (keep, source, txn_of(f)) {
+        (Some(keep), Some(source), Some(txn)) => keep.contains(&TxnKey { source, txn }),
+        _ => !matches!(f, Frame::Other { kind: kind::SESSION, .. }),
+    })
+}
+
+/// Copies the first `len` bytes of a kept session's stream to a new file, without the oldest
+/// requests: the newest stay, about `room` bytes of them, and those that are pinned. What belongs
+/// to no request (samples for the graph) goes with those of its time.
+fn shorten(stream: &mut File, len: u64, store: &SessionStore, read: &Own, room: u64, to: &Path) -> io::Result<()> {
+    let size = |t: &Transaction| {
+        let bodies = t.req_body.captured + t.resp_body.captured + t.delivered_body.as_ref().map_or(0, |b| b.captured);
+        let messages: u64 = t.ws.messages.iter().map(|m| m.len + 200).sum();
+        2_000 + bodies + messages
+    };
+    let mut keep = HashSet::new();
+    let (mut used, mut from) = (0u64, Ts::MAX);
+    for t in store.txns().iter().rev() {
+        used = used.saturating_add(size(t));
+        if used <= room {
+            from = from.min(t.start);
+        } else if !t.pinned {
+            continue;
+        }
+        keep.insert(t.key);
+    }
+    let last = read.heads.iter().map(|h| h.source);
+    let sources: HashSet<SourceId> = keep.iter().map(|k| k.source).chain(last).collect();
+    let mut by: HashMap<SourceId, i64> = HashMap::new();
+    let mut out = BufWriter::new(create_file(to)?);
+    copy_frames(stream.take(len), &mut out, &|| false, |f, source| match f {
+        Frame::Other { kind: kind::SESSION, .. } => true,
+        Frame::Other { kind: kind::SOURCE, payload } => {
+            if let (Some(id), Ok(SourceRecord { hello: Some(_), ts_offset, .. })) =
+                (source, serde_json::from_slice(payload))
+            {
+                by.insert(id, ts_offset);
+            }
+            source.is_some_and(|s| sources.contains(&s))
+        }
+        Frame::Other { payload, .. } => {
+            serde_json::from_slice::<SourceProbe>(payload).is_ok_and(|p| sources.contains(&p.source))
+        }
+        _ => {
+            let Some(source) = source.filter(|s| sources.contains(s)) else { return false };
+            match (txn_of(f), f) {
+                (Some(txn), _) => keep.contains(&TxnKey { source, txn }),
+                (None, Frame::Json(j)) => serde_json::from_slice::<TsProbe>(j)
+                    .is_ok_and(|p| p.ts.saturating_add_signed(by.get(&source).copied().unwrap_or(0)) >= from),
+                (None, _) => false,
+            }
+        }
+    })?;
+    out.flush()
+}
+
+/// Copies the frames of a stream that `wanted` says yes to, given the source each is of.
+fn copy_frames(
+    mut stream: impl Read,
+    out: &mut impl Write,
+    stop: &dyn Fn() -> bool,
+    mut wanted: impl FnMut(&Frame, Option<SourceId>) -> bool,
+) -> io::Result<()> {
+    let mut decoder = Decoder::new();
+    let mut chunk = vec![0u8; 256 * 1024];
+    let mut buf = BytesMut::new();
+    let mut current: Option<SourceId> = None;
+    loop {
+        if stop() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(());
+        }
+        decoder.push(&chunk[..n]);
+        while let Some(f) = decoder.next_frame().map_err(io::Error::other)? {
+            if let Frame::Other { kind: kind::SOURCE, payload } = &f
+                && let Ok(v) = serde_json::from_slice::<SourceProbe>(payload)
+            {
+                current = Some(v.source);
+            }
+            if wanted(&f, current) {
+                buf.clear();
+                frame::encode(&f, &mut buf).map_err(io::Error::other)?;
+                out.write_all(&buf)?;
+            }
+        }
+    }
+}
+
 /// The device's log as session file records (type 20), each handed to `emit` as its JSON: what
 /// the reader knew in the first, then the lines (in `span` when given) in batches of at most
 /// [`LOG_BATCH`] lines and [`LOG_BATCH_BYTES`]. Nothing when the log was not read. A line that
@@ -353,27 +582,38 @@ fn log_records(
     span: Option<(Ts, Ts)>,
     mut emit: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    const HEAD: &[u8] = br#"{"t":"log","lines":["#;
-    const TAIL: &[u8] = b"]}";
     let logs = store.logs();
-    let info = logs.info();
-    if logs.is_empty() && info.package.is_none() {
+    if logs.is_empty() && logs.info().package.is_none() {
         return Ok(());
     }
+    emit(&log_info(logs)?)?;
+    let within = |l: &Line| span.is_none_or(|(a, b)| (a..=b).contains(&l.ts));
+    log_lines(logs.iter_from(logs.first_id()).filter(within), emit)
+}
+
+/// What the reader of the log knew, as a record.
+pub(crate) fn log_info(logs: &LogStore) -> io::Result<Vec<u8>> {
+    let info = logs.info();
     let mut processes: Vec<(u32, &str)> = logs.processes().collect();
     processes.sort_unstable();
-    let first = json!({
+    let record = json!({
         "t": "log",
         "info": { "device": info.device, "package": info.package, "uid": info.uid, "processes": processes },
         "lines": [],
     });
-    emit(&serde_json::to_vec(&first)?)?;
+    Ok(serde_json::to_vec(&record)?)
+}
+
+/// Lines of the log as records, in batches.
+pub(crate) fn log_lines<'a>(
+    all: impl Iterator<Item = Line<'a>>,
+    mut emit: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    const HEAD: &[u8] = br#"{"t":"log","lines":["#;
+    const TAIL: &[u8] = b"]}";
     let mut record = HEAD.to_vec();
     let mut lines = 0;
-    for l in logs.iter_from(logs.first_id()) {
-        if span.is_some_and(|(a, b)| l.ts < a || l.ts > b) {
-            continue;
-        }
+    for l in all {
         let line = json!([l.ts, l.wall_ms, l.pid, l.tid, l.uid, l.level.letter(), l.buffer, l.tag, l.message]);
         let line = serde_json::to_vec(&line)?;
         if HEAD.len() + line.len() + TAIL.len() > LOG_BATCH_BYTES {
@@ -397,6 +637,31 @@ fn log_records(
         emit(&record)?;
     }
     Ok(())
+}
+
+/// `[ts, wall_ms, pid, tid, uid, level, buffer, tag, message]`.
+type LineRecord = (Ts, i64, u32, u32, Option<u32>, char, u8, String, String);
+
+/// A log record of lines only, as this program writes them.
+#[derive(Deserialize)]
+struct LogRecord {
+    #[serde(default)]
+    info: Option<serde::de::IgnoredAny>,
+    lines: Vec<LineRecord>,
+}
+
+/// The lines of such a record; none for one that is something else, or has something else in it.
+/// (Three times as fast as looking at each of its values, and a log is long.)
+fn log_lines_of(payload: &[u8]) -> Option<Vec<LogLine>> {
+    let r: LogRecord = serde_json::from_slice(payload).ok()?;
+    if r.info.is_some() {
+        return None;
+    }
+    let line = |(ts, wall_ms, pid, tid, uid, level, buffer, tag, message): LineRecord| {
+        let level = Level::parse(level.encode_utf8(&mut [0; 4]))?;
+        Some(LogLine { ts, wall_ms, pid, tid, uid, level, buffer, tag, message })
+    };
+    r.lines.into_iter().map(line).collect()
 }
 
 /// A line of a log record, `[ts, wall_ms, pid, tid, uid, level, buffer, tag, message]`; `None`
@@ -441,6 +706,64 @@ struct TxnProbe {
     txn: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct SeqProbe {
+    #[serde(default)]
+    seq: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct TsProbe {
+    ts: Ts,
+}
+
+#[derive(Deserialize)]
+struct RefProbe {
+    txn: u64,
+    #[serde(default, rename = "ref")]
+    reference: Option<String>,
+}
+
+/// The number of a device frame, if it has one. What writes them, the app's side and this one,
+/// puts it near the start, so that is where it is looked for: the frame is not parsed for it.
+fn seq_of(f: &Frame) -> Option<u64> {
+    const NAME: &[u8] = b"\"seq\":";
+    match f {
+        Frame::Body(c) => Some(c.seq),
+        Frame::Json(j) => {
+            let start = &j[..j.len().min(64)];
+            if let Some(at) = start.windows(NAME.len()).position(|w| w == NAME) {
+                let rest = &start[at + NAME.len()..];
+                // (a number that goes on after what was looked at is not read from here)
+                if let Some(n) = rest.iter().position(|b| !b.is_ascii_digit()).filter(|n| *n > 0) {
+                    return std::str::from_utf8(&rest[..n]).ok()?.parse().ok();
+                }
+            }
+            serde_json::from_slice::<SeqProbe>(j).ok()?.seq
+        }
+        Frame::Other { .. } => None,
+    }
+}
+
+/// `record` is the newest that says which app `source` is, or which part of it.
+fn head_of(heads: &mut Vec<Head>, source: SourceId, record: Value) {
+    if let Some(head) = heads.iter_mut().find(|h| h.source == source) {
+        (head.record, head.end) = (record, None);
+        return;
+    }
+    // Another app, or its next process: what was before it is over. (The same process may be read in
+    // another mode than last time, which comes to what is there of it.)
+    let mode = |r: &Value| r["hello"]["runtime"]["mode"].clone();
+    let pid = |r: &Value| r["hello"]["app"]["pid"].clone();
+    if record["hello"]["part_of"].is_null()
+        && heads.iter().any(|h| pid(&h.record) != pid(&record) || mode(&h.record) == mode(&record))
+    {
+        heads.clear();
+    }
+    heads.retain(|h| mode(&h.record) != mode(&record));
+    heads.push(Head { source, record, seq: 0, end: None });
+}
+
 /// The request a device frame belongs to, if any.
 fn txn_of(f: &Frame) -> Option<u64> {
     match f {
@@ -479,6 +802,20 @@ struct SourceRecord {
     /// What the source's times are moved by: the device was started again before it.
     #[serde(default)]
     ts_offset: i64,
+    /// The session was cleared, and what is here comes after that.
+    #[serde(default)]
+    cleared: Option<Cleared>,
+}
+
+/// Where a source was when its session was cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct Cleared {
+    /// The number of its last frame before that.
+    #[serde(default)]
+    pub seq: u64,
+    /// When it was, on the session's line of time.
+    #[serde(default)]
+    pub ts: Ts,
 }
 
 #[derive(Deserialize)]
@@ -516,6 +853,17 @@ struct MarkerRecord {
     kind: String,
     #[serde(default)]
     label: String,
+}
+
+impl MarkerRecord {
+    fn event(self) -> SessionEvent {
+        let kind = match self.kind.as_str() {
+            "pause" => MarkerKind::Pause,
+            "resume" => MarkerKind::Resume,
+            _ => MarkerKind::Note,
+        };
+        SessionEvent::Marker { source: None, at: self.at, kind, label: self.label }
+    }
 }
 
 /// Whether `path` starts like a session file.
@@ -573,15 +921,7 @@ fn read_within(
     let mut gz = GzDecoder::new(file);
     let mut decoder = Decoder::new();
     let mut piece = vec![0u8; 256 * 1024];
-    let mut reader = Reader {
-        ids,
-        out: Opened::default(),
-        events: Vec::new(),
-        markers: Vec::new(),
-        map: HashMap::new(),
-        normalizers: HashMap::new(),
-        current: None,
-    };
+    let mut reader = Reader::new(ids);
     let mut inflated = 0u64;
     loop {
         let n = match gz.read(&mut piece) {
@@ -622,9 +962,159 @@ fn read_within(
     Ok(reader.out)
 }
 
+/// A source of a session that is kept, as capture goes on with it.
+#[derive(Debug, Clone)]
+pub struct Past {
+    pub source: SourceId,
+    pub device: DeviceRecord,
+    /// What its app said of itself last.
+    pub hello: msg::Hello,
+    /// What its times are moved by ([`crate::event::moved`]).
+    pub ts_offset: i64,
+    /// The number of the last frame that is here.
+    pub last_seq: u64,
+    /// The last time that is known of the device, by its own clock then.
+    pub clock: Ts,
+    /// The last time that its app's capture gave as now. (`clock` may be of a log line or a web
+    /// page, whose times are converted and can be a little ahead of the device.)
+    pub said: Ts,
+    pub cleared: Option<Cleared>,
+    /// Its requests, in their order.
+    pub txns: Vec<Arc<Transaction>>,
+    /// Their numbers by what the app's VM service or its web page calls them (only of a source
+    /// that was made from what these say).
+    pub refs: HashMap<String, u64>,
+}
+
+impl Past {
+    /// The highest number of a request, and of a call.
+    pub fn last_numbers(&self) -> (u64, u64) {
+        let last = |n: fn(&Transaction) -> u64| self.txns.iter().map(|t| n(t)).max().unwrap_or(0);
+        (last(|t| t.key.txn), last(|t| t.call.unwrap_or(0)))
+    }
+}
+
+/// How a source ended that has no end in its stream: traffic-police was stopped.
+const STOPPED: &str = "traffic-police was stopped";
+
+/// A stream's file by its number.
+fn stream_name(n: u32) -> String {
+    format!("stream-{n}.bin")
+}
+
+/// The numbers of the streams in a kept session's folder, in their order.
+fn streams_in(folder: &Path) -> io::Result<Vec<u32>> {
+    let number = |name: &str| name.strip_prefix("stream-")?.strip_suffix(".bin")?.parse::<u32>().ok();
+    let mut all: Vec<u32> = Vec::new();
+    for e in std::fs::read_dir(folder)?.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with("stream-") && name.ends_with(".new") {
+            let _ = std::fs::remove_file(e.path());
+        }
+        all.extend(number(name));
+    }
+    all.sort_unstable();
+    Ok(all)
+}
+
+/// Reads frames that were appended to a file of a kept session's own, its log lines, into
+/// `store`; how many bytes of it are whole frames.
+pub(crate) fn read_lines(file: &mut File, store: &mut SessionStore) -> io::Result<u64> {
+    Ok(read_own(file, store)?.whole)
+}
+
+/// Gives a kept session its annotations back.
+pub(crate) fn annotate(store: &mut SessionStore, annotations: &Value) {
+    let Ok(a) = serde_json::from_value::<Annotations>(annotations.clone()) else { return };
+    for p in &a.pins {
+        if let Some(i) = store.find(TxnKey { source: p.source, txn: p.txn }) {
+            store.set_pinned(i, true);
+        }
+    }
+    store.apply_all(a.markers.into_iter().map(MarkerRecord::event));
+}
+
+/// What was read of a stream of this computer's own.
+struct Own {
+    /// How many of its bytes are whole frames.
+    whole: u64,
+    heads: Vec<Head>,
+    past: Vec<Past>,
+    /// The sources whose end was missing, and when the last thing was heard of each, by its own
+    /// device's clock.
+    open: Vec<(SourceId, Ts)>,
+}
+
+/// Reads the plain frames of a kept session into `store`. The numbers of the sources in it are
+/// the session's own, and stay.
+fn read_own(file: &mut File, store: &mut SessionStore) -> io::Result<Own> {
+    let ids = store.source_ids();
+    let mut reader = Reader::new(&ids);
+    reader.own = true;
+    let mut decoder = Decoder::new();
+    let mut piece = vec![0u8; 256 * 1024];
+    let (mut read, mut whole) = (0u64, 0u64);
+    loop {
+        let n = file.read(&mut piece)?;
+        if n == 0 {
+            break;
+        }
+        decoder.push(&piece[..n]);
+        read += n as u64;
+        let more = reader.frames(&mut decoder);
+        // (the last frame's beginning waits in the decoder for the rest; one that cannot be read
+        // on has nothing left)
+        whole = if more { read - decoder.buffered() as u64 } else { whole + reader.taken };
+        reader.taken = 0;
+        store.apply_all(reader.events.drain(..));
+        if !more {
+            break;
+        }
+    }
+    let Reader { normalizers, heads, last, mut refs, .. } = reader;
+    let latest = store.latest();
+    let mut open = Vec::new();
+    let ends: Vec<SourceId> = store.sources().filter(|s| s.ended.is_none()).map(|s| s.id).collect();
+    // (parts first, as when a connection is closed)
+    for id in ends.into_iter().rev() {
+        store.apply(SessionEvent::SourceDown { source: id, at: latest, reason: STOPPED.into() });
+        let by = last.get(&id).map_or(0, |(_, _, by, _)| *by);
+        open.push((id, latest.saturating_add_signed(-by)));
+    }
+    let mut past = Vec::new();
+    for h in &heads {
+        let (Some((hello, device, ts_offset, cleared)), Some(n)) = (last.get(&h.source), normalizers.get(&h.source))
+        else {
+            continue;
+        };
+        past.push(Past {
+            source: h.source,
+            device: device.clone(),
+            hello: hello.clone(),
+            ts_offset: *ts_offset,
+            last_seq: n.last_seq(),
+            clock: latest.saturating_add_signed(-ts_offset),
+            said: store.source(h.source).and_then(|s| s.clock).map_or(0, |(ts, _)| moved(ts, -ts_offset)),
+            cleared: *cleared,
+            txns: store.txns().iter().filter(|t| t.key.source == h.source).cloned().collect(),
+            refs: refs.remove(&h.source).unwrap_or_default(),
+        });
+    }
+    Ok(Own { whole, heads, past, open })
+}
+
 /// What reading a session file has found so far.
 struct Reader<'a> {
     ids: &'a SourceIds,
+    /// The stream is one that this computer kept for itself: its sources keep their numbers.
+    own: bool,
+    /// The bytes of the frames that were taken from the decoder.
+    taken: u64,
+    /// What the last records said of the app that was attached to last (only of an own stream).
+    heads: Vec<Head>,
+    last: HashMap<SourceId, (msg::Hello, DeviceRecord, i64, Option<Cleared>)>,
+    refs: HashMap<SourceId, HashMap<String, u64>>,
     out: Opened,
     /// Events not handed on yet.
     events: Vec<SessionEvent>,
@@ -635,11 +1125,33 @@ struct Reader<'a> {
     current: Option<SourceId>,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(ids: &'a SourceIds) -> Self {
+        Reader {
+            ids,
+            own: false,
+            taken: 0,
+            heads: Vec::new(),
+            last: HashMap::new(),
+            refs: HashMap::new(),
+            out: Opened::default(),
+            events: Vec::new(),
+            markers: Vec::new(),
+            map: HashMap::new(),
+            normalizers: HashMap::new(),
+            current: None,
+        }
+    }
+
     /// The frames `decoder` holds; false when the stream can no longer be read.
     fn frames(&mut self, decoder: &mut Decoder) -> bool {
         loop {
-            match decoder.next_frame() {
+            let held = decoder.buffered();
+            let next = decoder.next_frame();
+            if next.as_ref().is_ok_and(Option::is_some) || next.as_ref().is_err_and(|e| !e.is_fatal()) {
+                self.taken += (held - decoder.buffered()) as u64;
+            }
+            match next {
                 Ok(Some(f)) => self.frame(f),
                 Ok(None) => return true,
                 Err(e) if e.is_fatal() => {
@@ -664,14 +1176,23 @@ impl Reader<'_> {
                     let id = match (r.resumed, self.map.get(&r.source)) {
                         (true, Some(&id)) => id,
                         _ => {
-                            let id = self.ids.next();
+                            let id = if self.own { r.source } else { self.ids.next() };
                             self.map.insert(r.source, id);
-                            self.normalizers.insert(r.source, Normalizer::new(id));
+                            let seq = r.cleared.filter(|_| self.own).map_or(0, |c| c.seq);
+                            self.normalizers.insert(r.source, Normalizer::resume_after(id, seq));
                             id
                         }
                     };
                     let (label, serial) =
                         r.device.map_or((String::from("recorded device"), None), |d| (d.label, d.serial));
+                    if self.own {
+                        self.ids.past(id);
+                        let device = DeviceRecord { label: label.clone(), serial: serial.clone() };
+                        self.last.insert(id, (hello.clone(), device, r.ts_offset, r.cleared));
+                        if let Ok(record) = serde_json::from_slice(&payload) {
+                            head_of(&mut self.heads, id, record);
+                        }
+                    }
                     let mut info = SourceInfo::from_hello(id, &hello, label, serial);
                     if r.resumed {
                         info.started = info.clock.map_or(info.started, |(ts, _)| ts);
@@ -689,6 +1210,9 @@ impl Reader<'_> {
                 {
                     let at = n.moved(r.ts);
                     self.events.push(SessionEvent::SourceDown { source: n.source(), at, reason: r.reason });
+                    if let Some(head) = self.heads.iter_mut().find(|h| h.source == r.source) {
+                        head.end = serde_json::from_slice(&payload).ok();
+                    }
                 }
             }
             Frame::Other { kind: kind::ANNOTATIONS, payload } => {
@@ -700,21 +1224,16 @@ impl Reader<'_> {
                         .iter()
                         .filter_map(|p| self.map.get(&p.source).map(|&source| TxnKey { source, txn: p.txn }))
                         .collect();
-                    self.markers = a
-                        .markers
-                        .into_iter()
-                        .map(|m| {
-                            let kind = match m.kind.as_str() {
-                                "pause" => MarkerKind::Pause,
-                                "resume" => MarkerKind::Resume,
-                                _ => MarkerKind::Note,
-                            };
-                            SessionEvent::Marker { source: None, at: m.at, kind, label: m.label }
-                        })
-                        .collect();
+                    self.markers = a.markers.into_iter().map(MarkerRecord::event).collect();
                 }
             }
             Frame::Other { kind: kind::LOG, payload } => {
+                if let Some(lines) = log_lines_of(&payload) {
+                    if !lines.is_empty() {
+                        self.events.push(SessionEvent::Logs(lines));
+                    }
+                    return;
+                }
                 let Ok(v) = serde_json::from_slice::<Value>(&payload) else { return };
                 if let Some(info) = v.get("info").filter(|i| i.is_object()) {
                     let text = |k: &str| info[k].as_str().map(str::to_string);
@@ -743,6 +1262,13 @@ impl Reader<'_> {
             Frame::Other { .. } => {}
             device => {
                 let Some(n) = self.current.and_then(|c| self.normalizers.get_mut(&c)) else { return };
+                if self.own
+                    && let Frame::Json(j) = &device
+                    && j.starts_with(b"{\"t\":\"req\"")
+                    && let Ok(RefProbe { txn, reference: Some(r) }) = serde_json::from_slice(j)
+                {
+                    self.refs.entry(n.source()).or_default().insert(r, txn);
+                }
                 match n.frame(device, &mut self.events) {
                     Ok(Some(Control::Hello(_))) | Ok(_) => {}
                     Err(e) => tracing::debug!("session file: {e}"),
@@ -757,6 +1283,8 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use traffic_police_proto::{BodyChunk, BodyDir};
+
+    use crate::model::TxnState;
 
     fn hello(pid: u32, ts: u64) -> Vec<u8> {
         serde_json::to_vec(&json!({
@@ -807,6 +1335,228 @@ mod tests {
             s.apply(e.clone());
         }
         s
+    }
+
+    fn device() -> DeviceRecord {
+        DeviceRecord { label: "Pixel 8 [emulator-5554]".into(), serial: Some("emulator-5554".into()) }
+    }
+
+    /// The hello of what is read beside the capture of `pid`.
+    fn part_hello(mode: &str, pid: u32, ts: u64) -> Vec<u8> {
+        let mut v: Value = serde_json::from_slice(&hello(pid, ts)).unwrap();
+        v["part_of"] = v["instance"].clone();
+        v["instance"] = json!(format!("{mode}-{pid}"));
+        v["runtime"]["mode"] = json!(mode);
+        serde_json::to_vec(&v).unwrap()
+    }
+
+    /// Opens the session that is kept in `dir`.
+    fn kept(dir: &Path) -> (SessionLog, SessionStore, Vec<Past>) {
+        let mut store = SessionStore::new();
+        let (log, past) = SessionLog::kept(dir, &mut store).unwrap();
+        (log, store, past)
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut all: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    }
+
+    /// Traffic-police was closed, and is opened again: what was captured is there, under the same
+    /// numbers, and with what capture needs to go on. What comes then is added to it.
+    #[test]
+    fn a_kept_session_goes_on() {
+        let dir = scratch("kept");
+        let (log, store, past) = kept(&dir);
+        assert!(store.is_empty() && past.is_empty());
+        log.source(0, &device(), &hello(100, 5), false, 0);
+        request(&log, 0, 1, 1);
+        log.source_end(0, 60, "the app exited");
+        // the device was started again, and the app: what comes after it is moved
+        log.source(1, &device(), &hello(200, 7), false, 1_000);
+        request(&log, 1, 7, 1);
+        log.source(2, &device(), &part_hello("flutter", 200, 1_009), false, 0);
+        log.frame(
+            2,
+            &json_frame(json!({ "t": "req", "seq": 1, "ts": 1_010, "txn": 4, "call": 9, "method": "GET",
+                                "url": "https://api.example.app/dart", "ref": "isolates/1/3" })),
+        );
+        log.source_end(2, 1_020, "traffic-police quit");
+        log.source_end(1, 55, "traffic-police quit");
+        drop(log);
+
+        let (log, store, past) = kept(&dir);
+        let rows = |s: &SessionStore| s.txns().iter().map(|t| (t.key.source, t.key.txn, t.state)).collect::<Vec<_>>();
+        let before = [(0, 1, TxnState::Complete), (1, 7, TxnState::Complete), (2, 4, TxnState::Detached)];
+        assert_eq!(rows(&store), before);
+        assert!(store.sources().all(|s| s.ended.is_some()), "nothing is attached to yet");
+        assert_eq!(store.source_ids().next(), 3, "the next source comes after them");
+        let known: Vec<_> = past.iter().map(|p| (p.source, p.last_seq, p.ts_offset, p.last_numbers())).collect();
+        assert_eq!(known, [(1, 4, 1_000, (7, 0)), (2, 1, 0, (4, 9))], "the last process, and what is read beside it");
+        assert_eq!((past[0].hello.instance.as_str(), past[0].device.clone()), ("inst-200", device()));
+        assert_eq!((past[0].clock, past[0].said), (55, 7), "by the device's own clock");
+        assert_eq!(past[1].refs, HashMap::from([("isolates/1/3".to_string(), 4)]));
+
+        // the same process again: it goes on in its source
+        log.source(1, &device(), &hello(200, 90), true, 1_000);
+        request(&log, 1, 8, 5);
+        drop(log);
+        let (_, store, past) = kept(&dir);
+        assert_eq!(rows(&store), [&before[..], &[(1, 8, TxnState::Complete)]].concat());
+        assert_eq!((past[0].last_seq, past[1].last_seq), (8, 1));
+        assert_eq!(files(&dir), ["stream-0.bin"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Traffic-police was killed, or the computer lost its power, in the middle of a frame: what
+    /// is whole stays, what was attached gets the end that nobody wrote, and the stream goes on
+    /// at the right place.
+    #[test]
+    fn a_kept_session_that_was_cut_short_goes_on_too() {
+        let dir = scratch("cut");
+        let (log, ..) = kept(&dir);
+        log.source(0, &device(), &hello(100, 5), false, 300);
+        request(&log, 0, 1, 1);
+        request(&log, 0, 2, 5);
+        drop(log);
+        let path = dir.join("stream-0.bin");
+        let whole = std::fs::read(&path).unwrap();
+        for cut in [1, 3, 30, 70] {
+            std::fs::write(&path, &whole[..whole.len() - cut]).unwrap();
+            let (log, store, past) = kept(&dir);
+            assert_eq!(store.len(), 2, "cut by {cut}");
+            assert_eq!(store.txn(1).state, TxnState::Detached, "its end is what was lost");
+            let ended = store.source(0).unwrap().ended.clone();
+            assert_eq!(ended, Some((store.latest(), STOPPED.to_string())));
+            assert_eq!(past[0].clock + 300, store.latest());
+            request(&log, 0, 3, 9);
+            drop(log);
+            let (_, again, _) = kept(&dir);
+            assert_eq!(again.len(), 3);
+            assert_eq!(again.txn(2).state, TxnState::Complete);
+            assert_eq!(again.source(0).unwrap().ended, ended, "the end is in the stream now");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A session that is gone on with day after day does not grow without end: past the limit the
+    /// oldest requests go, but for those that are pinned, with what was read at their time.
+    #[test]
+    fn a_kept_session_that_is_too_long_loses_its_oldest() {
+        let dir = scratch("long");
+        let open = |max| {
+            let mut store = SessionStore::new();
+            let (log, past) = SessionLog::kept_within(&dir, &mut store, max).unwrap();
+            (log, store, past)
+        };
+        let traffic =
+            |seq: u64| json!({ "t": "traffic", "seq": seq, "ts": 10 + seq, "since": seq, "rx": seq, "tx": 1 });
+        let (log, ..) = open(u64::MAX);
+        for source in 0..3u32 {
+            log.source(source, &device(), &hello(100 + source, 5), false, i64::from(source) * 10_000);
+            for i in 0..20u64 {
+                request(&log, source, i, 5 * i + 1);
+                log.frame(source, &json_frame(traffic(5 * i + 5)));
+            }
+            log.source_end(source, 200, "the app exited");
+        }
+        drop(log);
+        let len = |n: u32| std::fs::metadata(dir.join(format!("stream-{n}.bin"))).unwrap().len();
+        let whole = len(0);
+        assert_eq!((open(whole).1.len(), files(&dir)), (60, vec!["stream-0.bin".to_string()]), "not over it");
+
+        // room for the last 25 (each counts for 2,000 bytes and its body)
+        let keys = |s: &SessionStore| s.txns().iter().map(|t| (t.key.source, t.key.txn)).collect::<Vec<_>>();
+        let mut store = SessionStore::new();
+        let mut file = File::open(dir.join("stream-0.bin")).unwrap();
+        let read = read_own(&mut file, &mut store).unwrap();
+        store.set_pinned(2, true);
+        file.rewind().unwrap();
+        shorten(&mut file, read.whole, &store, &read, 25 * 2_011, &dir.join("short")).unwrap();
+        let mut short = SessionStore::new();
+        let read = read_own(&mut File::open(dir.join("short")).unwrap(), &mut short).unwrap();
+        let newest = (15..20).map(|i| (1, i)).chain((0..20).map(|i| (2, i)));
+        assert_eq!(keys(&short), [(0, 2)].into_iter().chain(newest).collect::<Vec<_>>());
+        assert_eq!(short.sources().map(|s| s.id).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!((read.past.len(), read.past[0].last_seq), (1, 100));
+        std::fs::remove_file(dir.join("short")).unwrap();
+
+        // as it is done when it is opened: in a file of its own, and with room for more after it
+        let (log, store, past) = open(16_000);
+        assert_eq!((files(&dir), past[0].source), (vec!["stream-1.bin".to_string()], 2));
+        assert_eq!(keys(&store), (17..20).map(|i| (2, i)).collect::<Vec<_>>());
+        assert_eq!(store.sources().map(|s| s.id).collect::<Vec<_>>(), [2]);
+        assert!(len(1) < 4_000, "{}", len(1));
+        request(&log, 2, 90, 101);
+        drop(log);
+        assert_eq!(open(16_000).1.len(), 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `x` clears a session for good: its file begins again too, with the app that is attached to.
+    /// What is saved after that has only what came since. (Until 2026-12-29 it had everything.)
+    #[test]
+    fn a_cleared_session_is_cleared_on_the_disk_too() {
+        let dir = scratch("cleared");
+        let saved = |log: &SessionLog, store: &SessionStore| {
+            let path = dir.join("a.trafficpolice");
+            log.export(store, &path, None).unwrap();
+            let opened = open(&path, &SourceIds::default()).unwrap();
+            let s = store_of(&opened);
+            let urls: Vec<String> = s.txns().iter().map(|t| t.url.raw.clone()).collect();
+            (urls, s.sources().map(|s| s.pid).collect::<Vec<_>>())
+        };
+        let folder = dir.join("kept");
+        std::fs::create_dir_all(&folder).unwrap();
+        for log in [kept(&folder).0, SessionLog::temporary().unwrap()] {
+            log.source(0, &device(), &hello(100, 5), false, 0);
+            request(&log, 0, 1, 1);
+            log.source_end(0, 60, "the app exited");
+            log.source(1, &device(), &hello(200, 70), false, 0);
+            request(&log, 1, 1, 1);
+            log.clear(110).unwrap();
+            request(&log, 1, 2, 5);
+            let store = SessionStore::new();
+            assert_eq!(saved(&log, &store), (vec!["https://api.example.app/2".to_string()], vec![200]));
+            log.clear(120).unwrap();
+            assert_eq!(saved(&log, &store), (vec![], vec![200]));
+        }
+        assert_eq!(files(&folder), ["stream-2.bin"], "the files before it are gone");
+        // what comes next is what was not here before it was cleared
+        let (log, store, past) = kept(&folder);
+        assert!(store.is_empty());
+        assert_eq!((past.len(), past[0].last_seq), (1, 8));
+        assert_eq!(past[0].cleared, Some(Cleared { seq: 8, ts: 120 }));
+        // stopped in the moment that the next file began: that one is whole
+        drop(log);
+        std::fs::write(folder.join("stream-1.bin"), b"what was cleared").unwrap();
+        std::fs::write(folder.join("stream-3.new"), b"half").unwrap();
+        let (_, store, past) = kept(&folder);
+        assert_eq!((store.len(), past.len(), files(&folder)), (0, 1, vec!["stream-2.bin".to_string()]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The number of a frame is found without parsing it, where what writes them puts it; and
+    /// where it is not there, all the same.
+    #[test]
+    fn the_number_of_a_frame() {
+        let of = |s: &str| seq_of(&Frame::Json(Bytes::copy_from_slice(s.as_bytes())));
+        assert_eq!(of(r#"{"t":"req","seq":12,"ts":5}"#), Some(12));
+        assert_eq!(of(r#"{"seq":7}"#), Some(7));
+        assert_eq!(of(r#"{"t":"diag","seq": 3,"ts":5}"#), Some(3));
+        assert_eq!(of(r#"{"t":"pong","id":1}"#), None);
+        assert_eq!(of(r#"{"t":"diag","message":"\"seq\":5","seq":9}"#), Some(9));
+        let far = format!(r#"{{"t":"req","url":"{}","seq":41}}"#, "x".repeat(80));
+        assert_eq!(of(&far), Some(41));
+        // over the edge of what is looked at
+        for n in 30..64 {
+            let s = format!(r#"{{"t":"{}","seq":123456}}"#, "x".repeat(n));
+            assert_eq!(of(&s), Some(123_456), "{n}");
+        }
+        assert_eq!(of(r#"{"t":"x","seq":99999999999999999999999}"#), None);
+        assert_eq!(of("not json"), None);
     }
 
     /// The device was started again between two processes of the app, and its clock with it: the
@@ -896,10 +1646,10 @@ mod tests {
         let device = DeviceRecord { label: "demo".into(), serial: None };
         log.source(1, &device, &hello(7, 5), false, 0);
         let dir = match &log.inner.lock().unwrap().sink {
-            Sink::Temp { path, .. } => path.parent().unwrap().to_path_buf(),
+            Sink::Plain { path, .. } => path.parent().unwrap().to_path_buf(),
             _ => unreachable!(),
         };
-        assert!(dir.join("stream.bin").exists());
+        assert!(dir.join("stream-0.bin").exists());
         let export = log.clone();
         drop(log);
         assert!(dir.exists());

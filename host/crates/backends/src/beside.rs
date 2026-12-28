@@ -16,6 +16,7 @@ use traffic_police_adb::{Adb, AdbError};
 use traffic_police_core::SessionEvent;
 use traffic_police_core::backend::BackendCommand;
 use traffic_police_core::model::SourceId;
+use traffic_police_core::session::Past;
 use traffic_police_core::store::SourceIds;
 use traffic_police_proto::msg::CaptureConfig;
 
@@ -174,11 +175,13 @@ impl<R: Reads> Side<R> {
 pub(crate) struct WebSide {
     ctx: Ctx,
     side: Side<webview::Reader>,
+    /// What an earlier traffic-police read of them, for the reader to go on with.
+    past: Option<Past>,
 }
 
 impl WebSide {
-    pub fn new(ctx: Ctx) -> WebSide {
-        WebSide { ctx, side: Side::new() }
+    pub fn new(ctx: Ctx, past: Option<Past>) -> WebSide {
+        WebSide { ctx, side: Side::new(), past }
     }
 
     pub async fn begin(&mut self, process: Process, recording: bool) {
@@ -187,8 +190,9 @@ impl WebSide {
     }
 
     async fn read(&mut self, process: Process, recording: bool, heard: impl FnOnce() -> watch::Receiver<Heard>) {
-        let ctx = &self.ctx;
-        self.side.begin(&ctx.out, process, recording, heard, |p| webview::Reader::new(ctx, p, recording)).await;
+        let (ctx, past) = (&self.ctx, &mut self.past);
+        let new = |p| webview::Reader::new(ctx, p, recording, past.take());
+        self.side.begin(&ctx.out, process, recording, heard, new).await;
     }
 
     pub fn record(&self, on: bool) {
@@ -205,11 +209,25 @@ pub(crate) struct Sides {
     ctx: Ctx,
     dart: Option<Side<flutter::Reader>>,
     web: Option<WebSide>,
+    /// What an earlier traffic-police read of the Dart side.
+    past: Option<Past>,
+}
+
+/// Takes what was read in one way ([`crate::made::Made::new`]) of what is gone on with.
+pub(crate) fn take_past(past: &mut Vec<Past>, mode: &str) -> Option<Past> {
+    past.iter().position(|p| p.hello.runtime.mode == mode).map(|i| past.remove(i))
 }
 
 impl Sides {
-    pub fn new(which: Beside, ctx: Ctx) -> Sides {
-        Sides { dart: which.dart.then(Side::new), web: which.webview.then(|| WebSide::new(ctx.clone())), ctx }
+    /// `past` is what an earlier traffic-police read of the same process.
+    pub fn new(which: Beside, ctx: Ctx, mut past: Vec<Past>) -> Sides {
+        let web = take_past(&mut past, webview::MODE);
+        Sides {
+            dart: which.dart.then(Side::new),
+            web: which.webview.then(|| WebSide::new(ctx.clone(), web)),
+            past: take_past(&mut past, flutter::MODE),
+            ctx,
+        }
     }
 
     /// The process is captured (again): its other sides are read, until [`Sides::end`].
@@ -219,8 +237,8 @@ impl Sides {
         let (adb, p) = (self.ctx.adb.clone(), process.clone());
         let mut heard = || ear.get_or_insert_with(|| hear(&adb, &p)).clone();
         if let Some(dart) = &mut self.dart {
-            let ctx = &self.ctx;
-            let new = |p| flutter::Reader::new(ctx, p, recording);
+            let (ctx, past) = (&self.ctx, &mut self.past);
+            let new = |p| flutter::Reader::new(ctx, p, recording, past.take());
             dart.begin(&ctx.out, process.clone(), recording, &mut heard, new).await;
         }
         if let Some(web) = &mut self.web {
@@ -246,7 +264,7 @@ impl Sides {
     }
 
     pub async fn end(&mut self, reason: &str) {
-        let Sides { ctx, dart, web } = self;
+        let Sides { ctx, dart, web, .. } = self;
         let dart = async {
             if let Some(dart) = dart {
                 dart.end(&ctx.out, reason).await;

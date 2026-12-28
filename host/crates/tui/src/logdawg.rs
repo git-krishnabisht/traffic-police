@@ -70,6 +70,8 @@ pub struct LogdawgView {
     pub top: Top,
     /// At the newest row: new rows move the cursor along.
     pub follow: bool,
+    /// Where the cursor goes once the rows are there: to a time, so many rows below the top.
+    goes_to: Option<(Ts, usize)>,
     /// The message column's width and the box's rows last time.
     pub width: usize,
     pub height: usize,
@@ -93,6 +95,7 @@ impl Default for LogdawgView {
             cursor: 0,
             top: Top::default(),
             follow: true,
+            goes_to: None,
             width: 80,
             height: 20,
         }
@@ -133,6 +136,21 @@ impl LogdawgView {
             self.requests = on;
             self.dirty = true;
         }
+    }
+
+    /// Where the cursor is, for [`LogdawgView::go_on_at`]: its row's time, and how many rows it is
+    /// below the top. None at the newest row, which it goes on with.
+    pub(crate) fn place(&self, store: &SessionStore) -> Option<(Ts, usize)> {
+        if self.follow {
+            return None;
+        }
+        let here = || Some((time_of(self.row(self.cursor)?, store), self.cursor.saturating_sub(self.top.line)));
+        self.goes_to.or_else(here)
+    }
+
+    /// The cursor goes there, and stays when new rows come.
+    pub(crate) fn go_on_at(&mut self, at: Ts, below: usize) {
+        (self.goes_to, self.follow, self.dirty) = (Some((at, below)), false, true);
     }
 
     /// Rows: the lines that pass the filter, and the requests.
@@ -183,7 +201,8 @@ impl LogdawgView {
             || self.placed > store.len()
         {
             // again from the start; the cursor stays at its row's time
-            let at = self.row(self.cursor).map(|r| time_of(r, store));
+            let here = |r| (time_of(r, store), 0);
+            let at = self.goes_to.take().or_else(|| self.row(self.cursor).map(here));
             self.dirty = false;
             self.seen_uid = logs.uid();
             self.seen_pids = pids;
@@ -191,12 +210,12 @@ impl LogdawgView {
             self.seen_range = range;
             self.seen_named = logs.named();
             self.rebuild(store, app_pids, now, range);
-            if let Some(at) = at
+            if let Some((at, below)) = at
                 && !self.follow
             {
                 self.cursor =
                     self.rows.partition_point(|r| time_of(*r, store) < at).min(self.rows.len().saturating_sub(1));
-                self.top = Top { line: self.cursor, part: 0 };
+                self.top = Top { line: self.cursor.saturating_sub(below), part: 0 };
             }
             return;
         }

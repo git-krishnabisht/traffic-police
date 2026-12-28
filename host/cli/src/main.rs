@@ -19,17 +19,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use traffic_police_backends::demo::{DemoConfig, DemoSession, demo_rules};
-use traffic_police_backends::{AgentKit, DeviceTarget, Launch};
+use traffic_police_backends::{AgentKit, DeviceTarget, Launch, LogdawgControl, SessionTime, goes_on};
 use traffic_police_core::backend::{Capabilities, ConnectionStatus};
 use traffic_police_core::fmt::{NS_PER_MS, NS_PER_SEC};
+use traffic_police_core::kept::{Kept, Shelf};
+use traffic_police_core::session::{SessionLog, StreamSink};
 use traffic_police_core::store::SessionStore;
 use traffic_police_core::store::spill;
 use traffic_police_tui::app::{App, JqResult};
 use traffic_police_tui::apps::Watched;
 use traffic_police_tui::picker::{Attach, Picked};
-use traffic_police_tui::terminal::{self, RunOptions, Session};
+use traffic_police_tui::terminal::{self, Back, RunOptions, Session};
 use traffic_police_tui::theme::{Depth, Palette, Theme};
 
 /// How long a jq filter may run before it is stopped.
@@ -37,6 +39,10 @@ const JQ_TIME_LIMIT: Duration = Duration::from_secs(3);
 /// Most results a filter may produce, and their total size.
 const JQ_MAX_OUTPUTS: usize = 200;
 const JQ_MAX_OUTPUT_BYTES: usize = 16 << 20;
+
+/// How long to wait for a session that is still held: a traffic-police that is being closed, or
+/// an app detached a moment ago, says goodbye to the app first.
+const LET_GO: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
 #[command(
@@ -313,6 +319,7 @@ fn main() -> anyhow::Result<()> {
                 attach,
                 flutter: mode == Some(Mode::Flutter),
                 agent: attach.then(|| load_agent_kit(target.agent_dir.as_deref().or(cli.target.agent_dir.as_deref()))),
+                sessions: state_dir().map(|d| d.join(SESSIONS)),
             };
             let adb = settings.adb();
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -459,16 +466,22 @@ fn init_logging(path: Option<&std::path::Path>) -> anyhow::Result<tracing_append
 }
 
 fn default_log_dir() -> PathBuf {
-    if cfg!(windows) {
-        if let Some(d) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(d).join("traffic-police");
-        }
-    } else if let Some(d) = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
-        return PathBuf::from(d).join("traffic-police");
-    } else if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".local/state/traffic-police");
-    }
-    std::env::temp_dir().join("traffic-police")
+    state_dir().unwrap_or_else(|| std::env::temp_dir().join("traffic-police"))
+}
+
+/// The folder in [`state_dir`] where the sessions of apps are kept.
+const SESSIONS: &str = "sessions";
+
+/// Where what stays between runs is: `$XDG_STATE_HOME/traffic-police` (`~/.local/state/…`), or
+/// `%LOCALAPPDATA%\traffic-police`.
+fn state_dir() -> Option<PathBuf> {
+    let set = |name: &str| std::env::var_os(name).filter(|d| !d.is_empty()).map(PathBuf::from);
+    let dir = if cfg!(windows) {
+        set("LOCALAPPDATA")?
+    } else {
+        set("XDG_STATE_HOME").or_else(|| Some(set("HOME")?.join(".local/state")))?
+    };
+    Some(dir.join("traffic-police"))
 }
 
 fn demo_config(args: &DemoArgs, wall_start_ms: Option<i64>) -> anyhow::Result<DemoConfig> {
@@ -710,6 +723,14 @@ async fn run_device_mode(
         None => agent_for_picking(args.mode, args.agent_dir.as_deref()),
     };
     target.reattach = agent.as_ref().ok().cloned();
+    let days = settings.keep_sessions();
+    let shelf = state_dir().map(|d| Shelf::new(d.join(SESSIONS)));
+    if days == 0
+        && let Some(shelf) = shelf.clone()
+    {
+        // not wanted any more: those from before go
+        tokio::task::spawn_blocking(move || shelf.tidy(0));
+    }
     let watcher = Watcher {
         adb: adb.clone(),
         settings,
@@ -718,6 +739,8 @@ async fn run_device_mode(
         base: target.clone(),
         agent,
         attach_always: args.mode == Some(Mode::Attach),
+        shelf: shelf.filter(|_| days > 0),
+        tidied: RefCell::default(),
         captures: RefCell::default(),
     };
     let others = terminal::Others {
@@ -752,13 +775,18 @@ struct Watcher<'a> {
     agent: Result<Arc<AgentKit>, String>,
     /// `--mode attach`: the agent for apps that run the library too.
     attach_always: bool,
+    /// Where the sessions are kept, if they are.
+    shelf: Option<Shelf>,
+    /// The first one's reader has begun, which removes those that are too old.
+    tidied: RefCell<bool>,
     /// The captures, for their goodbyes at the end.
     captures: RefCell<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Watcher<'_> {
     /// Starts an app's capture and the reader of its device's log: its session, for the UI. Both
-    /// end when the UI drops it.
+    /// end when the UI drops it. They go on where the last traffic-police left off (ARCHITECTURE.md
+    /// §5.19): its session is read first, on a thread for such work.
     fn watch(&self, mut target: DeviceTarget) -> Session {
         tracing::info!(package = %target.package, serial = ?target.serial, attach = target.attach.is_some(), "device session");
         let mut app = App::new(SessionStore::new(), self.theme.clone());
@@ -779,45 +807,112 @@ impl Watcher<'_> {
         let (event_tx, events) = mpsc::channel(256);
         let (command_tx, commands) = mpsc::unbounded_channel();
         app.commands = Some(command_tx);
-        let (status_tx, status) = watch::channel(ConnectionStatus::Waiting("looking for the device…".into()));
-        let log = session_log();
-        app.session_log = log.clone();
-        let sink = log.map(|l| l as Arc<dyn traffic_police_core::session::StreamSink>);
+        let looking = || ConnectionStatus::Waiting("looking for the device…".into());
+        let (status_tx, status) = watch::channel(looking());
         // Logdawg: the device's log, read beside the app's capture, for the UI only; `Space` in
         // view 4 pauses it
-        let time = traffic_police_backends::SessionTime::default();
-        if let Some(t) = self.settings.logdawg(target.serial.clone(), Some(target.package.clone())) {
+        let lines = self.settings.logdawg(target.serial.clone(), Some(target.package.clone())).map(|t| {
             let (pause, paused) = watch::channel(false);
             app.log_pause = Some(pause);
-            let control = traffic_police_backends::LogdawgControl { paused: Some(paused), time: time.clone() };
-            tokio::spawn(traffic_police_backends::run_logdawg(self.adb.clone(), t, control, event_tx.clone()));
-        }
+            (t, paused)
+        });
         // its app picked once more: the capture starts over
         let (again_tx, again) = mpsc::unbounded_channel();
-        let capture = traffic_police_backends::run_session(
-            self.adb.clone(),
-            target,
-            ids,
-            event_tx,
-            commands,
-            again,
-            status_tx,
-            sink,
-            time,
-        );
+        let (back_tx, back) = oneshot::channel();
+        let kept = self.shelf.clone().map(|shelf| (shelf, app.store.restarted()));
+        let back = kept.is_some().then_some(back);
+        let mut log = None;
+        if kept.is_none() {
+            log = session_log();
+            app.session_log = log.clone();
+        }
         let mut captures = self.captures.borrow_mut();
         // (those of detached apps ended long ago)
         captures.retain(|c| !c.is_finished());
-        captures.push(tokio::spawn(capture));
+        let days = self.settings.keep_sessions();
+        let tidied = self.tidied.replace(true);
+        let adb = self.adb.clone();
+        captures.push(tokio::spawn(async move {
+            let (mut time, mut left, mut past) = (SessionTime::default(), None, Vec::new());
+            if let Some((shelf, empty)) = kept {
+                status_tx.send_replace(ConnectionStatus::Waiting("reading the last session…".into()));
+                let back = match take_up(&shelf, &adb, &target, empty).await {
+                    Ok((mut kept, serial)) => {
+                        (time, left) = goes_on(&kept, serial.as_deref());
+                        past = std::mem::take(&mut kept.past);
+                        log = Some(kept.log.clone());
+                        Back::Kept(Box::new(kept))
+                    }
+                    Err(why) => {
+                        tracing::warn!("this session is not kept: {why}");
+                        log = session_log();
+                        Back::Not(format!("not kept when you quit: {why}"), log.clone())
+                    }
+                };
+                if back_tx.send(back).is_err() {
+                    return; // the UI is gone
+                }
+                status_tx.send_replace(looking());
+                if !tidied {
+                    tokio::task::spawn_blocking(move || shelf.tidy(days));
+                }
+            }
+            if let Some((t, paused)) = lines {
+                let control = LogdawgControl { paused: Some(paused), time: time.clone(), left };
+                tokio::spawn(traffic_police_backends::run_logdawg(adb.clone(), t, control, event_tx.clone()));
+            }
+            let sink = log.clone().map(|l| l as Arc<dyn StreamSink>);
+            let capture = traffic_police_backends::run_session(
+                adb, target, ids, event_tx, commands, again, status_tx, sink, time, past,
+            );
+            capture.await;
+            // the last of it, with the app's goodbye
+            if let Some(Err(e)) = log.map(|l| l.flush()) {
+                tracing::warn!("the end of the session was not written: {e}");
+            }
+        }));
         let (base, agent, attach_always) = (self.base.clone(), self.agent.clone().ok(), self.attach_always);
         let again = move |p: Picked| {
             let _ = again_tx.send(target_for(&base, &p, agent.as_ref(), attach_always));
         };
-        Session { app, events, status: Some(status), again: Some(Box::new(again)) }
+        Session { app, events, status: Some(status), again: Some(Box::new(again)), back }
     }
 
     fn target_for(&self, p: &Picked) -> DeviceTarget {
         target_for(&self.base, p, self.agent.as_ref().ok(), self.attach_always)
+    }
+}
+
+/// Takes up the session that is kept of an app: the one from before, which `empty` gets, or a new
+/// one; and the device that it is of. Or why it cannot be kept.
+async fn take_up(
+    shelf: &Shelf,
+    adb: &traffic_police_adb::Adb,
+    target: &DeviceTarget,
+    empty: SessionStore,
+) -> Result<(Kept, Option<String>), String> {
+    let mut serial = target.serial.clone();
+    if serial.is_none() {
+        // the only one there is; without any, the one that it was watched on
+        let online = adb.devices().await.unwrap_or_default().into_iter().filter(|d| d.is_online());
+        let mut online: Vec<String> = online.map(|d| d.serial).collect();
+        serial = online.pop().filter(|_| online.is_empty());
+    }
+    let process = target.process.clone().unwrap_or_else(|| target.package.clone());
+    let asked = Instant::now();
+    loop {
+        let (shelf, process, serial, store) = (shelf.clone(), process.clone(), serial.clone(), empty.clone());
+        let opened = tokio::task::spawn_blocking(move || {
+            let serial = serial.or_else(|| shelf.last_device(&process));
+            shelf.open(&process, serial.as_deref(), store).map(|kept| kept.map(|k| (k, serial)))
+        });
+        match opened.await {
+            Ok(Ok(Some(kept))) => return Ok(kept),
+            Ok(Ok(None)) if asked.elapsed() < LET_GO => tokio::time::sleep(Duration::from_millis(50)).await,
+            Ok(Ok(None)) => return Err("another traffic-police has this app's session".into()),
+            Ok(Err(e)) => return Err(format!("its files cannot be used: {e}")),
+            Err(_) => return Err("the last session could not be read (a bug; details in the log)".into()),
+        }
     }
 }
 
@@ -895,7 +990,7 @@ async fn run_demo(
     app.session_log = log.clone();
     let sink = log.map(|l| l as std::sync::Arc<dyn traffic_police_core::session::StreamSink>);
     let backend = tokio::spawn(traffic_police_backends::run_demo(cfg, args.speed, ids, event_tx, command_rx, sink));
-    let session = Session { app, events: event_rx, status: None, again: None };
+    let session = Session { app, events: event_rx, status: None, again: None, back: None };
     let result = terminal::run(session, RunOptions { detect_images, others: None }).await;
     backend.abort();
     result
@@ -936,15 +1031,15 @@ async fn run_open(
     // time stands still at the end of the recording
     app.now_override = Some(app.store.latest());
     let (_event_tx, event_rx) = mpsc::channel(1);
-    let session = Session { app, events: event_rx, status: None, again: None };
+    let session = Session { app, events: event_rx, status: None, again: None, back: None };
     terminal::run(session, RunOptions { detect_images, others: None }).await
 }
 
 /// A recording of the captured stream in a private temporary directory, so the session can be
 /// saved from the UI (`e`). Without one (no writable temp dir), saving a session is not offered.
-fn session_log() -> Option<std::sync::Arc<traffic_police_core::session::SessionLog>> {
-    match traffic_police_core::session::SessionLog::temporary() {
-        Ok(log) => Some(std::sync::Arc::new(log)),
+fn session_log() -> Option<Arc<SessionLog>> {
+    match SessionLog::temporary() {
+        Ok(log) => Some(Arc::new(log)),
         Err(e) => {
             tracing::warn!("no session recording: {e}");
             None

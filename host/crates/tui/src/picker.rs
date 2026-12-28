@@ -1087,6 +1087,7 @@ mod tests {
             requests: 0,
             new: 0,
             writes: false,
+            kept: false,
         };
         p.attached = vec![on("another device")];
         assert!(!text(&mut p).contains("attached:"));

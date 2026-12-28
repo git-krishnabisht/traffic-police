@@ -23,6 +23,8 @@ use base64::Engine;
 use serde_json::Value;
 use tokio::time::Instant;
 use traffic_police_core::Ts;
+use traffic_police_core::model::TxnState;
+use traffic_police_core::session::Past;
 use traffic_police_proto::BodyDir;
 use traffic_police_proto::frame::Frame;
 use traffic_police_proto::msg::{
@@ -134,12 +136,21 @@ struct Request {
 
 struct Socket {
     txn: u64,
+    /// Its page or worker; 0 while that is not known: it was open when we came (again).
     target: i64,
     url: String,
     stack: (Vec<StackFrame>, bool),
-    wall: f64,
+    /// The wall clock minus the page's own, in seconds, once that is known.
+    wall: Option<f64>,
     listed: bool,
 }
+
+/// What a socket is listed with that was opened when nobody listened: where it goes is not told
+/// again.
+const NOT_SEEN: &str = "(start not captured)";
+/// A message that comes this much later than its page's clock says has slept on the way: that
+/// clock stands still while the device does.
+const ASLEEP: u64 = 2_000_000_000;
 
 /// Turns the events into frames.
 pub(super) struct Translator {
@@ -272,20 +283,33 @@ fn from_a_cache(r: &Value) -> bool {
     ["fromDiskCache", "fromServiceWorker", "fromPrefetchCache"].iter().any(|k| r[*k] == true)
 }
 
+/// The sockets that were open when an earlier traffic-police left.
+fn open_sockets(past: &Past) -> HashMap<Key, Socket> {
+    let open = past.txns.iter().filter(|t| t.is_websocket() && t.state == TxnState::Detached);
+    let open: HashMap<u64, &str> = open.map(|t| (t.key.txn, t.url.raw.as_str())).collect();
+    let socket = |(key, txn): (&String, &u64)| {
+        let url = open.get(txn)?.to_string();
+        Some((key.clone(), Socket { txn: *txn, target: 0, url, stack: (Vec::new(), false), wall: None, listed: true }))
+    };
+    past.refs.iter().filter_map(socket).collect()
+}
+
 impl Translator {
-    pub fn new(clock: Timeline, capture: CaptureConfig, recording: bool) -> Translator {
+    /// `past` is what an earlier traffic-police read of the same process.
+    pub fn new(clock: Timeline, capture: CaptureConfig, recording: bool, past: Option<&Past>) -> Translator {
+        let (last_txn, last_call) = past.map(Past::last_numbers).unwrap_or_default();
         Translator {
             clock,
             recording,
-            w: Writer::new(capture),
+            w: Writer::new(capture, past),
             version: None,
             targets: HashMap::new(),
             last_target: 0,
             requests: HashMap::new(),
             order: VecDeque::new(),
-            sockets: HashMap::new(),
-            last_txn: 0,
-            last_call: 0,
+            sockets: past.map(open_sockets).unwrap_or_default(),
+            last_txn,
+            last_call,
             wall: None,
         }
     }
@@ -366,12 +390,17 @@ impl Translator {
         }
     }
 
-    /// A new connection numbers its sessions anew, and nothing more comes of what was open.
+    /// A new connection numbers its sessions anew, and nothing more comes of what was open, but
+    /// for a socket: that goes on with its next message. (Until 2026-12-29 all that a page's
+    /// socket brought after the device was unplugged for a moment was lost.)
     pub fn forget(&mut self) {
         self.targets.clear();
         self.requests.clear();
         self.order.clear();
-        self.sockets.clear();
+        self.sockets.retain(|_, s| s.listed);
+        for s in self.sockets.values_mut() {
+            (s.target, s.wall) = (0, None);
+        }
     }
 
     fn at(&self, t: f64, wall: f64) -> Ts {
@@ -617,6 +646,7 @@ impl Translator {
             body: info,
             marks: vec![("call_start".into(), at)],
             conn: None,
+            reference: None,
         };
         let expected = if over_the_network { Extra::Expected } else { Extra::Never };
         r.hops.push(Hop {
@@ -835,6 +865,7 @@ impl Translator {
             body: None,
             marks: vec![("call_start".into(), at)],
             conn: None,
+            reference: None,
         };
         e.hops.push(Hop {
             txn,
@@ -943,52 +974,94 @@ impl Translator {
         waits
     }
 
+    /// Lists a socket. The next traffic-police goes on with it by its key.
+    fn list_socket(&mut self, key: &Key, ts: Ts, headers: Headers, out: &mut Vec<Frame>) {
+        let Some(s) = self.sockets.get_mut(key) else { return };
+        let (txn, target, url) = (s.txn, s.target, s.url.clone());
+        let (stack, stack_truncated) = std::mem::take(&mut s.stack);
+        self.last_call += 1;
+        let req = msg::Req {
+            seq: self.w.next_seq(),
+            ts,
+            txn,
+            call: Some(self.last_call),
+            hop: 0,
+            method: "GET".into(),
+            url,
+            headers,
+            client: self.client(),
+            thread: self.thread(target),
+            stack,
+            stack_truncated,
+            body: None,
+            marks: vec![("call_start".into(), ts)],
+            conn: None,
+            reference: Some(key.clone()),
+        };
+        out.push(self.w.json(DeviceMsg::Req(req)));
+    }
+
     fn socket(&mut self, key: &Key, target: i64, method: &str, p: &Value, out: &mut Vec<Frame>) {
         if method == "Network.webSocketCreated" {
             let stack = stack(&p["initiator"], self.w.capture.stack_depth as usize);
             let (txn, url) = (self.new_txn(), text(&p["url"]).to_string());
-            let wall = self.wall.unwrap_or_default();
+            let wall = self.wall;
             self.sockets.insert(key.clone(), Socket { txn, target, url, stack, wall, listed: false });
             return;
         }
         let Some(t) = p["timestamp"].as_f64() else { return };
+        // it says something now, so its page's clock shows `t` now
+        let by_now = self.clock.sample().wall_ms as f64 / 1000.0 - t;
+        if !self.sockets.contains_key(key) {
+            // one that was opened when nobody listened: its messages come all the same
+            let says = method.starts_with("Network.webSocketFrame") && opcode(p).is_some();
+            if !says || !self.recording {
+                return;
+            }
+            let (txn, url, wall) = (self.new_txn(), NOT_SEEN.to_string(), Some(by_now));
+            let stack = (Vec::new(), false);
+            self.sockets.insert(key.clone(), Socket { txn, target, url, stack, wall, listed: true });
+            let ts = self.at(t, by_now);
+            self.list_socket(key, ts, Headers::new(), out);
+            self.w.body(txn, BodyDir::Request, ts, &[], 0, false, out);
+            // (it has messages, so this is what its server had said)
+            let seq = self.w.next_seq();
+            let (status, protocol) = (101, Some("http/1.1".into()));
+            let (message, headers) = ("Switching Protocols".into(), Headers::new());
+            out.push(self.w.json(DeviceMsg::Resp(msg::Resp {
+                seq,
+                ts,
+                txn,
+                status,
+                message,
+                protocol,
+                headers,
+                conn: None,
+            })));
+        }
         let Some(s) = self.sockets.get_mut(key) else { return };
         let txn = s.txn;
+        s.target = target;
         if method == "Network.webSocketWillSendHandshakeRequest" {
             if !self.recording || s.listed {
                 return;
             }
             s.listed = true;
-            s.wall = p["wallTime"].as_f64().map_or(s.wall, |w| w - t);
-            let (url, (stack, stack_truncated), wall) = (s.url.clone(), std::mem::take(&mut s.stack), s.wall);
-            self.wall = Some(wall);
-            self.last_call += 1;
+            let wall = p["wallTime"].as_f64().map(|w| w - t).or(s.wall).unwrap_or(by_now);
+            (s.wall, self.wall) = (Some(wall), Some(wall));
             let ts = self.at(t, wall);
-            let req = msg::Req {
-                seq: self.w.next_seq(),
-                ts,
-                txn,
-                call: Some(self.last_call),
-                hop: 0,
-                method: "GET".into(),
-                url,
-                headers: pairs(&p["request"]["headers"]),
-                client: self.client(),
-                thread: self.thread(target),
-                stack,
-                stack_truncated,
-                body: None,
-                marks: vec![("call_start".into(), ts)],
-                conn: None,
-            };
-            out.push(self.w.json(DeviceMsg::Req(req)));
+            self.list_socket(key, ts, pairs(&p["request"]["headers"]), out);
             self.w.body(txn, BodyDir::Request, ts, &[], 0, false, out);
             return;
         }
         if !s.listed {
             return;
         }
-        let ts = self.clock.of(((t + s.wall) * 1e9) as i128);
+        let mut wall = *s.wall.get_or_insert(by_now);
+        if self.clock.of(((t + wall) * 1e9) as i128).saturating_add(ASLEEP) < self.clock.now() {
+            (wall, s.wall) = (by_now, Some(by_now));
+        }
+        let ts = self.at(t, wall);
         match method {
             "Network.webSocketHandshakeResponseReceived" => {
                 let r = &p["response"];
@@ -1012,13 +1085,8 @@ impl Translator {
                 })));
             }
             "Network.webSocketFrameSent" | "Network.webSocketFrameReceived" => {
-                let f = &p["response"];
-                let binary = match f["opcode"].as_f64().map(|o| o as i64) {
-                    Some(1) => false,
-                    Some(2) => true,
-                    _ => return,
-                };
-                let data = text(&f["payloadData"]);
+                let Some(binary) = opcode(p).map(|o| o == 2) else { return };
+                let data = text(&p["response"]["payloadData"]);
                 let bytes = if binary { decode64(data) } else { data.as_bytes().to_vec() };
                 let cap = usize::try_from(self.w.capture.body_cap).unwrap_or(usize::MAX);
                 let mut keep = bytes.len().min(cap);
@@ -1054,6 +1122,11 @@ impl Translator {
             _ => {}
         }
     }
+}
+
+/// What kind of message a WebSocket's frame has: a text (1) or bytes (2).
+fn opcode(p: &Value) -> Option<i64> {
+    p["response"]["opcode"].as_f64().map(|o| o as i64).filter(|o| matches!(o, 1 | 2))
 }
 
 fn decode64(s: &str) -> Vec<u8> {

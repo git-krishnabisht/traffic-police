@@ -23,7 +23,7 @@ use traffic_police_core::backend::{BackendCommand, ConnectionStatus};
 use traffic_police_core::event::moved;
 use traffic_police_core::model::{SourceId, SourceInfo};
 use traffic_police_core::normalize::{Control, Normalizer};
-use traffic_police_core::session::{DeviceRecord, StreamSink};
+use traffic_police_core::session::{DeviceRecord, Past, StreamSink};
 use traffic_police_core::store::SourceIds;
 use traffic_police_proto::msg::{self, CaptureConfig, CaptureConfigPatch, HostMsg, RuleSet};
 use traffic_police_proto::{Decoder, PROTOCOL_VERSION};
@@ -73,6 +73,9 @@ pub struct Launch {
 struct Wanted {
     config: CaptureConfig,
     rules: RuleSet,
+    /// What an earlier traffic-police read of the app's process in Flutter mode, for this one to
+    /// go on with beside the capture of the same process.
+    past: Vec<Past>,
 }
 
 impl Wanted {
@@ -217,11 +220,17 @@ pub(crate) struct Place {
     /// as long as it runs.
     process: Arc<tokio::sync::Mutex<Option<Resume>>>,
     time: SessionTime,
+    /// What an earlier traffic-police captured last, for the first capture to go on with.
+    past: Arc<std::sync::Mutex<Vec<Past>>>,
 }
 
 impl Place {
-    pub fn new(time: SessionTime) -> Place {
-        Place { time, ..Place::default() }
+    pub fn new(time: SessionTime, past: Vec<Past>) -> Place {
+        Place { time, past: Arc::new(std::sync::Mutex::new(past)), ..Place::default() }
+    }
+
+    fn take_past(&self) -> Vec<Past> {
+        std::mem::take(&mut *self.past.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -241,11 +250,35 @@ pub(crate) struct Resume {
     by: i64,
     /// Its source has been ended on the timeline (it gets a new segment if it comes back).
     closed: bool,
+    /// An earlier traffic-police captured it, and this one has not yet.
+    earlier: bool,
     /// Its other sides, read for as long as it is captured.
     sides: Sides,
 }
 
 impl Resume {
+    /// The process that an earlier traffic-police captured last: when it still runs, it is resumed
+    /// as after a hiccup, and when it does not, the app's next one is what to look for.
+    /// (What was read in Flutter mode has no capture runtime to resume, and stays in `past`.)
+    fn before(past: &mut Vec<Past>, which: Beside, ctx: Ctx) -> Option<Resume> {
+        let runtime = |p: &Past| p.hello.part_of.is_none() && p.hello.runtime.mode != crate::flutter::MODE;
+        let at = past.iter().position(runtime)?;
+        let p = past.remove(at);
+        Some(Resume {
+            instance: p.hello.instance,
+            source: p.source,
+            pid: p.hello.app.pid,
+            process: p.hello.app.process,
+            agent: p.hello.runtime.mode == "attach",
+            last_seq: p.last_seq,
+            clock: (p.said, Instant::now()),
+            by: p.ts_offset,
+            closed: true,
+            earlier: true,
+            sides: Sides::new(which, ctx, std::mem::take(past)),
+        })
+    }
+
     /// The device's clock now, estimated from the last clock pair.
     fn device_now(&self) -> u64 {
         self.clock.0 + self.clock.1.elapsed().as_nanos() as u64
@@ -292,13 +325,19 @@ pub(crate) async fn run_from(
     status: watch::Sender<ConnectionStatus>,
     log: Option<Arc<dyn StreamSink>>,
 ) {
+    let mut past = place.take_past();
     if target.flutter {
-        return crate::flutter::run_flutter(adb, target, ids, events, commands, status, log, place.time).await;
+        return crate::flutter::run_flutter(adb, target, ids, events, commands, status, log, place.time, past).await;
     }
     let mut attacher = target.attach.clone().map(|kit| Attacher::new(kit, &target));
     let mut resume = place.process.lock().await;
     let out = Out { events, log, time: place.time.clone() };
-    run(&adb, target, ids, out.clone(), commands, &status, &mut attacher, &mut resume).await;
+    if resume.is_none() {
+        let ctx = Ctx { adb: adb.clone(), ids: ids.clone(), out: out.clone(), capture: target.capture.clone() };
+        *resume = Resume::before(&mut past, target.beside, ctx);
+    }
+    let wanted = Wanted { config: target.capture.clone(), rules: target.rules.clone(), past };
+    run(&adb, target, ids, out.clone(), commands, &status, &mut attacher, &mut resume, wanted).await;
     // (it was told to end while it waited to go on with the process)
     if let Some(r) = resume.as_mut() {
         close_source(&out, r, "traffic-police quit").await;
@@ -321,9 +360,9 @@ async fn run(
     status: &watch::Sender<ConnectionStatus>,
     attacher: &mut Option<Attacher>,
     resume: &mut Option<Resume>,
+    mut wanted: Wanted,
 ) {
     let mut devices = adb.watch_devices();
-    let mut wanted = Wanted { config: target.capture.clone(), rules: target.rules.clone() };
     // the app exited, and its next start is waited for
     let mut exited: Option<Exited> = None;
     // library mode's --launch, still to do (attach mode's is the attacher's), and whether it
@@ -349,7 +388,7 @@ async fn run(
                 if let Some(a) = attacher.as_mut() {
                     a.device_went();
                 }
-                let msg = if resume.is_some() {
+                let msg = if resume.as_ref().is_some_and(|r| !r.earlier) {
                     format!("the device was disconnected; reconnect it to continue ({msg})")
                 } else {
                     msg
@@ -866,7 +905,11 @@ async fn stream(
         return End::Shutdown;
     }
     let sides = resume.take().filter(|_| resumed.is_some()).map(|r| r.sides);
-    let mut sides = sides.unwrap_or_else(|| Sides::new(beside, ctx.clone()));
+    let mut sides = sides.unwrap_or_else(|| {
+        let mut past = std::mem::take(&mut wanted.past);
+        past.retain(|p| p.hello.app.pid == socket.pid && out.time.same_boot());
+        Sides::new(beside, ctx.clone(), past)
+    });
     let clock = Timeline::new(&DeviceClock::of(&hello.clock).moved(by));
     let process = Process {
         device: device.clone(),
@@ -889,6 +932,7 @@ async fn stream(
         clock: (hello.clock.ts, Instant::now()),
         by,
         closed: false,
+        earlier: false,
         sides,
     });
     let live = format!("{} · {} (pid {})", device.label(), hello.app.process, hello.app.pid);

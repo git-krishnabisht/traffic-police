@@ -27,6 +27,8 @@ pub struct Target {
     pub flutter: bool,
     /// In attach mode: the agent it would use, or why there is none.
     pub agent: Option<anyhow::Result<Arc<AgentKit>>>,
+    /// Where the sessions of apps are kept.
+    pub sessions: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +120,24 @@ fn config_check(r: &mut Report, settings: &config::Loaded) {
     }
 }
 
+/// The sessions that are kept to go on where the user left off, in `dir`: how many there are, and
+/// how to have none.
+fn sessions_check(r: &mut Report, days: u32, dir: Option<std::path::PathBuf>) {
+    let Some(dir) = dir else { return };
+    if days == 0 {
+        return r.check(Mark::Note, "sessions are not kept when you quit ([storage] keep_sessions = 0)", None);
+    }
+    let (n, bytes) = traffic_police_core::kept::Shelf::new(dir.clone()).size();
+    let size = traffic_police_core::fmt::bytes(bytes);
+    let what = format!(
+        "{n} session{} kept in {} ({size}), {days} day{} after the last use each",
+        plural(n),
+        dir.display(),
+        plural(days as usize)
+    );
+    r.check(Mark::Note, what, None);
+}
+
 /// Runs the checks and returns the report.
 pub async fn run(t: &Target, settings: &config::Loaded, adb: &Adb) -> Report {
     let mut r = Report::default();
@@ -161,6 +181,7 @@ pub async fn run(t: &Target, settings: &config::Loaded, adb: &Adb) -> Report {
         ),
     }
     config_check(&mut r, settings);
+    sessions_check(&mut r, settings.keep_sessions(), t.sessions.clone());
     let start = t.project.clone().map_or_else(std::env::current_dir, Ok);
     match start.as_ref().map(|d| traffic_police_core::project::find(d)) {
         Ok(Ok(Some(p))) if p.warnings.is_empty() => {
@@ -798,6 +819,34 @@ mod tests {
         let out = "Android Debug Bridge version 1.0.41\nVersion 35.0.2-12147458\nInstalled as /opt/adb\n";
         assert_eq!(client_version(out), Some(41));
         assert_eq!(client_version("nothing"), None);
+    }
+
+    #[test]
+    fn it_says_where_sessions_are_kept_and_how_many() {
+        let dir = std::env::temp_dir().join(format!("tp-doctor-sessions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let says = |days: u32| {
+            let mut r = Report::default();
+            sessions_check(&mut r, days, Some(dir.clone()));
+            assert_eq!(r.failures, 0);
+            r.text
+        };
+        let shelf = traffic_police_core::kept::Shelf::new(dir.clone());
+        let at = dir.display().to_string();
+        assert!(
+            says(7).contains(&format!("0 sessions kept in {at} (0 B), 7 days after the last use each")),
+            "{}",
+            says(7)
+        );
+        let kept = shelf.open("com.example.shop", Some("emulator-5554"), Default::default()).unwrap();
+        assert!(
+            says(1).contains(&format!("1 session kept in {at} (")) && says(1).contains("1 day after"),
+            "{}",
+            says(1)
+        );
+        assert!(says(0).contains("sessions are not kept when you quit"), "{}", says(0));
+        drop(kept);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Until 2026-10-14 a config file with problems listed them without a fix, unlike every other

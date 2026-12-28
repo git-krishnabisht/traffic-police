@@ -1158,6 +1158,7 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Drawn {
     app.detail_area = area;
     let doc = build_doc(app);
     let len = doc.len();
+    app.go_to_place(txn, doc.body_dir.is_some_and(|dir| app.body_decoding(txn, dir)));
     app.refresh_search(&doc);
     if len == 0 {
         return nothing;

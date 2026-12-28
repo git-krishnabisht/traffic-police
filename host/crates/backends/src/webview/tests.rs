@@ -31,7 +31,7 @@ impl Page {
     fn new(boot: f64, capture: CaptureConfig) -> Page {
         let boot = (boot * 1e9) as i128;
         let clock = Timeline::new(&DeviceClock { offset: boot, wall: boot });
-        let mut t = Translator::new(clock, capture, true);
+        let mut t = Translator::new(clock, capture, true, None);
         t.version = Some("151.0.7922.199".into());
         Page { t, normalizer: Normalizer::new(SourceId::default()), store: SessionStore::new(), asked: Vec::new() }
     }

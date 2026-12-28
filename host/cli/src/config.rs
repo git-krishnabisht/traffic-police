@@ -66,6 +66,7 @@
 //! [storage]
 //! memory = "256mb"            # body bytes kept in memory, of all attached apps, before spilling to disk
 //! spill_dir = "/var/tmp"      # where spilled bodies and temporary recordings go
+//! keep_sessions = 7           # days that an app's session is kept, to go on where you left off (0-365; 0: it is not)
 //! ```
 
 use std::collections::BTreeMap;
@@ -193,7 +194,12 @@ const LOG_KEEP_MIN: u64 = 1 << 20;
 pub struct Storage {
     pub memory: Option<Spanned<Size>>,
     pub spill_dir: Option<PathBuf>,
+    pub keep_sessions: Option<Spanned<u32>>,
 }
+
+/// `[storage] keep_sessions`: days after an app was last watched; with 0 nothing is kept.
+const KEEP_SESSIONS_MAX: u32 = 365;
+const KEEP_SESSIONS: u32 = 7;
 
 /// `[logdawg] history`: `"all"`, or a number of lines.
 #[derive(Debug, Clone, Deserialize)]
@@ -309,7 +315,7 @@ fn size(s: &Size) -> Result<u64, String> {
 /// `method`, `req-size` (or the column's title).
 fn column(name: &str) -> Option<Column> {
     let want = name.trim().to_ascii_lowercase().replace(['_', ' '], "-");
-    Column::OPTIONAL.into_iter().find(|c| c.title().to_ascii_lowercase().replace(' ', "-") == want)
+    Column::OPTIONAL.into_iter().find(|c| c.name() == want)
 }
 
 impl Loaded {
@@ -354,8 +360,7 @@ impl Loaded {
         if let Some(cols) = &ui.columns {
             for c in cols.get_ref() {
                 if column(c).is_none() {
-                    let names: Vec<String> =
-                        Column::OPTIONAL.iter().map(|c| c.title().to_ascii_lowercase().replace(' ', "-")).collect();
+                    let names: Vec<String> = Column::OPTIONAL.iter().map(|c| c.name()).collect();
                     found.push((cols.span().start, format!("[ui] columns: {c:?} is not one of {}", names.join(", "))));
                 }
             }
@@ -438,6 +443,12 @@ impl Loaded {
             {
                 found.push((v.span().start, format!("{what}: {e}")));
             }
+        }
+        if let Some(d) = &self.config.storage.keep_sessions
+            && *d.get_ref() > KEEP_SESSIONS_MAX
+        {
+            let choices = format!("0 (not kept) to {KEEP_SESSIONS_MAX} (days)");
+            found.push((d.span().start, format!("[storage] keep_sessions {}: use {choices}", d.get_ref())));
         }
         let log = &self.config.logdawg;
         if let Some(b) = &log.buffers {
@@ -769,6 +780,12 @@ impl Loaded {
         }
     }
 
+    /// `[storage] keep_sessions`: how many days a session is kept after its last use.
+    pub fn keep_sessions(&self) -> u32 {
+        let days = self.config.storage.keep_sessions.as_ref().map(|d| *d.get_ref());
+        days.filter(|d| *d <= KEEP_SESSIONS_MAX).unwrap_or(KEEP_SESSIONS)
+    }
+
     /// `[ui] clipboard`, when valid.
     pub fn clipboard(&self) -> Option<ClipboardMode> {
         self.config.ui.clipboard.as_ref().and_then(|c| ClipboardMode::parse(c.get_ref()))
@@ -849,6 +866,18 @@ memory = 1048576
         assert_eq!((app.split_pct, app.clipboard, app.fps), (60, ClipboardMode::Off, 120));
         let p = traffic_police_tui::actions::Action::Pause;
         assert_eq!(app.keymap.key_label(p), "p");
+    }
+
+    #[test]
+    fn sessions_are_kept_for_a_week_unless_it_says_otherwise() {
+        assert_eq!(parse("").keep_sessions(), 7);
+        for days in [0, 30, 365] {
+            let l = parse(&format!("[storage]\nkeep_sessions = {days}\n"));
+            assert_eq!((l.keep_sessions(), l.problems.len()), (days, 0), "{:?}", l.problems);
+        }
+        let l = parse("[storage]\nkeep_sessions = 900\n");
+        assert_eq!(l.problems, ["line 2: [storage] keep_sessions 900: use 0 (not kept) to 365 (days)"]);
+        assert_eq!(l.keep_sessions(), 7);
     }
 
     #[test]

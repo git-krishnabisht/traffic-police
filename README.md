@@ -36,6 +36,8 @@ it, as in Android Studio's Network Inspector.
   forms and images decoded.
 - **Responses you can change.** Slow a request down, make it fail or rewrite what comes back,
   without touching the server.
+- **It goes on where you left off.** Quit when you like: the next time you watch the app, its
+  requests, its log and your place in them are there.
 - **The same capture in scripts.** As text, JSON lines, HAR or session files.
 
 ## Install
@@ -203,6 +205,10 @@ traffic-police sends nothing anywhere: there is no telemetry, and it talks to no
 It also hides nothing from you. Tokens, cookies and personal data appear exactly as the app sent and
 received them, on the screen, in copies and in all it prints and saves, and the log appears as the
 apps wrote it. Treat screenshots and exported files like the app's own logs.
+
+What you captured stays on your computer after you quit, so that you can go on with it: in
+`~/.local/state/traffic-police/sessions`, for your user only, until you have not used it for a week.
+You can [clear it, keep it for longer, or keep nothing](docs/guide/commands.md#when-you-quit).
 
 ## License
 

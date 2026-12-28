@@ -117,6 +117,16 @@ impl Drop for PrivateDir {
     }
 }
 
+/// A new file that only the user may read (what an app sent and received is in it), in the place
+/// of one that is there.
+pub(crate) fn create_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 /// Removes every spill directory of this process, when it ends. Stores that are still alive lose
 /// their spilled bytes, so call this only on the way out: not from a panic that the process
 /// survives (one on a worker thread, which tokio catches).
@@ -146,7 +156,13 @@ pub(crate) fn remove_stale_in(parent: &Path) {
         else {
             continue;
         };
-        let ours = ["bodies.bin", "stream.bin"].iter().any(|f| e.path().join(f).exists());
+        // (a recording's file was `stream.bin` until 2026-12-29)
+        let ours = fs::read_dir(e.path()).is_ok_and(|files| {
+            files.flatten().any(|f| {
+                let name = f.file_name();
+                name == "bodies.bin" || name.to_str().is_some_and(|n| n.starts_with("stream") && n.ends_with(".bin"))
+            })
+        });
         if pid != std::process::id() && !alive(pid) && ours {
             tracing::info!("removing a spill directory left by pid {pid}: {}", e.path().display());
             let _ = fs::remove_dir_all(e.path());

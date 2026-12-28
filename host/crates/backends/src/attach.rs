@@ -268,6 +268,9 @@ fn run_as_problem(package: &str, out: &traffic_police_adb::ShellOutput) -> Probl
         Problem::Fatal(format!("{package} is not debuggable (run-as refused); attach mode needs a debuggable build"))
     } else if text.contains("unknown package") {
         Problem::Fatal(format!("{package} is not installed"))
+    } else if text.contains("couldn't stat") {
+        // (it says so of the app's folder, whose name is not to be read before that)
+        Problem::Passing(format!("unlock the device: its apps' files are locked until then ({})", first_line(&text)))
     } else if text.starts_with("run-as:") {
         // e.g. "run-as: run-as is disabled from the kernel commandline"
         Problem::Fatal(format!("run-as does not work on this device, and attach mode needs it: {}", first_line(&text)))
@@ -277,13 +280,18 @@ fn run_as_problem(package: &str, out: &traffic_police_adb::ShellOutput) -> Probl
 }
 
 /// Attach mode works only in debuggable apps (ARCHITECTURE.md §7), and needs `run-as`: both
-/// are checked before anything is copied.
+/// are checked before anything is copied. What it says of a device that is starting is not final.
+/// (Until 0.5.3 it was: a phone that was started again while its app was attached came back as
+/// failed, when adb saw it before Android was ready.)
 pub async fn check_run_as(adb: &Adb, device: &Device, package: &str) -> Result<(), Problem> {
     let out = adb.shell(device.transport_id, &format!("run-as {} true", quote(package))).await?;
-    if out.exit != 0 {
-        return Err(run_as_problem(package, &out));
+    if out.exit == 0 {
+        return Ok(());
     }
-    Ok(())
+    if adb.shell(device.transport_id, "getprop sys.boot_completed").await?.stdout_text().trim() != "1" {
+        return Err(Problem::Passing(format!("{} is starting…", device.label())));
+    }
+    Err(run_as_problem(package, &out))
 }
 
 /// The device's clock (the expiry stamp is compared with it, not with this computer's).
