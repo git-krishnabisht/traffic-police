@@ -19,8 +19,8 @@ use traffic_police_core::model::{BodyDir, TxnIdx};
 use crate::actions::Action;
 use crate::app::{App, Focus, Target};
 use crate::cells::{cols, draw_line, truncate};
-use crate::messages::{Message, Rows};
-use crate::{detail, wrap};
+use crate::messages::{Message, Row, Rows};
+use crate::{caret, detail, wrap};
 
 /// Which body the box shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,13 +60,16 @@ pub struct Explorer {
     pub cursor: usize,
     /// The cursor stays where it is when a WebSocket has new messages: it was moved off the last
     /// one, or put there with a click.
-    held: bool,
+    pub(crate) held: bool,
+    /// Without wrapping: the first column that shows, for a block cursor on a long line.
+    pub(crate) hscroll: usize,
     /// The line at the top of the box, and (`[ui] wrap`) how many of its rows are above it.
     pub scroll: usize,
     pub scroll_part: usize,
-    /// The box's size last time, for paging and wrapping.
+    /// The box's size last time, for paging and wrapping, and where its text was drawn.
     pub height: usize,
     pub width: usize,
+    pub area: Rect,
 }
 
 impl App {
@@ -85,12 +88,12 @@ impl App {
         self.explorer_body().is_some_and(|(txn, dir)| self.lists_messages(txn, dir))
     }
 
-    fn lists_messages(&self, txn: TxnIdx, dir: BodyDir) -> bool {
+    pub(crate) fn lists_messages(&self, txn: TxnIdx, dir: BodyDir) -> bool {
         dir != BodyDir::Request && self.view_store().txn(txn).upgraded()
     }
 
     /// The box's lines: the body's, or one for each message.
-    fn explorer_len(&mut self, txn: TxnIdx, dir: BodyDir) -> usize {
+    pub(crate) fn explorer_len(&mut self, txn: TxnIdx, dir: BodyDir) -> usize {
         if self.lists_messages(txn, dir) {
             return self.view_store().txn(txn).ws.len();
         }
@@ -114,8 +117,8 @@ impl App {
         let now = self.explorer_body();
         if self.explorer.shown != now {
             let e = &self.explorer;
-            self.explorer =
-                Explorer { shown: now, tab: e.tab, height: e.height, width: e.width, ..Explorer::default() };
+            let (tab, height, width, area) = (e.tab, e.height, e.width, e.area);
+            self.explorer = Explorer { shown: now, tab, height, width, area, ..Explorer::default() };
         }
         now
     }
@@ -168,6 +171,7 @@ impl App {
             Action::Left => return self.set_body_tab(BodyTab::Response),
             Action::Right => return self.set_body_tab(BodyTab::Request),
             Action::Parsed if self.lists_messages(txn, dir) => return self.toggle_pretty(),
+            Action::SelectRange => return self.start_reading(None),
             Action::Up | Action::Down => {
                 let (top, down) = (self.explorer_top(), a == Action::Down);
                 let (top, cursor) = self.with_explorer_lines(txn, dir, |l| l.step(top, cur, down));
@@ -222,11 +226,11 @@ impl App {
         self.set_explorer_top(top);
     }
 
-    fn explorer_top(&self) -> wrap::Top {
+    pub(crate) fn explorer_top(&self) -> wrap::Top {
         wrap::Top { line: self.explorer.scroll, part: self.explorer.scroll_part }
     }
 
-    fn set_explorer_top(&mut self, top: wrap::Top) {
+    pub(crate) fn set_explorer_top(&mut self, top: wrap::Top) {
         self.explorer.scroll = top.line;
         self.explorer.scroll_part = top.part;
     }
@@ -331,6 +335,7 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
     labels.extend(tab_labels);
     app.explorer.height = content.height as usize;
     app.explorer.width = content.width as usize;
+    app.explorer.area = content;
     let messages = app.lists_messages(txn, dir);
     let message = |app: &App| -> Option<String> {
         let tx = app.view_store().txn(txn);
@@ -394,43 +399,52 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
     app.explorer.cursor = cursor;
     // the view within the lines as they are now, with the cursor's line on it
     let top = app.explorer_top();
-    let (top, shown) = app.with_explorer_lines(txn, dir, |l| {
+    let top = app.with_explorer_lines(txn, dir, |l| {
         let top = if follows { l.newest(top, was) } else { l.clamp(top) };
-        let top = if cursor >= top.line && l.row_of(top, cursor) < l.view { top } else { l.show(top, cursor, 0) };
-        (top, l.shown(top))
+        if cursor >= top.line && l.row_of(top, cursor) < l.view { top } else { l.show(top, cursor, 0) }
     });
     app.set_explorer_top(top);
+    // a block cursor in the text, which the view goes with
+    let marked = app.reading_marks(Focus::Preview, None);
+    let (top, cursor) = (app.explorer_top(), app.explorer.cursor);
+    let shown = app.with_explorer_lines(txn, dir, |l| l.shown(top));
     crate::ui::scroll_bar(buf, r, &t, focused, shown);
     let (width, height, wrapping) = (usize::from(content.width), usize::from(content.height), app.prefs.wrap);
+    let hs = if marked.is_some() { app.explorer.hscroll } else { 0 };
     // the rows on screen: each line's rows from the top on, and whether the cursor marks them
-    let mut rows: Vec<(usize, Line<'static>, bool)> = Vec::new();
+    let mut rows: Vec<(wrap::Top, Row, bool)> = Vec::new();
     let (mut i, mut skip) = (top.line, top.part);
     while rows.len() < height && i < len {
         let left = height - rows.len();
-        if messages {
+        let Rows { rows: parts, own } = if messages {
             let Some(m) = Message::new(app, txn, i) else { break };
-            let Rows { rows: parts, own } = m.rows(&t, width, wrapping, 0, skip, left);
-            rows.extend(parts.into_iter().enumerate().map(|(k, (l, _))| (i, l, k < own)));
+            m.rows(&t, width, wrapping, hs, skip, left)
         } else {
             let Some(view) = app.body_view(txn, dir) else { return };
-            if wrapping {
-                rows.extend(view.wrapped(i, true, &t, width, skip, left).into_iter().map(|(l, _)| (i, l, true)));
-            } else {
-                rows.push((i, view.window(i, true, &t, 0, width).0, true));
-            }
-        }
+            let parts = match wrapping {
+                true => view.wrapped(i, true, &t, width, skip, left),
+                false => vec![view.window(i, true, &t, hs, width)],
+            };
+            Rows { own: parts.len(), rows: parts.into_iter().map(Row::from).collect() }
+        };
+        let at = |k: usize| wrap::Top { line: i, part: skip + k };
+        rows.extend(parts.into_iter().enumerate().map(|(k, row)| (at(k), row, k < own)));
         (i, skip) = (i + 1, 0);
     }
-    for (row, (i, l, own)) in rows.iter().enumerate() {
-        let (i, y) = (*i, content.y + row as u16);
-        let selected = focused && i == cursor && *own;
+    for (y, (at, Row { drawn, part, line, .. }, own)) in (content.y..).zip(&rows) {
+        let selected = focused && at.line == cursor && *own && marked.is_none();
         let base = if selected { t.selected() } else { Style::default() };
         if selected {
             crate::ui::row_ground(buf, content, y, t.selected());
         }
-        draw_line(buf, content.x, y, content.width, l, base);
-        app.hits.add(crate::ui::whole_row(content, y), Target::ExplorerLine(i));
+        draw_line(buf, content.x, y, content.width, drawn, base);
+        if let Some((marks, _)) = &marked {
+            let row = caret::Drawn { row: *at, line: *line, part: *part, drawn };
+            marks.paint(buf, (content.x, y), content.width, &row, &t);
+        }
+        app.hits.add(crate::ui::whole_row(content, y), Target::ExplorerLine(at.line));
     }
+    info.extend(marked.and_then(|(_, selected)| selected));
     if len > content.height as usize {
         info.push(format!("{}/{len}", cursor + 1));
     }

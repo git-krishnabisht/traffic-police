@@ -41,4 +41,4 @@ expression: "frame(12.0, MEDIUM, \"2jl<Enter>\")"
 │                                                                           │ │ TLS               TLSv1.3 · TLS_AES_128_GCM_SHA256         │
 │                                                                           │ │ Certificate       CN=*.example.com ·                       │
 ╰───────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────────╯
- ←→ tabs   ↑↓ move   / search   y copy   Esc close   ? help                                                      ⚠ studio inspector present
+ ←→ tabs   ↑↓ move   / search   y copy   v select text   Esc close   ? help                                      ⚠ studio inspector present

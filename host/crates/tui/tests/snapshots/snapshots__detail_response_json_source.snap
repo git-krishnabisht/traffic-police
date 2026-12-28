@@ -41,4 +41,4 @@ expression: "detail(12.0, MEDIUM, init(), \"lp\")"
 │ status?orderId=…     146 B  json      200          329 ms               ▏ │ │ Body  JSON, 290 B  source · p parsed                       ┃
 │ recommendations…                      ···          1.90 s               🮋 │ │ {"ok":true,"sessionId":"session_                           │
 ╰───────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────────╯
- ←→ tabs   ↑↓ move   Enter fold/decode   / search   y copy   w save   p parsed/source   | jq   Esc close   ? help               source view
+ ←→ tabs   ↑↓ move   Enter fold/decode   / search   y copy   w save   p parsed/source   | jq   v select text   ? help           source view

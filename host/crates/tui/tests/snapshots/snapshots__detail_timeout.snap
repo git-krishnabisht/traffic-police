@@ -41,4 +41,4 @@ expression: "detail(40.0, MEDIUM, path_ends(\"/recommendations\"), \"\")"
 │ status?orderId=…     146 B  json      200          329 ms   ▏             │ │                   header Authorization · Enter decodes     │
 │ recommendations…                      failed       10.0 s   ████▍         │ │ Initiating thread DefaultDispatcher-worker-4  id 61 ·      │
 ╰───────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────────╯
- ←→ tabs   ↑↓ move   / search   y copy   Esc close   ? help                                                      ⚠ studio inspector present
+ ←→ tabs   ↑↓ move   / search   y copy   v select text   Esc close   ? help                                      ⚠ studio inspector present

@@ -410,6 +410,25 @@ impl Lines<'_> {
         if h > view { at_bottom.max(Top { line, part: 0 }) } else { at_bottom }
     }
 
+    /// The top that shows this row of a line, moving as little as it can: for a cursor that goes
+    /// through a line, row by row.
+    pub fn reveal(&mut self, top: Top, row: Top) -> Top {
+        let top = self.clamp(top);
+        if row < top {
+            return row;
+        }
+        if self.rows_between(top, row) <= self.view.max(1) {
+            return top;
+        }
+        self.up(row, self.view.max(1) - 1).0
+    }
+
+    /// How many rows are between the box's first one and this row (more than the box has, when it
+    /// is below it).
+    pub fn rows_above(&mut self, top: Top, row: Top) -> usize {
+        if row <= top { 0 } else { self.rows_between(top, row) - 1 }
+    }
+
     /// The top of a view that goes on to the last line as lines come, when its cursor was on line
     /// `cursor`: all of the last line at the box's end, or its start when it is taller than the box.
     /// Whoever reads on in such a line stays where they are in it.
@@ -529,6 +548,21 @@ mod tests {
         assert_eq!(with(&[1, 1, 20, 1], 6, |l| l.newest(at(2, 5), 2)), at(2, 15));
         assert_eq!(with(&[1, 1], 6, |l| l.newest(at(0, 0), 0)), at(0, 0));
         assert_eq!(with(&[], 6, |l| l.newest(at(3, 1), 3)), at(0, 0));
+    }
+
+    #[test]
+    fn a_row_is_revealed_with_as_little_moving_as_it_takes() {
+        let heights = [1, 1, 8, 1, 1, 1];
+        // on the box already
+        assert_eq!(with(&heights, 5, |l| l.reveal(at(0, 0), at(2, 2))), at(0, 0));
+        // below it: on its last row; above it: on its first
+        assert_eq!(with(&heights, 5, |l| l.reveal(at(0, 0), at(2, 3))), at(1, 0));
+        assert_eq!(with(&heights, 5, |l| l.reveal(at(0, 0), at(3, 0))), at(2, 4));
+        assert_eq!(with(&heights, 5, |l| l.reveal(at(2, 6), at(2, 1))), at(2, 1));
+        assert_eq!(with(&heights, 5, |l| l.reveal(at(2, 6), at(0, 0))), at(0, 0));
+        assert_eq!(with(&heights, 5, |l| l.rows_above(at(1, 0), at(2, 3))), 4);
+        assert_eq!(with(&heights, 5, |l| l.rows_above(at(2, 3), at(1, 0))), 0);
+        assert!(with(&heights, 5, |l| l.rows_above(at(0, 0), at(5, 0))) >= 5);
     }
 
     #[test]

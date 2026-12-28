@@ -41,4 +41,4 @@ expression: "detail(12.0, MEDIUM, init(), \"lll<Down><Down><Down><Enter>\")"
 │ status?orderId=…     146 B  json      200          329 ms               ▏ │ │     at retrofit2.HttpServiceMethod$SuspendForBody.adapt    │
 │ recommendations…                      ···          1.90 s               🮋 │ │       (HttpServiceMethod.java:243)                         │
 ╰───────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────────╯
- ←→ tabs   ↑↓ move   Enter expand/source   / search   y copy   Esc close   ? help                                ⚠ studio inspector present
+ ←→ tabs   ↑↓ move   Enter expand/source   / search   y copy   v select text   Esc close   ? help                ⚠ studio inspector present

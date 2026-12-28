@@ -199,7 +199,14 @@ pub const ACTIONS: &[Info] = &[
     info!(ZoomIn, "zoom-in", Live, "zoom in", "Zoom in (shorter time window)", ["+", "="]),
     info!(ZoomOut, "zoom-out", Live, "zoom out", "Zoom out (longer time window)", ["-"]),
     info!(ZoomReset, "zoom-reset", Live, "reset zoom", "Reset the zoom", ["0"]),
-    info!(SelectRange, "select-range", Live, "range", "Select a time range (again to apply)", ["v"]),
+    info!(
+        SelectRange,
+        "select-range",
+        Live,
+        "range",
+        "Select a time range (again to apply); in an open request, a cursor to select text with",
+        ["v"]
+    ),
     info!(GraphSource, "graph-source", Graph, "source", "Graph: whole-app traffic or captured requests", ["T"]),
     info!(TimeLabels, "time-labels", Graph, "clock", "Time axis: since start or wall clock", ["t"]),
     info!(GraphStyle, "graph-style", Graph, "style", "Graph style: smooth, curves, heavy, lines, braille", []),

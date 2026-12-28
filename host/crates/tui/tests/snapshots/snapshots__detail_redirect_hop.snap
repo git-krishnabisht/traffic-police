@@ -41,4 +41,4 @@ expression: "detail(12.0, MEDIUM, |t| t.hop > 0, \"\")"
 │ status?orderId=…     146 B  json      200          329 ms               ▏ │ │                   call site                                │
 │ recommendations…                      ···          1.90 s               🮋 │ │ Client            OkHttp 4.12.0                            │
 ╰───────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────────╯
- ←→ tabs   ↑↓ move   / search   y copy   Esc close   ? help                                                      ⚠ studio inspector present
+ ←→ tabs   ↑↓ move   / search   y copy   v select text   Esc close   ? help                                      ⚠ studio inspector present

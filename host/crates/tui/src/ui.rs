@@ -22,6 +22,7 @@ use traffic_police_proto::msg::{Rule, RulesAck};
 
 use crate::actions::Action;
 use crate::app::{App, Bar, Focus, Overlay, Tab, Target, View};
+use crate::caret::Caret;
 use crate::cells::{cols, draw_line, pad, right, truncate, truncate_middle, truncate_start};
 use crate::graph::{self, GraphLayout, GraphStyle, Grow};
 use crate::input;
@@ -1732,16 +1733,6 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
         (Overlay::Palette, ..) => {
             vec![(&[A::Up, A::Down], "move"), (&[A::Activate], "run"), (&[A::Back], "close")]
         }
-        (Overlay::Decoded, ..) => {
-            let other = app.decoded.as_ref().and_then(|d| d.other.as_ref());
-            let hints: [(bool, &'static [Action], &'static str); 4] = [
-                (true, &[A::Up, A::Down], "scroll"),
-                (other.is_some(), &[A::Parsed], if other.is_some_and(|o| o.pretty) { "pretty" } else { "as sent" }),
-                (true, &[A::Copy], "copy"),
-                (true, &[A::Back], "close"),
-            ];
-            hints.into_iter().filter(|(shows, ..)| *shows).map(|(_, keys, does)| (keys, does)).collect()
-        }
         (Overlay::Diff, ..) => vec![
             (&[A::Up, A::Down], "scroll"),
             (&[A::FindNext, A::FindPrev], "next/previous change"),
@@ -1751,7 +1742,7 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
         ],
         (Overlay::Help, ..) if app.help.scrolls() => vec![(&[A::Up, A::Down], "scroll"), (&[A::Back], "close")],
         (Overlay::Help, ..) => vec![(&[A::Back], "close")],
-        // a question shows its keys, a line typed here its own
+        // a question shows its keys, a line typed here its own, and the cursor in a value its
         (o, ..) if o != Overlay::None => vec![],
         (_, Focus::Graph, _) => vec![
             (&[A::Left, A::Right], "move"),
@@ -1767,6 +1758,7 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
             (&[A::Bottom], "follow"),
             (&[A::Activate], "open"),
             (&[A::Parsed], pretty),
+            (&[A::SelectRange], "select text"),
             (&[A::HalfPageDown], "half page"),
             (&[A::Find], "search"),
             (&[A::Copy], "copy"),
@@ -1780,6 +1772,7 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
             (&[A::Left, A::Right], "the bodies"),
             (&[A::HalfPageDown], "half page"),
             (&[A::Activate], "fold/decode"),
+            (&[A::SelectRange], "select text"),
             (&[A::FoldAll, A::UnfoldAll], "fold/unfold all"),
             (&[A::Copy], "copy"),
             (&[A::FocusNext], "tabs"),
@@ -1791,12 +1784,13 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
             let messages = app.detail_lists_messages();
             let body = matches!(app.detail.tab, Tab::Request | Tab::Response) && !messages;
             let searching = !app.search.query.is_empty();
-            let hints: [(bool, &'static [Action], &'static str); 15] = [
+            let hints: [(bool, &'static [Action], &'static str); 17] = [
                 (true, &[A::Left, A::Right], "tabs"),
                 (true, &[A::Up, A::Down], "move"),
                 (messages, &[A::Bottom], "follow"),
                 (messages, &[A::Activate], "open"),
                 (messages, &[A::Parsed], pretty),
+                (messages, &[A::SelectRange], "select text"),
                 (body, &[A::Activate], "fold/decode"),
                 (app.detail.tab == Tab::CallStack, &[A::Activate], "expand/source"),
                 (true, &[A::Find], "search"),
@@ -1805,6 +1799,7 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
                 (body, &[A::Save], "save"),
                 (body, &[A::Parsed], "parsed/source"),
                 (body, &[A::Jq], "jq"),
+                (!messages, &[A::SelectRange], "select text"),
                 (true, &[A::Back], "close"),
                 (true, &[A::Help], "help"),
             ];
@@ -1864,6 +1859,57 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
     }
 }
 
+/// The block cursor that has the keys: an opened value's, or the one in a box of the open request.
+fn text_cursor(app: &App) -> Option<&Caret> {
+    match app.overlay {
+        Overlay::Decoded => app.decoded.as_ref().map(|d| &d.caret),
+        Overlay::None => app.reading(),
+        _ => None,
+    }
+}
+
+/// What the keys do in a text: those of the keymap as it has them, and Neovim's.
+fn text_hints(app: &App, caret: &Caret) -> Vec<(String, &'static str)> {
+    let key = |a: Action| app.keymap.key_label(a);
+    let (back, copy) = (key(Action::Back), key(Action::Copy));
+    if let Some((typed, next)) = caret.waits() {
+        let mut items = vec![(typed, "then")];
+        items.extend(next.into_iter().map(|(keys, what)| (keys.to_string(), what)));
+        items.push((back, "cancel"));
+        return items;
+    }
+    if caret.selection.is_some() {
+        return vec![
+            ("hjkl".into(), "move"),
+            (copy, "copy"),
+            ("o".into(), "other end"),
+            ("iw i\" i{".into(), "a word, in quotes, in brackets"),
+            ("v V Ctrl+V".into(), "characters, lines, block"),
+            (back, "end it"),
+        ];
+    }
+    let popup = app.overlay == Overlay::Decoded;
+    let lists = match app.focus {
+        Focus::Preview => app.explorer_lists_messages(),
+        _ => app.detail_lists_messages(),
+    };
+    let form = match app.decoded.as_ref().filter(|_| popup).map(|d| d.other.as_ref()) {
+        Some(other) => other.map(|o| if o.pretty { "pretty" } else { "as sent" }),
+        None => lists.then_some(if app.detail.pretty { "one row each" } else { "pretty" }),
+    };
+    let mut items = vec![
+        ("hjkl".into(), "move"),
+        ("v".into(), "select"),
+        ("V".into(), "select lines"),
+        (copy.repeat(2), "copy the line"),
+        ("Y".into(), "copy all"),
+    ];
+    items.extend(form.map(|does| (key(Action::Parsed), does)));
+    items.extend((!popup).then(|| (key(Action::Activate), if lists { "open" } else { "fold/decode" })));
+    items.push((back, if popup { "close" } else { "end" }));
+    items
+}
+
 fn draw_footer(app: &App, r: Rect, buf: &mut Buffer) {
     let t = &app.theme;
     // right: a message, else notes, and the frame rate when asked for
@@ -1899,6 +1945,7 @@ fn draw_footer(app: &App, r: Rect, buf: &mut Buffer) {
     // left: the key hints; none with `[ui] hints = false` (messages still show)
     // a field of the rule form being typed in ends as the lines typed here do
     let typing = app.form_has_keys() && app.form.as_ref().is_some_and(|f| f.editing.is_some());
+    let caret = text_cursor(app).filter(|c| app.prefs.hints || c.waits().is_some());
     let items = match (app.begun, app.prefs.hints, typing && app.overlay == Overlay::None) {
         // the first of two keys: what the next one can be (without `hints` too: it is waited for)
         (Some(first), ..) => {
@@ -1907,6 +1954,7 @@ fn draw_footer(app: &App, r: Rect, buf: &mut Buffer) {
             items.push((app.keymap.key_label(Action::Back), "cancel"));
             items
         }
+        _ if caret.is_some() => caret.map(|c| text_hints(app, c)).unwrap_or_default(),
         (None, false, _) => Vec::new(),
         (None, true, true) => {
             [("Enter", "keep"), ("Tab", "next line"), ("Esc", "cancel")].map(|(k, l)| (k.into(), l)).into()

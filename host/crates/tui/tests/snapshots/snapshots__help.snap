@@ -12,26 +12,26 @@ expression: "frame(12.0, MEDIUM, \"?\")"
 │                                                                                           🮂▀🮄🮆██████🮆🮅🮅🮅🮆████🮆🮅🮅🮆███🮆🮅🮄🮆██████████████🮆🮄 │
 │ 4.0 KB/s                                                                                  ┊    ▔▔▔▔      ▔🮃🮃▔    ▔🮂▔    ▀████🮆🮂  🮂🮃▀▀🮂   │
 │                                                                                           ┊                              ▀██🮄            │
-│ 8.0 KB/s                                                                                  ┊                               ▔▔             │
-│          ╭─ Keys ─────────────────────────────────────────────────────────────────────────────────────────────────────────────╮          │
-╰──────────│ Move     ↑/k up · ↓/j down · ←/h left · →/l right · g/Home top · G/End/Ctrl+g bottom · PgUp page up                │──────────╯
-╭─ Requests│          PgDn page down · Ctrl+u/Ctrl+p ½ page up · Ctrl+d ½ page down · Enter open/decode · Esc back              │──────────╮
-│ Name     │          Tab next panel · Shift+Tab previous panel                                                                 │          │
-│ events   │ Views    1 connections · 2 threads · 3 rules · 4 logdawg · R requests in the log                                   │          │
-│ user_1024│ List     c collapse · s sort · S reverse · C columns · / filter · m pin · r new rule · d diff                      │          │
-│ notificat│ Detail   n next match · N previous match · p parsed/source · o original · b req/resp body · B body box · | jq      │          ┃
-│ products?│          < scroll left · > scroll right · [ fold all · ] unfold all                                                │          ┃
-│ config   │ Rules    K move up · J move down · a add · Del/Backspace remove · Ctrl+s save · E $EDITOR                          │          ┃
-│ ↪ config.│ Live     Space pause · F freeze · L live · +/= zoom in · - zoom out · 0 reset zoom · v range                       │          ┃
-│ items    │ Graph    T source · t clock                                                                                        │██▋       ┃
-│ metrics  │ Session  y copy · w save body · e export · : commands · ? help · x clear · Ctrl+t l attached apps · A another app  │▎         ┃
-│ notificat│          :q quit                                                                                                   │🮋█▍       ┃
-│ events   │ Mouse    click a row, a tab, a column's title · double-click opens                                                 │🮉▉        ┃
-│ promo-ban│          wheel scrolls (zooms on the graph; Shift+wheel moves in time)                                             │ ▍        ┃
-│ reviews  │          drag the graph to select a range, the border between boxes to resize                                      │  🮇▌      ┃
-│ notificat╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯  ▕██▎    ┃
-│ checkout                                                 99 B  json      200          2.33 s                                     ▕███▏   ┃
-│ cancel                                                  305 B  html      500          222 ms                                       ▎     ┃
+│ 8.0 KB/s ╭─ Keys ─────────────────────────────────────────────────────────────────────────────────────────────────────────────╮          │
+│          │ Move     ↑/k up · ↓/j down · ←/h left · →/l right · g/Home top · G/End/Ctrl+g bottom · PgUp page up                │          │
+╰──────────│          PgDn page down · Ctrl+u/Ctrl+p ½ page up · Ctrl+d ½ page down · Enter open/decode · Esc back              │──────────╯
+╭─ Requests│          Tab next panel · Shift+Tab previous panel                                                                 │──────────╮
+│ Name     │ Views    1 connections · 2 threads · 3 rules · 4 logdawg · R requests in the log                                   │          │
+│ events   │ List     c collapse · s sort · S reverse · C columns · / filter · m pin · r new rule · d diff                      │          │
+│ user_1024│ Detail   n next match · N previous match · p parsed/source · o original · b req/resp body · B body box · | jq      │          │
+│ notificat│          < scroll left · > scroll right · [ fold all · ] unfold all                                                │          ┃
+│ products?│ Rules    K move up · J move down · a add · Del/Backspace remove · Ctrl+s save · E $EDITOR                          │          ┃
+│ config   │ Live     Space pause · F freeze · L live · +/= zoom in · - zoom out · 0 reset zoom · v range                       │          ┃
+│ ↪ config.│ Graph    T source · t clock                                                                                        │          ┃
+│ items    │ Session  y copy · w save body · e export · : commands · ? help · x clear · Ctrl+t l attached apps · A another app  │██▋       ┃
+│ metrics  │          :q quit                                                                                                   │▎         ┃
+│ notificat│ Text     v a cursor in the open request's text (an opened message has one)                                         │🮋█▍       ┃
+│ events   │          v V Ctrl+V select characters, lines, a block · w b e 0 ^ $ f t % iw i" i{ as in Neovim · o the other end  │🮉▉        ┃
+│ promo-ban│          y copies it, or what the next keys go over · Y all of it                                                  │ ▍        ┃
+│ reviews  │ Mouse    click a row, a tab, a column's title · double-click opens                                                 │  🮇▌      ┃
+│ notificat│          wheel scrolls (zooms on the graph; Shift+wheel moves in time)                                             │  ▕██▎    ┃
+│ checkout │          drag the graph or a text to select, the border between boxes to resize                                    │  ▕███▏   ┃
+│ cancel   ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯    ▎     ┃
 │ lookup?fields=country,region,currency                   120 B  json      200          291 ms                                        ▍    ┃
 │ notifications                                           306 B  json      200          1.42 s                                        🮈█▌  ┃
 │ events                                                   17 B  json      200          958 ms                                        🮇█   ┃

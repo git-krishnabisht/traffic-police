@@ -1,6 +1,7 @@
 //! Colors by meaning, with dark and light palettes, color-depth fallback and NO_COLOR
 //! (ARCHITECTURE.md §5.13).
 
+use ratatui::buffer::Cell;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::BorderType;
 use traffic_police_core::decode::Tok;
@@ -433,6 +434,22 @@ impl Theme {
             (false, false) => Style::default().bg(self.faded(self.rgb.sel_bg, 0.45)),
         }
     }
+    /// Marks a cell of a text: it is selected, or a block cursor is on it. (Without colors the
+    /// cursor turns around what the cell has, so that it stands out of a selection too.)
+    pub fn mark_text(&self, cell: &mut Cell, cursor: bool) {
+        match (cursor, self.mono()) {
+            (true, true) => cell.modifier.toggle(Modifier::REVERSED),
+            (true, false) => (cell.fg, cell.bg) = (self.c(self.ground()), self.c(self.rgb.fg)),
+            (false, true) => cell.modifier.insert(Modifier::REVERSED),
+            (false, false) => cell.bg = self.c(self.rgb.sel_bg),
+        }
+    }
+
+    /// Text on a color as bright as text is.
+    fn ground(&self) -> (u8, u8, u8) {
+        if self.palette == Palette::Light { (255, 255, 255) } else { (24, 26, 30) }
+    }
+
     pub fn graph_selection_bg(&self) -> Option<Color> {
         (!self.mono()).then(|| self.c(self.rgb.graph_sel))
     }
@@ -485,8 +502,7 @@ impl Theme {
             let text = if level >= Level::Error { Modifier::BOLD } else { Modifier::empty() };
             return (Style::default().add_modifier(badge), Style::default().add_modifier(text));
         }
-        let ground = if self.palette == Palette::Light { (255, 255, 255) } else { (24, 26, 30) };
-        let badge = Style::default().bg(self.c(self.rgb.log[i])).fg(self.c(ground)).add_modifier(Modifier::BOLD);
+        let badge = Style::default().bg(self.c(self.rgb.log[i])).fg(self.c(self.ground())).add_modifier(Modifier::BOLD);
         let text = match level {
             Level::Verbose => self.faint(),
             Level::Debug | Level::Info => self.text(),

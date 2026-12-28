@@ -41,4 +41,4 @@ expression: "detail(12.0, MEDIUM, path_ends(\"fonts.json\"), \"\")"
 │ recommendations…                      ···          1.90 s               🮋 │ │                   (reused)                                 │
 │ fonts.json                            canceled     380 ms               ▕ │ │ TLS               TLSv1.3 · TLS_AES_128_GCM_SHA256         │
 ╰───────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────────╯
- ←→ tabs   ↑↓ move   / search   y copy   Esc close   ? help                                                      ⚠ studio inspector present
+ ←→ tabs   ↑↓ move   / search   y copy   v select text   Esc close   ? help                                      ⚠ studio inspector present

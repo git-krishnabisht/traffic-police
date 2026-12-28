@@ -4,9 +4,9 @@ The keys that work where you are stand at the bottom of the screen, `?` lists al
 runs any command by its name. [Every key can be changed](#change-the-keys).
 
 **On this page:** [Move](#move) · [Views](#views) · [The list](#the-list) · [The graph](#the-graph)
-· [An open request](#an-open-request) · [Bodies](#bodies) · [Copy, save and export](#copy-save-and-export)
-· [Compare](#compare) · [Rules](#rules) · [The rule form](#the-rule-form) · [Session](#session)
-· [The mouse](#the-mouse)
+· [An open request](#an-open-request) · [Bodies](#bodies) · [Select text](#select-text)
+· [Copy, save and export](#copy-save-and-export) · [Compare](#compare) · [Rules](#rules)
+· [The rule form](#the-rule-form) · [Session](#session) · [The mouse](#the-mouse)
 
 ## Move
 
@@ -53,7 +53,7 @@ peak.
 | `F` | freezes the view; the capture continues |
 | `L` | back to live |
 | `+` `-` `0` | zoom in, zoom out, reset the zoom |
-| `v` | selects a time range (`v` or `Enter` again to apply) |
+| `v` | selects a time range (`v` or `Enter` again to apply). In an open request it [selects text](#select-text) |
 | `←` `→` | move in time, when the graph has the focus |
 | `T` | the whole app's traffic, or the captured requests |
 | `t` | time since the start, or the wall clock |
@@ -95,7 +95,8 @@ while the cursor is on the newest.
 | `G` | goes to the newest message, and follows new ones again |
 | `g` | goes to the headers (in the body box, to the first message) |
 | `p` | shows JSON in pretty format, also behind a prefix like Socket.IO's `42/chat,`; again: one row each |
-| `Enter` | opens the message, in pretty format; there `p` shows it as it was sent, and `y` copies it |
+| `Enter` | opens the message, in pretty format; there `p` shows it as it was sent, and `Y` copies all of it |
+| `v` | puts a block cursor on the message, to [select a part of it](#select-text) |
 
 The filter `type:ws` lists the sockets only.
 
@@ -107,6 +108,27 @@ The filter `type:ws` lists the sockets only.
 | `[` `]` | fold all, unfold all |
 | <code>&#124;</code> | a jq filter; an empty one clears it |
 | `<` `>` | scroll sideways, with `[ui] wrap = false`, which cuts long lines. By default they wrap, in every box |
+
+## Select text
+
+A block cursor goes through a text as Neovim's does, selects a part of it, and copies that. An opened
+message, a decoded value and an opened line of the log have it from the start. In the tabs of a request
+and in the body box, where `h` and `l` switch tabs, `v` puts it on the row you are on, and `Esc` takes
+it away again. While it is there, new messages do not move the text.
+
+| Key | What it does |
+|---|---|
+| `h` `j` `k` `l`, `w` `b` `e` (`W` `B` `E`), `0` `^` `$`, `g` `G`, `%`, `f` `t` `F` `T` with `;` `,`, `H` `M` `L` | move, also with a count (`3w`) |
+| `v` `V` `Ctrl+V` | select characters, whole lines, or a block; in a tab `V` and `Ctrl+V` start at once |
+| `iw`, `i"`, `i{`, `i[` … (`a` for what is around it too) | select a word, what is in quotes, or in brackets |
+| `o` | goes to the other end of the selection |
+| `y` | copies the selection; without one, what the next keys go over: `yy` the line, `yw`, `y$`, `yi"`, `yi{` |
+| `Y` | copies all: the message, the body, the value |
+| `Enter` | copies the selection; without one it does what it does without the cursor |
+| `Esc` | ends the selection, then the cursor (or closes the message) |
+
+What is copied is the text itself, not how it is drawn: a line that wraps is one line, a folded object
+comes with what is in it, and a line that the list cuts comes whole.
 
 ## Copy, save and export
 
@@ -176,7 +198,9 @@ The form's last line lists the captured requests that the rule's match selects.
   it. The box you click gets the focus. In a menu, a click chooses; a click beside it closes it.
 - **The wheel** scrolls. On the graph it zooms, around what it points at once you have gone back in
   time, and `Shift`+wheel moves in time.
-- **Drag** on the graph to select a range, and the border between two boxes to resize them.
+- **Drag** over the text of an open request to select it (`y` copies it), on the graph to select a range,
+  and the border between two boxes to resize them. With the cursor in a text, a double-click selects the
+  word.
 
 A click or a turn of the wheel up stops a list from following new rows, and one more turn down at
 its end follows them again.

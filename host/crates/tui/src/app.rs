@@ -416,7 +416,13 @@ impl HitMap {
 #[derive(Debug, Clone, Copy)]
 enum Drag {
     Divider,
-    Graph { anchor: Ts },
+    Graph {
+        anchor: Ts,
+    },
+    /// Over the text of a box, from where the mouse was pressed: that is selected.
+    Text {
+        from: (u16, u16),
+    },
 }
 
 /// Outcome of a jq filter: `Ok((outputs, truncated))` or an error message.
@@ -576,8 +582,11 @@ pub struct App {
     pub detail: DetailState,
     pub(crate) formatted: crate::messages::Formatted,
     pub detail_height: usize,
-    /// The detail tabs' width when last drawn, for wrapping.
+    /// The detail tabs' width when last drawn, for wrapping, and where their text was.
     pub detail_width: usize,
+    pub detail_area: Rect,
+    /// A block cursor in the text of a tab or of the body box (`v`).
+    pub(crate) reading: Option<crate::reading::Reading>,
     pub explorer: crate::explorer::Explorer,
     pub graph: GraphState,
     pub graph_source: GraphSource,
@@ -718,6 +727,8 @@ impl App {
             formatted: crate::messages::Formatted::default(),
             detail_height: 10,
             detail_width: 0,
+            detail_area: Rect::default(),
+            reading: None,
             explorer: crate::explorer::Explorer::default(),
             graph: GraphState { span: DEFAULT_SPAN, ..Default::default() },
             graph_source: GraphSource::AppTotal,
@@ -1101,6 +1112,11 @@ impl App {
             self.follow_open = false;
             self.focus = Focus::Detail;
         }
+    }
+
+    /// The open request stays the one it is when new ones come.
+    pub(crate) fn hold_open(&mut self) {
+        self.follow_open = false;
     }
 
     pub(crate) fn close_detail(&mut self) {
@@ -1634,6 +1650,10 @@ impl App {
             Overlay::None => {}
         }
 
+        // a cursor in the text of an open request
+        if self.reading_key(&k) {
+            return;
+        }
         // a text being typed in the rule form takes every key
         let typing = self.form_has_keys() && self.form.as_ref().is_some_and(|f| f.editing.is_some());
         if !typing && self.begin(&k) {
@@ -2069,6 +2089,7 @@ impl App {
         if !self.prefs.wrap && (start < hs || end > hs + self.detail_width.max(20)) {
             self.detail.hscroll = start.saturating_sub(10).min(u16::MAX as usize) as u16;
         }
+        self.reading_to(m.row, m.start);
     }
 
     fn step_search(&mut self, dir: i32) {
@@ -2432,6 +2453,7 @@ impl App {
                 return self.set_tab(Tab::ALL[(self.detail.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()]);
             }
             Action::Right => return self.set_tab(Tab::ALL[(self.detail.tab.index() + 1) % Tab::ALL.len()]),
+            Action::SelectRange => return self.start_reading(None),
             Action::Parsed if self.detail_lists_messages() => return self.toggle_pretty(),
             Action::Parsed => {
                 self.detail.parsed = !self.detail.parsed;
@@ -2765,9 +2787,15 @@ impl App {
             }
             Some(Target::Graph) => self.zoom(if down { -1 } else { 1 }, self.graph_time_at(m.column)),
             Some(Target::ExplorerLine(_) | Target::ExplorerTab(_) | Target::Pane(Focus::Preview)) => {
-                self.explorer_scroll(by)
+                if !self.reading_wheel(Focus::Preview, by) {
+                    self.explorer_scroll(by)
+                }
             }
-            Some(Target::DetailLine(_) | Target::DetailTab(_) | Target::Pane(Focus::Detail)) => self.detail_scroll(by),
+            Some(Target::DetailLine(_) | Target::DetailTab(_) | Target::Pane(Focus::Detail)) => {
+                if !self.reading_wheel(Focus::Detail, by) {
+                    self.detail_scroll(by)
+                }
+            }
             None | Some(Target::Divider | Target::Pane(Focus::Graph) | Target::Choice(_) | Target::Dialog) => {}
             Some(_) => match self.view {
                 View::Connections => self.list_wheel(by),
@@ -2806,6 +2834,13 @@ impl App {
         }
     }
 
+    /// A click, and whether it is the second one there.
+    fn double_click(&mut self, x: u16, y: u16) -> bool {
+        let double = self.last_click.is_some_and(|(at, lx, ly)| at.elapsed() < DOUBLE_CLICK && (lx, ly) == (x, y));
+        self.last_click = Some((Instant::now(), x, y));
+        double
+    }
+
     pub fn handle_mouse(&mut self, m: MouseEvent) {
         self.refresh();
         // a click or the wheel after the first of two keys takes that back; moving does not
@@ -2815,7 +2850,24 @@ impl App {
         let (x, y) = (m.column, m.row);
         // a box over the screen takes the mouse
         if self.overlay.is_dialog() {
+            let in_text = self.overlay == Overlay::Decoded;
             match m.kind {
+                MouseEventKind::Down(MouseButton::Left)
+                    if in_text && self.decoded.as_ref().is_some_and(|d| d.area.contains((x, y).into())) =>
+                {
+                    let double = self.double_click(x, y);
+                    self.drag = Some(Drag::Text { from: (x, y) });
+                    self.decoded_mouse(x, y, double, false);
+                }
+                MouseEventKind::Drag(MouseButton::Left) if in_text => {
+                    let selects = self.decoded.as_ref().is_some_and(|d| d.caret.selection.is_some());
+                    if let Some(Drag::Text { from }) = self.drag
+                        && (from != (x, y) || selects)
+                    {
+                        self.decoded_mouse(x, y, false, true);
+                    }
+                }
+                MouseEventKind::Up(MouseButton::Left) => self.drag = None,
                 MouseEventKind::Down(MouseButton::Left) => self.dialog_click(self.hits.at(x, y)),
                 MouseEventKind::ScrollDown => self.dialog_wheel(WHEEL_ROWS),
                 MouseEventKind::ScrollUp => self.dialog_wheel(-WHEEL_ROWS),
@@ -2825,10 +2877,20 @@ impl App {
         }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let double =
-                    self.last_click.is_some_and(|(at, lx, ly)| at.elapsed() < DOUBLE_CLICK && lx == x && ly == y);
-                self.last_click = Some((Instant::now(), x, y));
-                match self.hits.at(x, y) {
+                let double = self.double_click(x, y);
+                let target = self.hits.at(x, y);
+                // pressed on text, it may be drawn over that; a cursor that is in it goes there
+                if let Some(text) = target.and_then(|t| match t {
+                    Target::DetailLine(_) => Some(Focus::Detail),
+                    Target::ExplorerLine(_) => Some(Focus::Preview),
+                    _ => None,
+                }) {
+                    self.drag = Some(Drag::Text { from: (x, y) });
+                    if self.focus == text && self.reading_mouse(x, y, double, false) {
+                        return;
+                    }
+                }
+                match target {
                     Some(Target::ListRow(r)) => {
                         self.focus = Focus::List;
                         self.select_row(r);
@@ -2907,7 +2969,10 @@ impl App {
                         self.graph.anchor = Some(anchor);
                     }
                 }
-                None => {}
+                Some(Drag::Text { from }) if from != (x, y) || self.reading().is_some() => {
+                    self.read_from(from, (x, y));
+                }
+                Some(Drag::Text { .. }) | None => {}
             },
             MouseEventKind::Up(MouseButton::Left) => {
                 if let Some(Drag::Graph { anchor }) = self.drag.take() {

@@ -1,8 +1,12 @@
 //! Enter on a header or a JSON value (ARCHITECTURE.md §5.10): a menu to copy the value, decode it
-//! (JWT, base64, URL encoding) or filter by it. Decoded values show in a popup.
+//! (JWT, base64, URL encoding) or filter by it. Decoded values show in a popup, as does an opened
+//! message of a WebSocket or line of the log; in its text there is a block cursor ([`Caret`]).
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -13,10 +17,11 @@ use traffic_police_core::values;
 
 use crate::actions::Action;
 use crate::app::{App, Focus, Overlay};
+use crate::caret::{self, Caret, Did, Page};
 use crate::cells::{cols, draw_line};
 use crate::dialog;
 use crate::share::{Menu, MenuAction, MenuItem};
-use crate::wrap::{self, Top};
+use crate::wrap::{self, Part, Top};
 
 /// A decoded value in a popup.
 #[derive(Debug, Clone)]
@@ -25,11 +30,14 @@ pub struct Decoded {
     pub lines: Vec<StyledLine>,
     /// The line at the top, and (`[ui] wrap`) how many of its rows are above the box.
     pub scroll: Top,
-    /// The box's rows and width last time, for paging and wrapping.
-    pub page: usize,
-    pub width: usize,
+    /// Without wrapping: the first column that shows.
+    hscroll: usize,
+    pub caret: Caret,
+    /// Where its text was drawn last time.
+    pub area: Rect,
     /// The widest line's columns, measured once.
     widest: usize,
+    breaks: Breaks,
     /// A WebSocket's message that has JSON is shown in pretty format or as it was sent: `p` goes to
     /// the other one.
     pub other: Option<Other>,
@@ -45,15 +53,88 @@ pub struct Other {
     sent: Bytes,
 }
 
+/// Where the long lines of a text break at a width (a picture as base64 is one line of hundreds
+/// of KB, which every key and frame would lay out again); short ones are laid out as they are drawn.
+#[derive(Debug, Clone, Default)]
+struct Breaks {
+    width: usize,
+    long: HashMap<usize, Arc<Vec<Part>>>,
+}
+
+impl Breaks {
+    /// The rows line `i` takes: later ones start two columns past its indent.
+    fn of(&mut self, i: usize, text: &str, width: usize) -> Arc<Vec<Part>> {
+        const LONG: usize = 4096;
+        let lay = || Arc::new(wrap::layout(text, width, text.len() - text.trim_start_matches(' ').len() + 2, false));
+        if text.len() < LONG {
+            return lay();
+        }
+        if self.width != width {
+            (self.width, self.long) = (width, HashMap::new());
+        }
+        self.long.entry(i).or_insert_with(lay).clone()
+    }
+}
+
+/// The popup's lines as its cursor goes through them.
+struct Lined<'a> {
+    lines: &'a [StyledLine],
+    width: usize,
+    /// They wrap, or show from this column on.
+    from: Option<usize>,
+    breaks: &'a mut Breaks,
+}
+
+impl Lined<'_> {
+    fn rows(&mut self, i: usize) -> Arc<Vec<Part>> {
+        match (self.lines.get(i), self.from) {
+            (None, _) => Arc::default(),
+            (Some(l), None) => self.breaks.of(i, &l.text, self.width),
+            (Some(l), Some(from)) => Arc::new(vec![crate::bodyview::text_of(l, None).window(from, self.width)]),
+        }
+    }
+}
+
+impl Page for Lined<'_> {
+    fn rows(&mut self) -> usize {
+        self.lines.len()
+    }
+
+    fn lines(&mut self, row: usize) -> Vec<String> {
+        self.lines.get(row).map(|l| l.text.clone()).into_iter().collect()
+    }
+
+    fn parts(&mut self, row: usize) -> Vec<(usize, Part)> {
+        Lined::rows(self, row).iter().map(|p| (0, *p)).collect()
+    }
+
+    fn height(&mut self, row: usize) -> usize {
+        if self.from.is_some() { 1 } else { Lined::rows(self, row).len() }
+    }
+}
+
 impl Decoded {
     pub fn new(title: String, lines: Vec<StyledLine>) -> Decoded {
-        let mut d = Decoded { title, lines, scroll: Top::default(), page: 10, width: 60, widest: 0, other: None };
-        d.measure();
+        let mut d = Decoded {
+            title,
+            lines,
+            scroll: Top::default(),
+            hscroll: 0,
+            caret: Caret::default(),
+            area: Rect::new(0, 0, 60, 10),
+            widest: 0,
+            breaks: Breaks::default(),
+            other: None,
+        };
+        d.begin();
         d
     }
 
-    fn measure(&mut self) {
+    /// The lines are others: from their start.
+    fn begin(&mut self) {
         self.widest = self.lines.iter().map(|l| cols(&l.text)).max().unwrap_or(0);
+        (self.scroll, self.hscroll, self.breaks) = (Top::default(), 0, Breaks::default());
+        self.caret = Caret::default();
     }
 
     /// `p`: the other form, from its start, when it has two.
@@ -61,12 +142,11 @@ impl Decoded {
         if let Some(other) = &mut self.other {
             std::mem::swap(&mut self.lines, &mut other.lines);
             other.pretty = !other.pretty;
-            self.scroll = Top::default();
-            self.measure();
+            self.begin();
         }
     }
 
-    /// What `y` copies: the lines as they show, and what was sent to the character.
+    /// What `Y` copies: the lines as they show, and what was sent to the character.
     fn text(&self) -> String {
         match &self.other {
             Some(other) if other.pretty => String::from_utf8_lossy(&other.sent).into_owned(),
@@ -74,18 +154,22 @@ impl Decoded {
         }
     }
 
-    /// The rows line `i` takes at `width`: later rows start two columns past its indent.
-    fn rows(&self, i: usize, width: usize) -> Vec<wrap::Part> {
-        let text = &self.lines[i].text;
-        wrap::layout(text, width, text.len() - text.trim_start_matches(' ').len() + 2, false)
-    }
-
-    /// Runs `f` over the lines as the box sees them (rows each takes when they wrap).
-    fn with_lines<R>(&self, wrapping: bool, f: impl FnOnce(&mut wrap::Lines) -> R) -> R {
-        let width = self.width.max(1);
-        let mut rows = |i: usize| if wrapping { self.rows(i, width).len() } else { 1 };
-        let mut lines = wrap::Lines { len: self.lines.len(), view: self.page.max(1), rows: &mut rows };
-        f(&mut lines)
+    /// Runs `f` with the cursor, over the lines as the box has them. The view goes with the cursor,
+    /// also sideways where the lines do not wrap.
+    fn read<R>(
+        &mut self,
+        wrapping: bool,
+        half: usize,
+        f: impl FnOnce(&mut Caret, &mut dyn Page, &mut caret::View) -> R,
+    ) -> R {
+        let (width, height) = (usize::from(self.area.width.max(1)), usize::from(self.area.height.max(1)));
+        let from = (!wrapping).then_some(self.hscroll);
+        let mut page = Lined { lines: &self.lines, width, from, breaks: &mut self.breaks };
+        let mut view = caret::View { top: self.scroll, height, half };
+        let out = f(&mut self.caret, &mut page, &mut view);
+        self.scroll = view.top;
+        self.hscroll = if wrapping { 0 } else { self.caret.sideways(&mut page, self.hscroll, width) };
+        out
     }
 }
 
@@ -232,81 +316,102 @@ impl App {
     pub fn decoded_wheel(&mut self, n: isize) {
         let wrapping = self.prefs.wrap;
         if let Some(d) = &mut self.decoded {
-            d.scroll = d.with_lines(wrapping, |l| l.scroll(d.scroll, n).0);
+            d.read(wrapping, 0, |caret, page, view| caret.wheel(n, page, view));
         }
     }
 
-    pub fn decoded_key(&mut self, k: KeyEvent) {
-        let half = self.half_page(self.decoded.as_ref().map_or(0, |d| d.page)) as isize;
+    /// The mouse in the popup's text: pressed there (`double`: again at the same place, which selects
+    /// the word), or drawn over it since.
+    pub(crate) fn decoded_mouse(&mut self, x: u16, y: u16, double: bool, drawn: bool) {
         let wrapping = self.prefs.wrap;
+        let Some(d) = &mut self.decoded else { return };
+        let area = d.area;
+        d.read(wrapping, 0, |caret, page, view| {
+            caret.point(area, (x, y), drawn, page, view);
+            if double && !drawn {
+                caret.select_word(page);
+            }
+        });
+    }
+
+    /// A key while a value is open: its cursor's, or `p`, and what closes it. (Until 0.5.3 there was
+    /// no cursor: `y` copied all of it, as `Y` does now, and any other key closed it.)
+    pub fn decoded_key(&mut self, k: KeyEvent) {
+        let half = self.half_page(self.decoded.as_ref().map_or(0, |d| usize::from(d.area.height)));
+        let (wrapping, action) = (self.prefs.wrap, self.keymap.action(&k));
         let Some(d) = &mut self.decoded else {
             self.overlay = Overlay::None;
             return;
         };
-        let page = d.page.max(1) as isize;
-        let by = |d: &mut Decoded, n: isize| d.scroll = d.with_lines(wrapping, |l| l.scroll(d.scroll, n).0);
-        match self.keymap.action(&k) {
-            Some(Action::Down) => by(d, 1),
-            Some(Action::Up) => by(d, -1),
-            Some(Action::PageDown) => by(d, page),
-            Some(Action::PageUp) => by(d, -page),
-            Some(Action::HalfPageDown) => by(d, half),
-            Some(Action::HalfPageUp) => by(d, -half),
-            Some(Action::Top) => d.scroll = Top::default(),
-            Some(Action::Bottom) => d.scroll = d.with_lines(wrapping, |l| l.last_top()),
-            Some(Action::Copy) => {
+        match d.read(wrapping, half, |caret, page, view| caret.key(&k, action, page, view)) {
+            Did::Moved => {}
+            Did::Copied(text) => self.copy_text(text),
+            Did::CopyAll => {
                 let text = d.text();
                 self.copy_text(text);
             }
-            Some(Action::Parsed) => {
+            Did::Leave | Did::Enter => self.overlay = Overlay::None,
+            Did::Other if action == Some(Action::Parsed) => {
                 d.switch();
                 match &d.other {
                     Some(other) => self.detail.as_sent = other.pretty,
                     None => self.flash("nothing to format here"),
                 }
             }
-            _ => self.overlay = Overlay::None,
+            Did::Other if k.code == KeyCode::Char('q') => self.overlay = Overlay::None,
+            Did::Other => {}
         }
     }
 }
 
 /// The box of a decoded value: as wide as its widest line (within the screen), long lines
-/// wrapped (`[ui] wrap`).
+/// wrapped (`[ui] wrap`), with the cursor in it.
 pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) {
     let Some(mut d) = app.decoded.take() else { return };
     let (wrapping, t) = (app.prefs.wrap, app.theme.clone());
     let most = usize::from(area.width.saturating_sub(8)).max(50);
-    d.width = d.widest.saturating_add(4).clamp(50, most) - 4;
+    let width = d.widest.saturating_add(4).clamp(50, most) - 4;
     // as tall as its rows, within the screen
     let most = usize::from(area.height.saturating_sub(4));
     let mut total = 0usize;
-    for i in 0..d.lines.len() {
-        total += if wrapping { d.rows(i, d.width.max(1)).len() } else { 1 };
+    for (i, l) in d.lines.iter().enumerate() {
+        total += if wrapping { d.breaks.of(i, &l.text, width).len() } else { 1 };
         if total + 2 > most {
             break;
         }
     }
-    let r = dialog::centered(area, d.width as u16 + 4, (total + 2).min(most) as u16);
+    let r = dialog::centered(area, width as u16 + 4, (total + 2).min(most) as u16);
     let inner = dialog::open(app, buf, r, &d.title);
-    let rows = usize::from(inner.height);
-    d.page = rows;
-    let shown;
-    (d.scroll, shown) = d.with_lines(wrapping, |l| {
-        let top = l.clamp(d.scroll);
-        (top, l.shown(top))
+    d.area = inner;
+    if !wrapping {
+        // (the box may have another width than when its cursor last moved)
+        d.read(wrapping, 0, |_, _, _| {});
+    }
+    let (marks, note, shown) = d.read(wrapping, 0, |caret, page, view| {
+        // the view within the lines as they are at this width, with the cursor on it
+        let marks = caret.marks(page, view);
+        let shown = caret::over(page, view.height, |l| l.shown(view.top));
+        (marks, caret.note(page), shown)
     });
+    let (rows, wide) = (usize::from(inner.height), usize::from(inner.width));
+    let from = (!wrapping).then_some(d.hscroll);
+    let mut page = Lined { lines: &d.lines, width: wide.max(1), from, breaks: &mut d.breaks };
     let (mut y, mut i, mut skip, mut last) = (0, d.scroll.line, d.scroll.part, d.scroll.line);
     while y < rows && i < d.lines.len() {
         let text = crate::bodyview::text_of(&d.lines[i], Some(&t));
-        let parts = if wrapping { d.rows(i, d.width.max(1)) } else { vec![text.window(0, inner.width as usize)] };
-        for p in parts.iter().skip(skip).take(rows - y) {
-            draw_line(buf, inner.x, inner.y + y as u16, inner.width, &text.part(p), Style::default());
+        for (k, p) in Lined::rows(&mut page, i).iter().enumerate().skip(skip).take(rows - y) {
+            let (drawn, at) = (text.part(p), (inner.x, inner.y + y as u16));
+            draw_line(buf, at.0, at.1, inner.width, &drawn, Style::default());
+            let row = caret::Drawn { row: Top { line: i, part: k }, line: 0, part: *p, drawn: &drawn };
+            marks.paint(buf, at, inner.width, &row, &t);
             y += 1;
         }
         (last, i, skip) = (i, i + 1, 0);
     }
-    if shown != (0.0..1.0) {
-        dialog::note(buf, r, &t, format!("lines {}–{} of {}", d.scroll.line + 1, last + 1, d.lines.len()));
+    let lines = (shown != (0.0..1.0)).then(|| format!("lines {}–{} of {}", d.scroll.line + 1, last + 1, d.lines.len()));
+    let notes: Vec<String> = note.into_iter().chain(lines).collect();
+    if !notes.is_empty() {
+        dialog::note(buf, r, &t, notes.join(" · "));
     }
     crate::ui::scroll_bar(buf, r, &t, true, shown);
     app.decoded = Some(d);

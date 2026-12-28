@@ -16,10 +16,11 @@ use traffic_police_core::phases::Segments;
 
 use crate::actions::{Action, Keymap};
 use crate::app::{App, Focus, Tab, Target};
+use crate::caret::{self, Whole};
 use crate::cells::{cols, draw_line, line_cols};
-use crate::messages::{Message, Rows};
+use crate::messages::{Message, Row, Rows};
 use crate::theme::Theme;
-use crate::wrap::{self, Text};
+use crate::wrap::{self, Part, Text, Top};
 use traffic_police_proto::msg::StackFrame;
 
 /// A WebSocket's messages after its handshake's headers ([`Message`]).
@@ -653,6 +654,67 @@ pub fn row_height(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx, width: usize)
     }
 }
 
+/// The lines of doc row `i` as they are drawn: a message in pretty format has several, and what is
+/// not text none.
+pub(crate) fn row_lines(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx) -> Vec<String> {
+    let parsed = app.detail.parsed;
+    match row_kind(app, doc, i, txn) {
+        RowKind::Text(text, ..) => vec![text.text.into_owned()],
+        RowKind::Body(bi) => (doc.body_dir.and_then(|dir| app.body_view(txn, dir)))
+            .map(|v| v.text(bi, parsed, None).text.into_owned())
+            .into_iter()
+            .collect(),
+        RowKind::Message(m) => m.texts(),
+        RowKind::Fixed => Vec::new(),
+    }
+}
+
+/// Which line, and which part of it, is on each screen row of doc row `i` in a pane `width` wide.
+pub(crate) fn row_breaks(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx, width: usize) -> Vec<(usize, Part)> {
+    let (wrapping, parsed, hs) = (app.prefs.wrap, app.detail.parsed, usize::from(app.detail.hscroll));
+    let parts = match row_kind(app, doc, i, txn) {
+        RowKind::Message(m) => return m.parts(width, wrapping, hs),
+        RowKind::Text(text, indent, items) if wrapping => wrap::layout(&text.text, width, indent, items),
+        RowKind::Text(text, ..) => vec![text.window(hs, width)],
+        RowKind::Body(bi) => match doc.body_dir.and_then(|dir| app.body_view(txn, dir)) {
+            Some(v) if wrapping => v.breaks(bi, parsed, width).to_vec(),
+            Some(v) => vec![v.text(bi, parsed, None).window(hs, width)],
+            None => vec![Part::default()],
+        },
+        RowKind::Fixed => vec![Part::default()],
+    };
+    parts.into_iter().map(|p| (0, p)).collect()
+}
+
+/// The lines of doc row `i` as they are copied, where that is more than what is drawn.
+pub(crate) fn row_whole(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx) -> Option<Vec<Whole>> {
+    match doc.row(i)? {
+        DocRow::Message(mi) => Some(Message::new(app, txn, mi)?.whole(app.view_store(), txn, mi)),
+        DocRow::Body(bi) => {
+            let parsed = app.detail.parsed;
+            unfolded(app.body_view(txn, doc.body_dir?)?.unfolded(bi, parsed)?)
+        }
+        _ => None,
+    }
+}
+
+/// A folded line, copied with what is in it.
+pub(crate) fn unfolded((text, cut): (String, usize)) -> Option<Vec<Whole>> {
+    Some(vec![Whole { lead: 0, text, cut: Some(cut), rest: false }])
+}
+
+/// Where in doc row `i` a cursor begins, when that is not its first text: what a message says, the
+/// value after a label.
+pub(crate) fn row_start(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx) -> Option<(usize, usize)> {
+    match row_kind(app, doc, i, txn) {
+        RowKind::Message(m) => Some(m.start()),
+        RowKind::Text(text, LABEL_W, _) => {
+            text.text.char_indices().nth(LABEL_W).filter(|(b, _)| text.text[..*b].trim() != "").map(|(b, _)| (0, b))
+        }
+        _ => None,
+    }
+}
+
 /// Where column `col` of doc row `i` is: on which of its rows (wrapped at `width`), and in which
 /// column of its line (a message in pretty format has several).
 pub fn row_part_at(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx, width: usize, col: usize) -> (usize, usize) {
@@ -676,7 +738,7 @@ pub fn row_part_at(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx, width: usize
 fn row_parts(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx, width: usize, from: usize, n: usize) -> Rows {
     let (wrapping, parsed, hs) = (app.prefs.wrap, app.detail.parsed, usize::from(app.detail.hscroll));
     let theme = app.theme.clone();
-    let rows = match row_kind(app, doc, i, txn) {
+    let rows: Vec<(Line<'static>, Part)> = match row_kind(app, doc, i, txn) {
         RowKind::Message(m) => return m.rows(&theme, width, wrapping, hs, from, n),
         RowKind::Text(text, indent, items) => {
             if wrapping {
@@ -694,7 +756,7 @@ fn row_parts(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx, width: usize, from
         },
         RowKind::Fixed => Vec::new(),
     };
-    Rows { own: rows.len(), rows }
+    Rows { own: rows.len(), rows: rows.into_iter().map(Row::from).collect() }
 }
 
 /// A stack frame: `at class.method(file:line)`, app frames in the accent.
@@ -1093,6 +1155,7 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Drawn {
     let focused = app.focus == Focus::Detail;
     app.detail_height = area.height as usize;
     app.detail_width = area.width as usize;
+    app.detail_area = area;
     let doc = build_doc(app);
     let len = doc.len();
     app.refresh_search(&doc);
@@ -1108,12 +1171,15 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Drawn {
     // the view within the rows as they are now, with the cursor's row on it
     let cursor = app.detail.cursor;
     let top = app.detail_top();
-    let (top, shown) = app.with_detail_lines(&doc, txn, |l| {
+    let top = app.with_detail_lines(&doc, txn, |l| {
         let top = if follows { l.newest(top, was) } else { l.clamp(top) };
-        let top = if cursor >= top.line && l.row_of(top, cursor) < l.view { top } else { l.show(top, cursor, 0) };
-        (top, l.shown(top))
+        if cursor >= top.line && l.row_of(top, cursor) < l.view { top } else { l.show(top, cursor, 0) }
     });
     app.set_detail_top(top);
+    // a block cursor in the text, which the view goes with
+    let marked = app.reading_marks(Focus::Detail, Some(&doc));
+    let (top, cursor) = (app.detail_top(), app.detail.cursor);
+    let shown = app.with_detail_lines(&doc, txn, |l| l.shown(top));
     let parsed = app.detail.parsed;
     let dir = doc.body_dir;
     let now = app.now();
@@ -1122,7 +1188,7 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Drawn {
     let mut i = top.line;
     let mut skip = top.part;
     while y < view && i < len {
-        let selected = focused && i == cursor;
+        let selected = focused && i == cursor && marked.is_none();
         let row = doc.row(i);
         let Rows { rows: parts, own } = match row {
             Some(DocRow::TimingBar | DocRow::Image(_)) | None => Rows { rows: Vec::new(), own: 1 },
@@ -1152,31 +1218,43 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Drawn {
             }
             _ => {}
         }
-        // each row of it, and the search matches over what it shows
+        // each row of it, the search matches over what it shows, and what is selected
         let first = hits.partition_point(|m| m.row < i);
-        for (k, (line, part)) in parts.iter().enumerate() {
+        for (k, Row { drawn, part, line, before }) in parts.iter().enumerate() {
             let ry = area.y + (y + k) as u16;
-            draw_line(buf, area.x, ry, area.width, line, base(k));
-            let shown = line_cols(line).saturating_sub(part.lead);
+            draw_line(buf, area.x, ry, area.width, drawn, base(k));
+            let (col, shown) = (before + part.col, line_cols(drawn).saturating_sub(part.lead));
             for (h, m) in hits.iter().enumerate().skip(first).take_while(|(_, m)| m.row == i) {
-                let (from, to) = (m.start.max(part.col), m.end.min(part.col + shown));
+                let (from, to) = (m.start.max(col), m.end.min(col + shown));
                 if from >= to {
                     continue;
                 }
                 let style = theme.search_hit(current_hit == Some(h));
-                for x in part.lead + from - part.col..(part.lead + to - part.col).min(width) {
+                for x in part.lead + from - col..(part.lead + to - col).min(width) {
                     if let Some(c) = buf.cell_mut((area.x + x as u16, ry)) {
                         c.set_style(style);
                     }
                 }
             }
+            if let Some((marks, _)) = &marked {
+                let row = caret::Drawn { row: Top { line: i, part: skip + k }, line: *line, part: *part, drawn };
+                marks.paint(buf, (area.x, ry), area.width, &row, &theme);
+            }
+        }
+        if let (Some((marks, _)), true) = (&marked, parts.is_empty()) {
+            // (the timing bar and a picture have no text: the cursor is at their start)
+            let (part, drawn) = (Part::default(), Line::default());
+            let row = caret::Drawn { row: Top { line: i, part: 0 }, line: 0, part, drawn: &drawn };
+            marks.paint(buf, (area.x, area.y + y as u16), area.width, &row, &theme);
         }
         y += rows;
         skip = 0;
         i += 1;
     }
     app.search.matches = hits;
+    let selected = marked.and_then(|(_, selected)| selected).map(|s| Span::styled(s, theme.dim()));
     let place = match (doc.row(cursor), dir) {
+        _ if selected.is_some() => selected,
         (Some(DocRow::Message(i)), _) => Some(Span::styled(format!("{}/{}", i + 1, doc.body_len), theme.dim())),
         (Some(DocRow::Body(bi)), Some(dir)) if focused => {
             app.body_view(txn, dir).and_then(|v| v.path_at(bi, parsed)).map(|path| Span::styled(path, theme.accent()))

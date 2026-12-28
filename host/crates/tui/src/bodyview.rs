@@ -685,6 +685,20 @@ impl BodyView {
         }
     }
 
+    /// All that a folded object or array on visible line `i` has, as it is unfolded, and the byte of
+    /// its line ([`BodyView::text`]) where it is left out.
+    pub fn unfolded(&self, i: usize, parsed: bool) -> Option<(String, usize)> {
+        let Content::Json(doc) = self.content(parsed) else { return None };
+        if self.jq.is_some() {
+            return None;
+        }
+        let line = *self.visible.get(i)? as usize;
+        let node = doc.lines[line].opens.filter(|n| self.folded.contains(n))?;
+        let all = doc.lines.get(line..=doc.nodes[node as usize].close_line as usize)?;
+        let text = all.iter().map(|l| l.line.text.as_str()).collect::<Vec<_>>().join("\n");
+        Some((text, all[0].line.text.len()))
+    }
+
     /// Where visible line `i` breaks at `width` (`[ui] wrap`): its later rows start two columns
     /// past its indent. Long lines keep their breaks.
     pub fn breaks(&mut self, i: usize, parsed: bool, width: usize) -> Arc<Vec<Part>> {

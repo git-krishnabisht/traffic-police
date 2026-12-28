@@ -192,12 +192,26 @@ fn help_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         })
         .collect();
     groups.push((
+        "Text",
+        vec![
+            (
+                app.keymap.key_label(Action::SelectRange),
+                "a cursor in the open request's text (an opened message has one)",
+            ),
+            ("v V Ctrl+V".into(), "select characters, lines, a block"),
+            ("w b e 0 ^ $ f t % iw i\" i{".into(), "as in Neovim"),
+            ("o".into(), "the other end"),
+            (app.keymap.key_label(Action::Copy), "copies it, or what the next keys go over"),
+            ("Y".into(), "all of it"),
+        ],
+    ));
+    groups.push((
         "Mouse",
         vec![
             ("click".into(), "a row, a tab, a column's title"),
             ("double-click".into(), "opens"),
             ("wheel".into(), "scrolls (zooms on the graph; Shift+wheel moves in time)"),
-            ("drag".into(), "the graph to select a range, the border between boxes to resize"),
+            ("drag".into(), "the graph or a text to select, the border between boxes to resize"),
         ],
     ));
     let mut lines: Vec<Line> = Vec::new();

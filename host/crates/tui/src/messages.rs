@@ -10,14 +10,16 @@ use std::sync::Arc;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use traffic_police_core::SessionStore;
-use traffic_police_core::decode::doc::{Budget, StyledLine, Tok};
+use traffic_police_core::decode::doc::{Budget, StyledLine, Tok, shown_line, text_lines};
 use traffic_police_core::decode::message;
 use traffic_police_core::fmt::{self, Ts};
 use traffic_police_core::model::{Transaction, TxnIdx, WsMessage};
+use traffic_police_core::values::plain_text;
 
 use crate::actions::Action;
 use crate::app::App;
 use crate::bodyview::text_of;
+use crate::caret::Whole;
 use crate::cells::{cols, truncate};
 use crate::theme::Theme;
 use crate::wrap::{self, Part, Text};
@@ -40,6 +42,8 @@ struct Json {
     /// What stands before it, which the message's row says.
     before: String,
     lines: Vec<StyledLine>,
+    /// Some of it is not in them: the last one says so.
+    more: bool,
 }
 
 /// The long messages that were formatted last: by their request, when they came, and where they are
@@ -50,13 +54,32 @@ pub struct Formatted(HashMap<(TxnIdx, Ts, u64, u64), Option<Arc<Json>>>);
 /// One message of the list: its row, and what is below it.
 pub(crate) struct Message {
     row: Text<'static>,
+    /// Where in the row what the message says begins, and the `…` where the row leaves out the rest.
+    says: usize,
+    cut: Option<usize>,
     json: Option<Arc<Json>>,
 }
 
-/// Rows of a message as they are drawn, with where each one is in its text.
+/// A row of the screen: what is drawn, and where that is in its text.
+pub(crate) struct Row {
+    pub drawn: Line<'static>,
+    pub part: Part,
+    /// Which line of a message it is of, and the columns before that one in all its text
+    /// ([`Message::text`]).
+    pub line: usize,
+    pub before: usize,
+}
+
+impl From<(Line<'static>, Part)> for Row {
+    fn from((drawn, part): (Line<'static>, Part)) -> Row {
+        Row { drawn, part, line: 0, before: 0 }
+    }
+}
+
+/// Rows of a message as they are drawn.
 #[derive(Default)]
 pub(crate) struct Rows {
-    pub rows: Vec<(Line<'static>, Part)>,
+    pub rows: Vec<Row>,
     /// How many of them are the message's own row: those that the cursor marks (all of a long
     /// message would be the whole box).
     pub own: usize,
@@ -84,14 +107,17 @@ impl Message {
                 }
             }
         };
-        let row = Text::from_line(&row(&app.theme, store, t, m, json.as_ref().map(|j| j.before.as_str())));
+        let (line, says, more) = row(&app.theme, store, t, m, json.as_ref().map(|j| j.before.as_str()));
+        let row = Text::from_line(&line);
+        let start = |span: usize| row.runs.get(span).map_or(row.text.len(), |r| r.0);
+        let (says, cut) = (start(says), more.then(|| start(says + 1)));
         if let Some((key, json)) = new {
             if app.formatted.0.len() >= KEPT {
                 app.formatted.0.clear();
             }
             app.formatted.0.insert(key, json);
         }
-        Some(Message { row, json })
+        Some(Message { row, says, cut, json })
     }
 
     fn below(&self) -> &[StyledLine] {
@@ -129,7 +155,7 @@ impl Message {
             let text = styled.as_ref().unwrap_or(&self.row);
             let parts = if wrapping { wrap::layout(line, width, indent, items) } else { vec![text.window(hs, width)] };
             let shown = parts.iter().skip(skip).take(left);
-            out.rows.extend(shown.map(|p| (text.part(p), Part { col: col + p.col, ..*p })));
+            out.rows.extend(shown.map(|p| Row { drawn: text.part(p), part: *p, line: k, before: col }));
             if k == 0 {
                 out.own = out.rows.len();
             }
@@ -142,6 +168,70 @@ impl Message {
     /// All its text, for a search: its lines with a space between them.
     pub fn text(&self) -> String {
         self.lines().map(|(text, ..)| text).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Its lines' texts.
+    pub fn texts(&self) -> Vec<String> {
+        self.lines().map(|(text, ..)| text.to_string()).collect()
+    }
+
+    /// Which of its lines, and which part of it, is on each of its rows.
+    pub fn parts(&self, width: usize, wrapping: bool, hs: usize) -> Vec<(usize, Part)> {
+        let mut out = Vec::new();
+        for (k, (text, indent, items)) in self.lines().enumerate() {
+            if wrapping {
+                out.extend(wrap::layout(text, width, indent, items).into_iter().map(|p| (k, p)));
+            } else {
+                out.push((k, Text { text: text.into(), ..Text::default() }.window(hs, width)));
+            }
+        }
+        out
+    }
+
+    /// Where what it says begins: the line, and the byte of it.
+    pub fn start(&self) -> (usize, usize) {
+        match &self.json {
+            Some(json) if json.before.is_empty() => (1, INDENT),
+            _ => (0, self.says),
+        }
+    }
+
+    /// Its lines as they are copied: without their indent in the list, and whole where that cuts them.
+    /// (Message `i` of a socket, which this is.)
+    pub fn whole(&self, store: &SessionStore, txn: TxnIdx, i: usize) -> Vec<Whole> {
+        let t = store.txn(txn);
+        let Some(m) = t.ws.messages.get(i) else { return Vec::new() };
+        let mut row = Whole { lead: 0, text: self.row.text.to_string(), cut: self.cut, rest: false };
+        if self.cut.is_some() && self.json.is_none() {
+            row.text.truncate(self.says);
+            let data = store.ws_payload(t, m);
+            match m.op.as_str() {
+                "text" => row.text.push_str(&shown_line(&String::from_utf8_lossy(&data))),
+                _ => row.text.push_str(&hex(&data)),
+            }
+        }
+        let mut out = vec![row];
+        let Some(json) = &self.json else { return out };
+        // made again without the list's limits
+        let all = json.more.then(|| message::pretty(&store.ws_payload(t, m), m.truncated, &mut Budget::default()));
+        let all = all.flatten().map(|p| p.lines);
+        for (k, shown) in json.lines.iter().enumerate() {
+            let own = &shown.text[INDENT.min(shown.text.len())..];
+            let whole = |text: String, cut: Option<usize>, rest: bool| Whole { lead: INDENT, text, cut, rest };
+            out.push(match &all {
+                None => whole(own.into(), None, false),
+                Some(all) if k + 1 == json.lines.len() => {
+                    let rest: Vec<&str> = all.iter().skip(k).map(|l| l.text.as_str()).collect();
+                    whole(rest.join("\n"), None, true)
+                }
+                Some(all) => {
+                    let line = all.get(k).map_or(own, |l| &l.text);
+                    let cut = (line != own).then(|| shown.text.len() - '…'.len_utf8());
+                    whole(line.into(), cut, false)
+                }
+            });
+        }
+        out
     }
 
     /// Where column `col` of [`Message::text`] is: on which of its rows, and in which column of its
@@ -161,24 +251,60 @@ impl Message {
     }
 }
 
+/// All that message `i` of a WebSocket says: in pretty format when it has JSON, else (or without
+/// `pretty`) as it was sent.
+pub(crate) fn said(store: &SessionStore, txn: TxnIdx, i: usize, pretty: bool) -> Option<String> {
+    let t = store.txn(txn);
+    let m = t.ws.messages.get(i)?;
+    if m.op == "close" {
+        return Some(closed(m));
+    }
+    let data = store.ws_payload(t, m);
+    if pretty && let Some(made) = message::pretty(&data, m.truncated, &mut Budget::default()) {
+        let before = if made.before.is_empty() { Vec::new() } else { text_lines(&made.before) };
+        return Some(plain_text(&[before, made.lines].concat()));
+    }
+    Some(if m.op == "text" { String::from_utf8_lossy(&data).into_owned() } else { hex(&data) })
+}
+
+/// What a close message says: `1000 going away`.
+fn closed(m: &WsMessage) -> String {
+    let code = m.code.map(|c| c.to_string()).unwrap_or_default();
+    format!("{code} {}", m.reason.as_deref().unwrap_or_default())
+}
+
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+}
+
 /// `↑ +1.204 s  text    27 B  {"type":"subscribe"}`, or what is `before` its JSON, which is below.
-fn row(theme: &Theme, store: &SessionStore, t: &Transaction, m: &WsMessage, before: Option<&str>) -> Line<'static> {
+/// Also: which of the spans is what the message says, and whether that is its start only (the next
+/// span is the `…`).
+fn row(
+    theme: &Theme,
+    store: &SessionStore,
+    t: &Transaction,
+    m: &WsMessage,
+    before: Option<&str>,
+) -> (Line<'static>, usize, bool) {
     let arrow = if m.out {
         Span::styled("↑ ", Style::default().fg(theme.send()))
     } else {
         Span::styled("↓ ", Style::default().fg(theme.recv()))
     };
-    let start = |text: &str| -> String {
-        text.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).take(240).collect()
+    // the payload's start only: what the row shows
+    const READ: u64 = 1024;
+    const HEX: u64 = 24;
+    let start = |text: &str, more: bool| -> (String, bool) {
+        let mut chars = text.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c });
+        let start = chars.by_ref().take(240).collect();
+        (start, more || chars.next().is_some())
     };
-    let says = match (m.op.as_str(), before) {
-        ("close", _) => {
-            format!("{} {}", m.code.map(|c| c.to_string()).unwrap_or_default(), m.reason.clone().unwrap_or_default())
-        }
-        (_, Some(before)) => start(before),
-        // the payload's start only: what the row shows
-        ("text", _) => start(&String::from_utf8_lossy(&store.ws_payload_start(t, m, 1024))),
-        _ => store.ws_payload_start(t, m, 24).iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "),
+    let (says, more) = match (m.op.as_str(), before) {
+        ("close", _) => (closed(m), false),
+        (_, Some(before)) => start(before, false),
+        ("text", _) => start(&String::from_utf8_lossy(&store.ws_payload_start(t, m, READ)), m.len > READ),
+        _ => (hex(&store.ws_payload_start(t, m, HEX)), m.len > HEX),
     };
     let size = if m.op == "close" { String::new() } else { fmt::bytes(m.size) };
     let mut spans = vec![
@@ -188,10 +314,14 @@ fn row(theme: &Theme, store: &SessionStore, t: &Transaction, m: &WsMessage, befo
         Span::styled(format!("{size:>8}  "), theme.dim()),
         Span::styled(says, theme.text()),
     ];
+    let said = spans.len() - 1;
+    if more {
+        spans.push(Span::styled("…", theme.dim()));
+    }
     if m.truncated {
         spans.push(Span::styled(" (truncated)".to_string(), theme.warn()));
     }
-    Line::from(spans)
+    (Line::from(spans), said, more)
 }
 
 /// The JSON of a message, if it has some.
@@ -205,9 +335,9 @@ fn json(app: &App, store: &SessionStore, t: &Transaction, m: &WsMessage) -> Opti
     if more {
         let open = app.keymap.key_label(Action::Activate);
         let how = if open.is_empty() { "…".into() } else { format!("… {open} shows all of it") };
-        lines.push(indented(&StyledLine::styled(how, Tok::Meta), &mut more));
+        lines.push(indented(&StyledLine::styled(how, Tok::Meta), &mut false));
     }
-    Some(Json { before: made.before, lines })
+    Some(Json { before: made.before, lines, more })
 }
 
 /// A line below a message's row; `cut` is set when it is too long to be shown whole.

@@ -41,4 +41,4 @@ expression: "detail(12.0, MEDIUM, init(), \"\")"
 │ status?orderId=…     146 B  json      200          329 ms               ▏ │ │                   header Authorization · Enter decodes     │
 │ recommendations…                      ···          1.90 s               🮋 │ │ Initiating thread DefaultDispatcher-worker-2  id 59 ·      │
 ╰───────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────────╯
- ←→ tabs   ↑↓ move   / search   y copy   Esc close   ? help                                                      ⚠ studio inspector present
+ ←→ tabs   ↑↓ move   / search   y copy   v select text   Esc close   ? help                                      ⚠ studio inspector present

@@ -3599,12 +3599,12 @@ fn a_websockets_messages_show_in_pretty_format() {
     assert!(text.contains("message 3 ·") && text.contains(r#"42/chat,["SAY",{"to":"room 3","#), "{text}");
     let text = press(&mut app, LARGE, "p");
     assert!(text.contains("p as sent") && !text.contains(r#"["SAY",{"to""#), "{text}");
-    // `y` copies what shows: the lines, or what was sent to the character (a tab is drawn as spaces)
+    // `Y` copies what shows: the lines, or what was sent to the character (a tab is drawn as spaces)
     let sent = "42[\"SAY\",\t{\"n\":1}]\u{1e}";
     feed_more(&mut app, source, vec![message(4, sent.into())]);
-    press(&mut app, LARGE, "<Esc>G<Enter>y");
+    press(&mut app, LARGE, "<Esc>G<Enter>Y");
     assert_eq!(app.copied.as_deref(), Some("42\n[\n  \"SAY\",\n  {\n    \"n\": 1\n  }\n]"));
-    press(&mut app, LARGE, "py");
+    press(&mut app, LARGE, "pY");
     assert_eq!(app.copied.as_deref(), Some(sent));
     press(&mut app, LARGE, "p<Esc>k");
     // one without JSON has one form
@@ -3613,6 +3613,229 @@ fn a_websockets_messages_show_in_pretty_format() {
     assert_eq!(app.overlay, Overlay::Decoded);
     let text = press(&mut app, LARGE, "<Esc>p");
     assert!(text.contains("messages on one row each") && !text.contains(r#""to": "room 3""#), "{text}");
+}
+
+/// A block cursor in the text of a socket's messages: from the start in one that is opened, and with
+/// `v` in the list. It moves, selects and copies as Neovim's does.
+#[test]
+fn text_of_a_message_is_selected_with_vims_keys() {
+    let message = |i: u64, text: String| {
+        serde_json::json!({ "t": "ws", "ts": NS_PER_SEC + (100 + i) * NS_PER_MS, "txn": 1, "op": "text",
+            "dir": "in", "size": text.len(), "text": text })
+    };
+    let event = |i: u64| format!(r#"42/chat,["SAY",{{"to":"room {i}","words":["a","b"],"n":{i}}}]"#);
+    let mut app = empty_app();
+    app.prefs.body_box = false;
+    let source = feed(&mut app, "library", None, socket(1, "https://live.example.com/ws", "okhttp", 101));
+    feed_more(&mut app, source, (1..=3).map(|i| message(i, event(i))).collect());
+    let copied = |app: &mut App, keys: &str| {
+        app.copied = None;
+        press(app, LARGE, keys);
+        app.copied.take().unwrap_or_else(|| panic!("{keys} copied nothing"))
+    };
+
+    // the popup of a message has it from the start
+    press(&mut app, LARGE, "<Enter><Right>p");
+    let text = press(&mut app, LARGE, "<Enter>");
+    assert!(
+        text.contains("hjkl move   v select   V select lines   yy copy the line   Y copy all   p as sent"),
+        "{text}"
+    );
+    assert_eq!(copied(&mut app, "jjwyi\""), "SAY");
+    assert_eq!(copied(&mut app, "jj0wvi\"y"), "to");
+    assert_eq!(
+        copied(&mut app, "yi{"),
+        "    \"to\": \"room 3\",\n    \"words\": [\n      \"a\",\n      \"b\"\n    ],\n    \"n\": 3"
+    );
+    let text = press(&mut app, LARGE, "Vjj");
+    assert!(text.contains("3 lines selected"), "{text}");
+    assert!(text.contains("hjkl move   y copy   o other end"), "{text}");
+    let text = press(&mut app, LARGE, "y");
+    assert!(text.contains(" characters") && !text.contains("selected"), "{text}");
+    assert!(app.copied.take().is_some_and(|c| c.lines().count() == 3));
+    // Esc ends a selection, then the popup; what is no key of its own does nothing
+    press(&mut app, LARGE, "vlx<Esc>");
+    assert_eq!(app.overlay, Overlay::Decoded);
+    let text = press(&mut app, LARGE, "y");
+    assert!(text.contains("y then   y the line"), "{text}");
+    press(&mut app, LARGE, "<Esc>");
+    assert_eq!(app.overlay, Overlay::Decoded, "that took the y back");
+    press(&mut app, LARGE, "<Esc>");
+    assert_eq!(app.overlay, Overlay::None);
+
+    // in the list `h` and `l` are the tabs', until `v` puts it on the message
+    let text = press(&mut app, LARGE, "v");
+    assert!(text.contains("yy copy the line   Y copy all   p one row each   Enter open   Esc end"), "{text}");
+    assert_eq!(copied(&mut app, "yW"), "42/chat,", "where the message's text begins");
+    assert_eq!(
+        copied(&mut app, "jyi["),
+        "  \"SAY\",\n  {\n    \"to\": \"room 3\",\n    \"words\": [\n      \"a\",\n      \"b\"\n    ],\n    \"n\": 3\n  }"
+    );
+    // as it is in the message: without the list's indent
+    assert_eq!(copied(&mut app, "k0Vjjy"), "[\n  \"SAY\",\n  {");
+    // up into the message before, over its last lines
+    assert_eq!(copied(&mut app, "kkVky"), "  }\n]");
+    // new messages do not move the view, nor the cursor
+    let before = press(&mut app, LARGE, "");
+    let at = before.lines().position(|l| l.contains("room 2")).expect("the second one");
+    feed_more(&mut app, source, (4..=90).map(|i| message(i, event(i))).collect());
+    let text = press(&mut app, LARGE, "");
+    assert!(text.lines().nth(at).is_some_and(|l| l.contains("room 2")) && !text.contains("room 90"), "{text}");
+    assert_eq!(copied(&mut app, "yy"), "  }");
+    // `Y` has all of the message it is in, `Enter` opens that one
+    let all = copied(&mut app, "Y");
+    assert!(all.starts_with("42/chat,\n[\n  \"SAY\",") && all.ends_with("  }\n]") && all.contains("room 2"), "{all}");
+    press(&mut app, LARGE, "p");
+    assert_eq!(copied(&mut app, "Y"), event(2), "as it was sent, on one row");
+    assert_eq!(copied(&mut app, "y$"), event(2));
+    press(&mut app, LARGE, "p");
+    let text = press(&mut app, LARGE, "<Enter>");
+    assert!(text.contains("message 2 · received text"), "{text}");
+    // Esc: the popup, then the cursor, and `G` follows again
+    press(&mut app, LARGE, "<Esc><Esc>");
+    let text = press(&mut app, LARGE, "");
+    assert!(text.contains("v select text") && text.contains("G follow"), "{text}");
+    press(&mut app, LARGE, "G");
+    feed_more(&mut app, source, vec![message(91, event(91))]);
+    assert!(press(&mut app, LARGE, "").contains("room 91"));
+}
+
+/// The same in a body, in the tab and in the box above it: a folded object is copied with what is in
+/// it, and a line that is cut, or goes out of the box, whole.
+#[test]
+fn text_of_a_body_is_selected_with_vims_keys() {
+    let copied = |app: &mut App, keys: &str| {
+        app.copied = None;
+        press(app, LARGE, keys);
+        app.copied.take().unwrap_or_else(|| panic!("{keys} copied nothing\n{}", press(app, LARGE, "")))
+    };
+    for body_box in [false, true] {
+        let mut app = app_at(40.0);
+        app.prefs.body_box = body_box;
+        let to = goto(&mut app, LARGE, path_is("/api/v1/sessions"));
+        let text = press(&mut app, LARGE, &format!("{to}<Enter>{}", if body_box { "<S-Tab>" } else { "l" }));
+        assert!(text.contains("select text"), "{text}");
+        // to the body's first line: the response's head is above it in the tab
+        press(&mut app, LARGE, "/features<Enter>v");
+        let text = press(&mut app, LARGE, "");
+        assert_eq!(copied(&mut app, "yi\""), "features", "the cursor is where the search was\n{text}");
+        let whole = copied(&mut app, "f{yi{");
+        assert!(whole.lines().count() > 2 && whole.lines().all(|l| l.starts_with("      ")), "{whole}");
+        // Enter folds what the cursor is on; one line then, copied with all that is in it
+        // (the copying took it to the start of what was copied, as Neovim does)
+        let text = press(&mut app, LARGE, "k<Enter>");
+        assert!(text.contains("…}"), "{text}");
+        let folded = copied(&mut app, "yy");
+        assert!(folded.starts_with("    \"features\": {\n") && folded.contains(&whole), "{folded}");
+        assert!(!folded.contains('…'), "{folded}");
+        // all of the body
+        let all = copied(&mut app, "Y");
+        let json: serde_json::Value = serde_json::from_str(&all).unwrap_or_else(|e| panic!("{e}: {all}"));
+        assert!(json["config"]["features"].is_object(), "{all}");
+        // `h` and `l` are the tabs' again after Esc
+        let tab = (app.detail.tab, app.explorer.tab);
+        press(&mut app, LARGE, "l");
+        assert_eq!((app.detail.tab, app.explorer.tab), tab, "the cursor moved");
+        press(&mut app, LARGE, "<Esc>l");
+        assert_ne!((app.detail.tab, app.explorer.tab), tab, "the tab changed");
+    }
+}
+
+/// What the list leaves out of a long message (lines past its 200th, the end of a very long one) is
+/// copied all the same, wrapped or not.
+#[test]
+fn a_long_message_is_copied_whole() {
+    let message = |i: u64, text: &str| {
+        serde_json::json!({ "t": "ws", "ts": NS_PER_SEC + (100 + i) * NS_PER_MS, "txn": 1, "op": "text",
+            "dir": "in", "size": text.len(), "text": text })
+    };
+    let image = "x".repeat(30_000);
+    let items = (0..500).map(|i| format!("\"item {i:03}\"")).collect::<Vec<_>>().join(",");
+    let long = format!(r#"{{"image":"{image}","items":[{items}]}}"#);
+    let plain = format!("plain {}", "y".repeat(5_000));
+    for wrap in [true, false] {
+        let mut app = empty_app();
+        (app.prefs.body_box, app.prefs.wrap) = (false, wrap);
+        let source = feed(&mut app, "library", None, socket(1, "https://live.example.com/ws", "okhttp", 101));
+        feed_more(&mut app, source, vec![message(1, &plain), message(2, &long), message(3, "last")]);
+        let copied = |app: &mut App, keys: &str| {
+            app.copied = None;
+            press(app, MEDIUM, keys);
+            app.copied.take().unwrap_or_else(|| panic!("{keys} copied nothing"))
+        };
+        // to the end of a line that is cut there: all of it
+        press(&mut app, MEDIUM, "<Enter><Right>pkv");
+        assert_eq!(copied(&mut app, "jyy"), format!("  \"image\": \"{image}\","), "wrap = {wrap}");
+        assert_eq!(copied(&mut app, "^y$"), format!("\"image\": \"{image}\","), "wrap = {wrap}");
+        // over the last line, which says that there is more
+        let all = copied(&mut app, "kkjVGky");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&all).unwrap()["items"][499], "item 499", "wrap = {wrap}");
+        // a row that shows a message's start only, up to its `…` or past it
+        let text = press(&mut app, MEDIUM, "<Esc>pgv");
+        assert!(text.contains("plain yyyy"), "{text}");
+        let row = traffic_police_tui::detail::build_doc(&mut app).len() - 3;
+        press(&mut app, MEDIUM, &format!("<Esc>{}v", "j".repeat(row)));
+        assert_eq!(copied(&mut app, "y$"), plain, "wrap = {wrap}");
+        assert_eq!(copied(&mut app, "yw"), "plain ", "wrap = {wrap}");
+    }
+}
+
+/// Drawn over a text, the mouse selects it; twice at the same place, the word.
+#[test]
+fn the_mouse_selects_text() {
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let (drag, up) = (MouseEventKind::Drag(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
+    // where a text begins on the screen, in the last row that has it
+    let find = |text: &str, what: &str| -> (u16, u16) {
+        let found = text.lines().enumerate().filter_map(|(y, l)| l.find(what).map(|b| (l[..b].chars().count(), y)));
+        let (x, y) = found.last().unwrap_or_else(|| panic!("no {what:?} in\n{text}"));
+        (x as u16, y as u16)
+    };
+    for body_box in [false, true] {
+        let mut app = empty_app();
+        app.prefs.body_box = body_box;
+        let source = feed(&mut app, "library", None, socket(1, "https://live.example.com/ws", "okhttp", 101));
+        let say = r#"{"to":"room one","from":"me"}"#;
+        let message = |i: u64| {
+            serde_json::json!({ "t": "ws", "ts": NS_PER_SEC + (100 + i) * NS_PER_MS, "txn": 1, "op": "text",
+                "dir": "in", "size": say.len(), "text": say })
+        };
+        feed_more(&mut app, source, vec![message(1), message(2)]);
+        let open = if body_box { "<Enter>p" } else { "<Enter><Right>p" };
+        let text = press(&mut app, LARGE, open);
+        // pressed and let go is a click, as before
+        let (x, y) = find(&text, "room one");
+        click(&mut app, x + 6, y);
+        let text = press(&mut app, LARGE, "");
+        assert!(!text.contains("Y copy all") && text.contains("select text"), "{text}");
+        // drawn from there over the word
+        app.handle_mouse(mouse(down, x, y));
+        app.handle_mouse(mouse(drag, x + 1, y));
+        app.handle_mouse(mouse(drag, x + 3, y));
+        app.handle_mouse(mouse(up, x + 3, y));
+        let text = press(&mut app, LARGE, "");
+        assert!(text.contains("y copy   o other end"), "{text}");
+        press(&mut app, LARGE, "y");
+        assert_eq!(app.copied.take().as_deref(), Some("room"), "body_box = {body_box}");
+        // with the cursor there a click puts it, and a double click takes the word
+        let (x, y) = find(&text, "from");
+        click(&mut app, x + 1, y);
+        click(&mut app, x + 1, y);
+        press(&mut app, LARGE, "y");
+        assert_eq!(app.copied.take().as_deref(), Some("from"), "body_box = {body_box}");
+        // in the popup too, down over two lines; a click outside closes it
+        let text = press(&mut app, LARGE, "<Enter>");
+        assert_eq!(app.overlay, Overlay::Decoded, "{text}");
+        let area = app.decoded.as_ref().expect("the popup").area;
+        let (x, y) = (area.x + 2, area.y + 1);
+        app.handle_mouse(mouse(down, x, y));
+        app.handle_mouse(mouse(drag, x + 5, y + 1));
+        app.handle_mouse(mouse(up, x + 5, y + 1));
+        press(&mut app, LARGE, "y");
+        assert_eq!(app.copied.take().as_deref(), Some("\"to\": \"room one\",\n  \"from\""), "body_box = {body_box}");
+        click(&mut app, 2, 3);
+        assert_eq!(app.overlay, Overlay::None);
+    }
 }
 
 /// A long message in pretty format: the list shows its first 200 lines, each cut where it is very

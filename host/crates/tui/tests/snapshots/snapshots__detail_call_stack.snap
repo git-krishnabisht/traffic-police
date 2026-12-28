@@ -41,4 +41,4 @@ expression: "detail(12.0, MEDIUM, init(), \"lll\")"
 │ status?orderId=…     146 B  json      200          329 ms               ▏ │ │                                                            │
 │ recommendations…                      ···          1.90 s               🮋 │ │                                                            │
 ╰───────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────────╯
- ←→ tabs   ↑↓ move   Enter expand/source   / search   y copy   Esc close   ? help                                ⚠ studio inspector present
+ ←→ tabs   ↑↓ move   Enter expand/source   / search   y copy   v select text   Esc close   ? help                ⚠ studio inspector present

@@ -41,4 +41,4 @@ expression: "press(&mut app, MEDIUM, \"4/<C-u>is:crash<Enter><Enter>\")"
 │ checkout                              ···          1.26 s               ▐ ┃ │                   header Authorization · Enter decodes     │
 │ notifications                         ···          500 ms               🮇 ┃ │ Initiating thread DefaultDispatcher-worker-1  id 58 ·      │
 ╰───────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────────╯
- ←→ tabs   ↑↓ move   / search   y copy   Esc close   ? help                                                      ⚠ studio inspector present
+ ←→ tabs   ↑↓ move   / search   y copy   v select text   Esc close   ? help                                      ⚠ studio inspector present
