@@ -32,7 +32,7 @@ Contents
 
 ### Time
 
-- `ts` fields are **device monotonic time in nanoseconds**: `SystemClock.elapsedRealtimeNanos()` (CLOCK_BOOTTIME). It never goes backwards, keeps counting during device suspend, and is shared by every process on the device, so segments from successive processes (`--follow`) share one time axis.
+- `ts` fields are **device monotonic time in nanoseconds**: `SystemClock.elapsedRealtimeNanos()` (CLOCK_BOOTTIME). It never goes backwards, keeps counting during device suspend, and is shared by every process on the device, so segments from successive processes (the app exits and starts again) share one time axis. It begins again when the device is started again: the host then moves the times that follow, so that they go on after the ones before (`ts_offset`, §10).
 - Every duration and graph bucket on the host is computed from `ts`. Wall-clock time is used only for labels: `hello` and `pong` carry a `clock` pair `{ "ts": <ns>, "wall_ms": <System.currentTimeMillis()> }` sampled back to back; the host keeps the latest offset per source.
 - A device time is at most 2^62 ns (about 146 years after boot). The host treats a message with a later `ts` (or a later time in its `clock`, `started_ts`, `marks` or `since`) as malformed, and drops a body chunk whose `offset` plus length passes 2^64 (since 2026-10-07; the fuzz targets found the arithmetic this protects).
 
@@ -102,8 +102,11 @@ Shared value types:
 //   origin: "call"        = captured in EventListener.callStart() on the thread that executed/enqueued the call
 //           "interceptor" = captured in the network interceptor (no listener installed; for enqueue() this is an OkHttp dispatcher thread)
 //           "huc"         = HttpURLConnection, captured on the thread that caused the connection
+//           "isolate"     = Dart code: the isolate that made the request (id: its number)
+//           "page"        = a web page or a worker (id: traffic-police counts them)
 
-// Stack frame (innermost first). f and l are absent when unknown; l < 0 is not sent.
+// Stack frame (innermost first). f and l are absent when unknown; l < 0 is not sent. c is empty for
+// a function without a class (a web page's script).
 { "c": "com.example.api.StatusRepository", "m": "poll", "f": "StatusRepository.kt", "l": 88 }
 
 // Clock pair
@@ -169,6 +172,8 @@ host                                   device
 
 ## 7. Message reference
 
+What an app's Dart code and its web pages request does not come from a runtime in the app: traffic-police reads it from outside (ARCHITECTURE.md §5.16, §5.18) and writes it as these messages itself, so that session files (§10) and `tail --events` have one format. What only those two readers write is marked "host-made" here.
+
 ### 7.1 Device → host events (carry `seq` and `ts`)
 
 #### `req` — request started
@@ -181,7 +186,7 @@ Sent when a transaction starts: OkHttp network-interceptor entry, or the first H
   "method": "GET",
   "url": "https://api.example.com/api/v1/orders/status?orderId=ord_4b67",
   "headers": [["Host", "api.example.com"], ["Accept-Encoding", "gzip"], ["User-Agent", "okhttp/4.12.0"]],
-  "client": { "kind": "okhttp", "version": "4.12.0" },          // kind: "okhttp" | "huc"
+  "client": { "kind": "okhttp", "version": "4.12.0" },          // kind: "okhttp" | "huc" | "grpc"; host-made: "dart:io" | "webview"
   "thread": { "name": "DefaultDispatcher-worker-11", "id": 88, "tid": 5120, "origin": "call" },
   "stack": [ { "c": "com.example.shop.orders.OrderStatusPoller", "m": "poll", "f": "OrderStatusPoller.kt", "l": 41 } ],
   "stack_truncated": false,
@@ -229,6 +234,15 @@ Sent when a transaction starts: OkHttp network-interceptor entry, or the first H
 
 These are the **original** status line and headers as received from the network. If a rule changed them, the `rule` event carries what the app received (§8.5).
 
+#### `headers` — headers as they went over the wire (host-made)
+
+```jsonc
+{ "t": "headers", "seq": 46, "ts": 5822011000000, "txn": 7, "dir": "response", "status": 304,
+  "headers": [["etag", "\"9c1f\""], ["date", "Mon, 28 Dec 2026 10:00:00 GMT"]] }
+```
+
+They replace those of the transaction's `req` or `resp` (`dir`). A WebView says first what a page asked for, or what it was given, and in its own time what went over the wire, with the cookies. `status` is there when that differs from the `resp`'s: a page gets a copy that the server said is still good as a 200, and on the wire it was a 304. A host that does not know the message ignores it.
+
 #### `body_end` — a body finished (or will not be captured further)
 
 ```jsonc
@@ -246,7 +260,8 @@ These are the **original** status line and headers as received from the network.
   - `none`: there is no body (e.g. HEAD, 204, 304, GET without body).
   - `not_captured`: body capture is disabled for this direction (`bytes` still counts).
   - `error`: reading or writing failed; a `fail` event follows or preceded.
-- `decoded` (optional, default `false`; Phase 5): the chunks are after Content-Encoding decoding, because the HTTP client decompressed the body before the capture saw it. Flutter mode sends it for dart:io bodies that dart:io decompressed. The headers stay as received (`content-encoding: gzip`), and the host does not decode the bytes again.
+  - `gone` (host-made): the body went over the network, and its client no longer has it: a web page that went on to another one (`bytes` is how much of it came, `0` when that is not known).
+- `decoded` (optional, default `false`; Phase 5): the chunks are after Content-Encoding decoding, because the HTTP client decompressed the body before the capture saw it. Host-made only: dart:io bodies that dart:io decompressed, and the responses of web pages. The headers stay as received (`content-encoding: gzip`), and the host does not decode the bytes again.
 
 #### `prog` — body progress past the cap
 
@@ -378,7 +393,7 @@ Cumulative `TrafficStats.getUidRxBytes/getUidTxBytes(Process.myUid())` for the a
   "data": { "hook": "okhttp.networkInterceptors" } }
 ```
 
-Codes defined in v1: `started`, `hook_installed`, `hook_failed`, `hook_other_loader` (a second copy of a hooked class in another class loader was left alone), `okhttp_missing`, `okhttp_unsupported_version`, `studio_inspector_present` (Android Studio's network interceptor is also in the chain), `rule_skipped` (e.g. body edit on an encoding the device cannot decode), `body_cap_reached`, `internal_error`. Diagnostics are events: they are buffered (the last 200 separately from transactions) and replayed like everything else.
+Codes defined in v1: `started`, `hook_installed`, `hook_failed`, `hook_other_loader` (a second copy of a hooked class in another class loader was left alone), `okhttp_missing`, `okhttp_unsupported_version`, `studio_inspector_present` (Android Studio's network interceptor is also in the chain), `rule_skipped` (e.g. body edit on an encoding the device cannot decode), `body_cap_reached`, `internal_error`; host-made: `flutter_logging_off` (something else turned dart:io's HTTP logging off). Diagnostics are events: they are buffered (the last 200 separately from transactions) and replayed like everything else.
 
 ### 7.2 Device → host control messages (no `seq`)
 
@@ -388,8 +403,9 @@ Codes defined in v1: `started`, `hook_installed`, `hook_failed`, `hook_other_loa
 {
   "t": "hello",
   "protocol": 1,
-  "runtime": { "version": "0.1.0", "build": "3f2c1ab", "mode": "library" },      // mode: "library" | "attach"
+  "runtime": { "version": "0.1.0", "build": "3f2c1ab", "mode": "library" },      // mode: "library" | "attach"; host-made: "flutter" | "webview"
   "instance": "9d1c7e0f5b2a4c83a1e6f0d2b7c94e51",
+  "part_of": "…",                                   // host-made, optional; see below
   "app": { "package": "com.example.shop", "process": "com.example.shop",
            "pid": 4312, "uid": 10234, "debuggable": true },
   "device": { "api": 35, "release": "15", "manufacturer": "Google", "model": "Pixel 8",
@@ -409,6 +425,8 @@ Codes defined in v1: `started`, `hook_installed`, `hook_failed`, `hook_other_loa
               "capture_response_bodies": true, "stack_depth": 64 }
 }
 ```
+
+`part_of` is the `instance` of another source that this one belongs to: traffic-police reads the Dart code and the web pages of a process beside what captures it, and each is a source of its own (ARCHITECTURE.md §5.18). It is absent from the captured source itself, and from everything a runtime sends.
 
 `buffer` is the replay ring (§6): its limits (`max_txns`; `max_body_bytes`, the memory limit, which counts frames and their overhead), how many transactions it keeps, and their body bytes (`body_bytes`, never more than `max_body_bytes`).
 
@@ -648,6 +666,7 @@ The host derives phases (used by the Overview timing bar and HAR `timings`): que
 
 - Marks may repeat. OkHttp 5's fast fallback races several connection attempts on background threads, so `connect_start` can appear more than once; the host uses the earliest start and the latest matching end, and never correlates marks by thread.
 - Marks recorded before a transaction exists (DNS and connect happen in OkHttp's `ConnectInterceptor`, before network interceptors) travel in `req.marks`. After a redirect, the connection marks of the second hop belong to the second transaction.
+- A web page's marks are the timing that its DevTools give with the response: `dnsStart` and `dnsEnd`, `connectStart` and `connectEnd`, `sslStart` and `sslEnd`, `sendStart` and `sendEnd` (the request's headers), `receiveHeadersStart` (from newer WebViews) and `receiveHeadersEnd`. On a connection that was there already, `conn_acquired` is at `sendStart`. dart:io's are described in ARCHITECTURE.md §5.16.
 - Unknown mark names are ignored by the host (additions do not change the protocol version).
 
 ## 10. Session files
@@ -665,12 +684,13 @@ Frame types inside the gzip stream:
 |---:|---|
 | 1, 2 | Device frames exactly as received (§4, §5), except `hello`, which is kept in the source record |
 | 16 | JSON `{"t":"session", "format":1, "created_wall_ms":…, "host":{"name":"traffic-police","version":…}, "filter":null}` — the first frame. `filter` is null in format 1 |
-| 17 | JSON `{"t":"source", "source":N, "device":{"label":…, "serial":…}, "hello":{…the hello as received…}, "resumed":false}` — source N starts: a process the host connected to. `"resumed":true` means the host reconnected to the same process (same `instance`) and kept the source; the frames that follow continue it. The short form `{"t":"source", "source":N}` switches back to a source already started. Device frames belong to the source of the latest type-17 frame |
-| 18 | JSON `{"t":"source_end", "source":N, "ts":…, "reason":"the app exited"}` — `reason` is text for people |
+| 17 | JSON `{"t":"source", "source":N, "device":{"label":…, "serial":…}, "hello":{…the hello as received…}, "resumed":false}` — source N starts: a process the host connected to. `"resumed":true` means the host reconnected to the same process (same `instance`) and kept the source; the frames that follow continue it. The short form `{"t":"source", "source":N}` switches back to a source already started. Device frames belong to the source of the latest type-17 frame. `"ts_offset":…` (nanoseconds; left out when 0) is what this source's times are moved by: its device was started again after the sources before it, so its clock began again, or another device took its place |
+| 18 | JSON `{"t":"source_end", "source":N, "ts":…, "reason":"the app exited"}` — `reason` is text for people, `ts` the device's time |
 | 19 | JSON `{"t":"annotations", "pins":[{"source":N,"txn":T}], "markers":[{"at":…,"kind":"pause","label":…}], "notes":{}}` — written when a recording finishes; may repeat, and the last one wins. Marker kinds: `pause`, `resume`, `note` |
-| 20 | JSON `{"t":"log", "info":{"device":…, "package":…, "uid":…, "processes":[[pid, name], …]}, "lines":[[ts, wall_ms, pid, tid, uid, level, buffer, tag, message], …]}` — the device's log (Logdawg, ARCHITECTURE.md 5.17), before the annotations: `info` in the first frame, then lines in batches of up to 2,000 lines and 4 MiB. `ts` is the device time of the requests, `uid` may be null, `level` is logcat's letter (`V` … `A`), `buffer` logcat's id. Readers skip a line that is not one; readers before type 20 skip the frames |
+| 20 | JSON `{"t":"log", "info":{"device":…, "package":…, "uid":…, "processes":[[pid, name], …]}, "lines":[[ts, wall_ms, pid, tid, uid, level, buffer, tag, message], …]}` — the device's log (Logdawg, ARCHITECTURE.md 5.17), before the annotations: `info` in the first frame, then lines in batches of up to 2,000 lines and 4 MiB. `ts` is on the session's line of time, as the requests are once `ts_offset` is added, `uid` may be null, `level` is logcat's letter (`V` … `A`), `buffer` logcat's id. Readers skip a line that is not one; readers before type 20 skip the frames |
 
 - Source numbers are the writing host's; a reader gives sources its own numbers (pins are mapped along).
+- All times of a session are on one line, so that what came later is later on it, also after the device was started again. The frames, the `hello` and the end of a source are as the device sent them, and a reader adds the source's `ts_offset` to each of their times. The log's lines (type 20) and the markers (type 19) are on that line already. A reader that does not know `ts_offset` (up to 0.5.3) shows such a source at its device's own times.
 - The log (type 20) comes from the UI's `e` menu: all of it, or with some requests the lines from the first one's start to the last one's end.
 - A file saved from the UI's `e` menu, or by `traffic-police record --filter`, may hold only some requests: it keeps every source record and every frame that belongs to no request (clock, traffic, diagnostics), and only the chosen requests' frames.
 - A reader keeps everything before a truncated gzip stream or frame, and says the recording was cut short (a crash, or a full disk).
@@ -716,6 +736,7 @@ Verified against `platform/packages/modules/adb` (Android 17), older `system/cor
 | Debuggable processes (Android 12+, device feature `track_app`) | `track-app` | `<hex4><AppProcesses proto>` per change: `pid`, `debuggable`, `profileable`, `architecture` (e.g. `arm64`); with feature `app_info` (Android 15+ adbd) also `user_id`, `process_name`, `package_names`, `waiting_for_debugger`, `uid`. A new list is pushed when a process starts, updates, or dies. Never write |
 | Debuggable processes (fallback) | `track-jdwp` | `<hex4>` + `pid\n` lines per change. Names come from `cat /proc/<pid>/cmdline` over shell |
 | A debuggable process's static field (Flutter mode, ARCHITECTURE.md §5.16) | `jdwp:<pid>` | `JDWP-Handshake` (14 bytes) both ways, then JDWP packets: `VirtualMachine` `IDSizes` and `ClassesBySignature`, `ReferenceType` `Fields` and `GetValues`, `StringReference` `Value`, and `VirtualMachine` `Dispose` to end. Nothing is suspended. One debugger at a time: with another attached, Android 8 closes the connection and later versions leave it without an answer (the host waits 2 s). The process sends commands of its own in between, which are skipped |
+| The connection to an app's Dart VM service or to the DevTools of its WebViews (ARCHITECTURE.md §5.16, §5.18) | `tcp:<port>`, `localabstract:webview_devtools_remote_<pid>` | The raw stream, without a forward: an HTTP upgrade (`/<auth code>/ws`, `/devtools/browser`), then WebSocket messages |
 | Push a file | `sync:` | `SEND le32(len) "<path>,<decimal mode>"`, then `DATA le32(n ≤ 65,536) <bytes>`…, then `DONE le32(mtime)`; reply `OKAY 00000000` or `FAIL le32(n) <msg>` (after a FAIL, drop the connection). `QUIT 00000000` ends the session. `STAT` checks existence (16 bytes, all zero when missing) |
 
 **Attach mode's shell commands** (ARCHITECTURE.md §4.7.6), all over `shell,v2`:
@@ -770,7 +791,8 @@ Verified against `platform/packages/modules/adb` (Android 17), older `system/cor
 ```
 
 - `start` is null when the source sent no wall clock; `status` and `response` are null when no response arrived. Timing phases that did not happen (or were not observed) are `-1`.
-- `stack` holds the initiating stack, innermost first, as `class.method(file:line)`; `"stack_truncated":true` is added when the runtime cut it at its depth limit.
+- `stack` holds the initiating stack, innermost first, as `class.method(file:line)` (for a web page's script `function(file:line)`); `"stack_truncated":true` is added when the runtime cut it at its depth limit.
+- `client` names what made the request, with its version when that is known: `okhttp/4.12.0`, `huc`, `grpc/1.84.0`, `dart:io/3.12.2`, `webview/151.0.7922.199`.
 - A failed transaction adds `"failure":{"class":…,"message":…,"phase":…,"canceled":…,"simulated":…}`; `simulated` is true when a rule's `fail` action threw it.
 - `rules` lists the ids of the rules that applied, each once. When they changed the response, `status` and `response` are what the app received, and `original` adds the response as the network gave it, in the same form plus its `status`.
 - `--bodies` adds `request.body` and `response.body` as `{"text": …}` for UTF-8 text or `{"base64": …}` otherwise (after Content-Encoding decoding).
@@ -786,4 +808,4 @@ Verified against `platform/packages/modules/adb` (Android 17), older `system/cor
 {"v":1,"type":"source_end","source":0,"ts":5809000000000,"reason":"the app exited"}
 ```
 
-`msg` is a device message (§7) exactly as received, `pong` included. Body lines carry sizes; with `--bodies` they add `"base64"` with the chunk's bytes (as captured, still Content-Encoded). `source` numbers are the host's and match the `id` prefix of `txn` lines.
+`msg` is a device message (§7) exactly as received, `pong` included. When the device was started again meanwhile (`--follow`), the source line of the app's next process has `"ts_offset":…`: added to that source's times (its messages', its bodies' and its end's), it puts them after those of the sources before it (§10). Body lines carry sizes; with `--bodies` they add `"base64"` with the chunk's bytes (as captured, still Content-Encoded). `source` numbers are the host's and match the `id` prefix of `txn` lines.

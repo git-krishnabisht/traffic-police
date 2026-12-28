@@ -10,16 +10,16 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use bytes::Bytes;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use traffic_police_proto::BodyDir;
-use traffic_police_proto::frame::{BodyChunk, Frame, MAX_CHUNK_BYTES};
+use traffic_police_proto::frame::Frame;
 use traffic_police_proto::msg::{
     self, Addr, CaptureConfig, ClientInfo, Conn, DeviceMsg, ErrorInfo, Headers, ReqBodyInfo, ThreadInfo,
 };
 
 use crate::clock::Timeline;
+use crate::made::Writer;
 
 /// What one entry has sent so far.
 #[derive(Debug, Default)]
@@ -178,10 +178,11 @@ impl<'de> Visitor<'de> for BodySeed {
 pub struct Translator {
     /// The profile's times are the device's wall clock, in µs.
     pub clock: Timeline,
-    capture: CaptureConfig,
+    w: Writer,
     /// The Dart version, for each transaction's `client`.
-    dart: Option<String>,
-    seq: u64,
+    pub dart: Option<String>,
+    /// The package whose requests are left out: a capture beside this one has them.
+    leave: Option<&'static str>,
     next_txn: u64,
     entries: HashMap<(String, String), Entry>,
     /// Isolate id → its name and number (the `thread` of its requests).
@@ -233,12 +234,12 @@ fn error_info(text: &str) -> ErrorInfo {
 }
 
 impl Translator {
-    pub fn new(clock: Timeline, capture: CaptureConfig, dart: Option<String>) -> Translator {
+    pub fn new(clock: Timeline, capture: CaptureConfig) -> Translator {
         Translator {
             clock,
-            capture,
-            dart,
-            seq: 0,
+            w: Writer::new(capture),
+            dart: None,
+            leave: None,
             next_txn: 1,
             entries: HashMap::new(),
             isolates: HashMap::new(),
@@ -255,31 +256,14 @@ impl Translator {
         self.isolates.insert(id.to_string(), (name.to_string(), number));
     }
 
-    fn next_seq(&mut self) -> u64 {
-        self.seq += 1;
-        self.seq
-    }
-
-    fn json(&mut self, m: DeviceMsg) -> Frame {
-        Frame::Json(Bytes::from(serde_json::to_vec(&m).expect("a device message serializes")))
-    }
-
-    fn mark(&mut self, txn: u64, ts: u64, name: &str, out: &mut Vec<Frame>) {
-        let seq = self.next_seq();
-        out.push(self.json(DeviceMsg::Mark(msg::Mark { seq, ts, txn, m: name.into() })));
+    /// Leaves out the requests that `package` made: the app's capture has them as well.
+    pub fn leave_out(&mut self, package: &'static str) {
+        self.leave = Some(package);
     }
 
     /// A diagnostic, as the runtime would send it.
     pub fn diag(&mut self, ts: u64, level: &str, code: &str, message: &str) -> Frame {
-        let seq = self.next_seq();
-        self.json(DeviceMsg::Diag(msg::Diag {
-            seq,
-            ts,
-            level: level.into(),
-            code: code.into(),
-            message: message.into(),
-            data: None,
-        }))
+        self.w.diag(ts, level, code, message)
     }
 
     fn conn(&mut self, info: &Value) -> Option<Conn> {
@@ -305,6 +289,9 @@ impl Translator {
             let txn = self.next_txn;
             self.next_txn += 1;
             self.entries.insert(key.clone(), Entry { txn, ..Entry::default() });
+        }
+        if self.leave.is_some() && e["request"]["connectionInfo"]["package"].as_str() == self.leave {
+            self.entries.get_mut(&key).expect("present").finished = true;
         }
         let (txn, req_sent, finished) = {
             let en = &self.entries[&key];
@@ -350,7 +337,7 @@ impl Translator {
                 marks.push(("connect_start".to_string(), start));
             }
             marks.extend(events.iter().map(|(t, m)| (m.to_string(), *t)));
-            let seq = self.next_seq();
+            let seq = self.w.next_seq();
             let req = DeviceMsg::Req(msg::Req {
                 seq,
                 ts: start,
@@ -368,7 +355,7 @@ impl Translator {
                     name: format!("isolate {thread_name}"),
                     id: thread_id,
                     tid: None,
-                    origin: Some("call".into()),
+                    origin: Some("isolate".into()),
                 }),
                 stack: Vec::new(),
                 stack_truncated: false,
@@ -381,14 +368,14 @@ impl Translator {
                 marks,
                 conn,
             });
-            out.push(self.json(req));
+            out.push(self.w.json(req));
             let en = self.entries.get_mut(&key).expect("present");
             en.req = true;
             en.events = event_count;
         } else {
             let done = self.entries[&key].events;
             for (t, m) in events.iter().skip(done) {
-                self.mark(txn, *t, m, out);
+                self.w.mark(txn, *t, m, out);
             }
             self.entries.get_mut(&key).expect("present").events = event_count.max(done);
         }
@@ -397,14 +384,14 @@ impl Translator {
             && !self.entries[&key].req_ended
         {
             let t = self.ts(end);
-            self.mark(txn, t, "req_body_end", out);
+            self.w.mark(txn, t, "req_body_end", out);
             self.entries.get_mut(&key).expect("present").req_ended = true;
         }
 
         if has_status && !self.entries[&key].resp {
             let at = self.ts(response["startTime"].as_i64().or(e["startTime"].as_i64()).unwrap_or(0));
             let conn = self.conn(&response["connectionInfo"]);
-            let seq = self.next_seq();
+            let seq = self.w.next_seq();
             let resp = DeviceMsg::Resp(msg::Resp {
                 seq,
                 ts: at,
@@ -415,8 +402,8 @@ impl Translator {
                 headers: pairs(&response["headers"]),
                 conn,
             });
-            out.push(self.json(resp));
-            self.mark(txn, at, "resp_headers_end", out);
+            out.push(self.w.json(resp));
+            self.w.mark(txn, at, "resp_headers_end", out);
             self.entries.get_mut(&key).expect("present").resp = true;
         }
 
@@ -426,66 +413,9 @@ impl Translator {
         ended
     }
 
-    /// What of each body (request, response) a fetch keeps: the capture cap, or nothing for a
-    /// direction not captured (its size is still counted).
+    /// What of each body (request, response) a fetch keeps.
     pub fn body_caps(&self) -> (usize, usize) {
-        let cap = usize::try_from(self.capture.body_cap).unwrap_or(usize::MAX);
-        let of = |on: bool| if on { cap } else { 0 };
-        (of(self.capture.capture_request_bodies), of(self.capture.capture_response_bodies))
-    }
-
-    /// The bytes of one body as frames: in the capture cap, the rest counted. Returns what was
-    /// captured.
-    fn body(&mut self, txn: u64, dir: BodyDir, ts: u64, bytes: &[u8], capture: bool, out: &mut Vec<Frame>) -> u64 {
-        if !capture {
-            return 0;
-        }
-        let keep = bytes.len().min(usize::try_from(self.capture.body_cap).unwrap_or(usize::MAX));
-        for (i, piece) in bytes[..keep].chunks(MAX_CHUNK_BYTES).enumerate() {
-            let seq = self.next_seq();
-            out.push(Frame::Body(BodyChunk {
-                seq,
-                txn,
-                dir,
-                ts,
-                offset: (i * MAX_CHUNK_BYTES) as u64,
-                data: Bytes::copy_from_slice(piece),
-            }));
-        }
-        keep as u64
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn body_end(
-        &mut self,
-        txn: u64,
-        dir: BodyDir,
-        ts: u64,
-        total: u64,
-        captured: u64,
-        capture: bool,
-        decoded: bool,
-    ) -> Frame {
-        let state = if total == 0 {
-            "none"
-        } else if !capture {
-            "not_captured"
-        } else if captured < total {
-            "truncated"
-        } else {
-            "complete"
-        };
-        let seq = self.next_seq();
-        self.json(DeviceMsg::BodyEnd(msg::BodyEnd {
-            seq,
-            ts,
-            txn,
-            dir,
-            bytes: total,
-            captured,
-            state: state.into(),
-            decoded: decoded && total > 0,
-        }))
+        (self.w.cap(BodyDir::Request), self.w.cap(BodyDir::Response))
     }
 
     /// The entry as `getHttpProfileRequest` returns it, with its bodies (see [`read_full`]):
@@ -508,10 +438,8 @@ impl Translator {
         let response = &full["response"];
         let start = full["startTime"].as_i64().unwrap_or(0);
         let req_at = self.ts(full["endTime"].as_i64().unwrap_or(start));
-        let capture_req = self.capture.capture_request_bodies;
-        let got = self.body(txn, BodyDir::Request, req_at, &f.request_body.bytes, capture_req, out);
-        let end = self.body_end(txn, BodyDir::Request, req_at, f.request_body.len, got, capture_req, false);
-        out.push(end);
+        let sent = &f.request_body;
+        self.w.body(txn, BodyDir::Request, req_at, &sent.bytes, sent.len, false, out);
 
         let resp_at = self.ts(response["endTime"].as_i64().or(response["startTime"].as_i64()).unwrap_or(start));
         let request_error = request["error"].as_str().map(str::to_string);
@@ -520,14 +448,12 @@ impl Translator {
         let upgraded = response["statusCode"].as_u64() == Some(101)
             && response_error.as_deref().is_some_and(|e| e.contains("detached") || e.contains("upgraded"));
         if response["statusCode"].as_u64().is_some() {
-            let capture_resp = self.capture.capture_response_bodies;
-            let got = self.body(txn, BodyDir::Response, resp_at, &f.response_body.bytes, capture_resp, out);
             let state = response["compressionState"].as_str().unwrap_or_default();
             let decoded = state.ends_with("decompressed");
-            let end = self.body_end(txn, BodyDir::Response, resp_at, f.response_body.len, got, capture_resp, decoded);
-            out.push(end);
+            let got = &f.response_body;
+            self.w.body(txn, BodyDir::Response, resp_at, &got.bytes, got.len, decoded, out);
         }
-        let seq = self.next_seq();
+        let seq = self.w.next_seq();
         let last = match (&request_error, &response_error) {
             (_, Some(_)) if upgraded => None,
             (Some(e), _) => {
@@ -551,7 +477,7 @@ impl Translator {
                 grpc: None,
             }),
         };
-        out.push(self.json(m));
+        out.push(self.w.json(m));
         let en = self.entries.get_mut(&key).expect("present");
         en.finished = true;
         en.ending = false;
@@ -604,7 +530,8 @@ mod tests {
     /// A GET as dart:io reports it over three polls: sent, answered, done.
     #[test]
     fn a_dart_io_get_becomes_one_transaction() {
-        let mut t = Translator::new(clock(1_790_000_000_000_000_000), CaptureConfig::default(), Some("3.13.5".into()));
+        let mut t = Translator::new(clock(1_790_000_000_000_000_000), CaptureConfig::default());
+        t.dart = Some("3.13.5".into());
         t.isolate("isolates/1", "main", 1);
         let base = json!({ "type": "@HttpProfileRequest", "id": "-42", "isolateId": "isolates/1", "method": "GET",
             "uri": "https://api.example.com/v1/orders?id=4b67", "startTime": 1_790_000_000_950_000i64,
@@ -672,7 +599,7 @@ mod tests {
 
     #[test]
     fn errors_fail_and_an_upgrade_is_done() {
-        let mut t = Translator::new(clock(0), CaptureConfig::default(), None);
+        let mut t = Translator::new(clock(0), CaptureConfig::default());
         let failed = json!({ "id": "7", "isolateId": "isolates/1", "method": "GET", "uri": "https://nope.invalid/",
             "startTime": 1000, "endTime": 2000,
             "request": { "error": "SocketException: Failed host lookup: 'nope.invalid'" } });
@@ -696,7 +623,7 @@ mod tests {
     #[test]
     fn bodies_over_the_cap_are_cut_and_counted() {
         let cfg = CaptureConfig { body_cap: 100_000, ..CaptureConfig::default() };
-        let mut t = Translator::new(clock(0), cfg, None);
+        let mut t = Translator::new(clock(0), cfg);
         let body: Vec<u8> = (0..150_000u32).map(|i| (i % 7) as u8).collect();
         let e = json!({ "id": "9", "isolateId": "isolates/1", "method": "POST", "uri": "http://10.0.2.2:8080/up",
             "startTime": 1, "endTime": 2, "request": { "headers": {}, "contentLength": 150000 },
@@ -718,12 +645,30 @@ mod tests {
         );
     }
 
+    /// Beside an agent, a request that a Dart package makes through OkHttp is there already.
+    #[test]
+    fn requests_of_a_package_can_be_left_out() {
+        let mut t = Translator::new(clock(0), CaptureConfig::default());
+        t.leave_out("package:ok_http");
+        let entry = |id: &str, package: &str| {
+            json!({ "id": id, "isolateId": "isolates/1", "method": "GET", "uri": "https://api.example.com/", "startTime": 1,
+                "endTime": 2, "request": { "headers": {}, "connectionInfo": { "package": package, "client": "x" } },
+                "response": { "statusCode": 200, "startTime": 3, "endTime": 4, "headers": {} } })
+        };
+        let mut out = Vec::new();
+        assert!(!t.update(&entry("1", "package:ok_http"), &mut out) && out.is_empty());
+        t.finish(&fetched(&t, &entry("1", "package:ok_http")), &mut out);
+        assert!(out.is_empty(), "{:?}", msgs(&out));
+        assert!(t.update(&entry("2", "package:cronet_http"), &mut out));
+        assert_eq!(msgs(&out)[0], "req");
+    }
+
     /// A body arrives as an array of numbers, about four bytes of JSON a byte: it is read straight
     /// into bytes up to the cap and counted past it, and nothing of it stays in the entry.
     #[test]
     fn bodies_are_read_as_bytes_up_to_the_cap() {
         let cfg = CaptureConfig { body_cap: 1 << 20, capture_request_bodies: false, ..CaptureConfig::default() };
-        let t = Translator::new(clock(0), cfg, None);
+        let t = Translator::new(clock(0), cfg);
         let body: Vec<u8> = (0..3 << 20).map(|i: u32| (i % 251) as u8).collect();
         let entry = json!({ "id": "9", "isolateId": "isolates/1", "method": "POST", "uri": "http://10.0.2.2:8080/up",
             "requestBody": [1, 2, 3], "responseBody": body, "response": { "statusCode": 200 } });

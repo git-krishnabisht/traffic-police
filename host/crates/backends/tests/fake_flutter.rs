@@ -4,391 +4,36 @@
 //! isolate paused in a debugger, connections that drop, a device clock that is set, DDS in front
 //! of the VM service, an app too old, and the app's exit. No device or Flutter app is needed.
 
-use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+#[path = "fakes/harness.rs"]
+mod harness;
+#[path = "fakes/vm.rs"]
+mod vm;
+
+use std::collections::HashSet;
 use std::time::Duration;
 
-use bytes::BytesMut;
-use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use harness::{Harness, live};
+use serde_json::json;
 use tokio::time::Instant;
 use traffic_police_adb::{AdbError, StaticString};
-use traffic_police_backends::flutter::{self, ws};
-use traffic_police_backends::{DeviceTarget, run_device};
+use traffic_police_backends::{DeviceTarget, flutter};
 use traffic_police_core::backend::{BackendCommand, ConnectionStatus};
 use traffic_police_core::decode::decode_body;
 use traffic_police_core::model::TxnState;
 use traffic_police_core::store::SessionStore;
 use traffic_police_fakeadb::FakeAdb;
+use vm::{FakeVm, MAIN, PID, TOKEN, get_entry, post_entry, serve_get, serve_get_now, serve_get_of};
 
 const SERIAL: &str = "fake-1";
 const PACKAGE: &str = "com.example.flutter_shop";
-const PID: u32 = 4321;
 const DEVICE_PORT: u16 = 41_000;
-const TOKEN: &str = "Wq9tyH3o9fo=";
 /// The address on the device, as the app logs it and as Flutter's engine keeps it.
 const ADDRESS: &str = "http://127.0.0.1:41000/Wq9tyH3o9fo=/";
 const ENGINE: &str = "io.flutter.embedding.engine.FlutterJNI";
-const MAIN: &str = "isolates/77";
 const WORKER: &str = "isolates/78";
-
-/// What the fake VM service answers, and what it was asked.
-struct VmState {
-    token: String,
-    /// Answers the upgrade with a redirect there (DDS owns this VM service).
-    redirect: Option<String>,
-    dart_io_major: u64,
-    /// The profile's requests; every poll returns them all (`updatedSince` is inclusive, so a
-    /// client sees entries again and must not repeat itself), but one with `updated` only to
-    /// those who ask since then.
-    requests: Vec<Value>,
-    /// Its clock, the device's: since when it runs, and how far it was set, in seconds.
-    started: Instant,
-    clock_set: i64,
-    /// `getHttpProfileRequest` answers, by id.
-    full: HashMap<String, Value>,
-    calls: Vec<(String, Value)>,
-    /// HTTP logging by isolate (off until a client turns it on, as in dart:io).
-    logging: HashMap<String, bool>,
-    /// Id and name of the app's isolates.
-    isolates: Vec<(&'static str, &'static str)>,
-    /// Isolates a debugger paused: what they are asked is answered once they go on.
-    paused: HashSet<&'static str>,
-    /// Bodies are asked for and do not come.
-    keep_bodies: bool,
-}
-
-impl VmState {
-    /// The wall clock now, in µs.
-    fn now(&self) -> i64 {
-        (1_790_000_000 + self.clock_set) * 1_000_000 + self.started.elapsed().as_micros() as i64
-    }
-
-    fn waits(&self, req: &Value) -> bool {
-        req["params"]["isolateId"].as_str().is_some_and(|i| self.paused.contains(i))
-            || (self.keep_bodies && req["method"] == "ext.dart.io.getHttpProfileRequest")
-    }
-}
-
-struct FakeVm {
-    addr: SocketAddr,
-    state: Arc<Mutex<VmState>>,
-    /// Drops every connection; for good when true (the app exited).
-    stop: watch::Sender<bool>,
-    /// Bumped for what waited to be looked at again.
-    changed: watch::Sender<u64>,
-}
-
-impl FakeVm {
-    async fn start(token: &str) -> FakeVm {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let state = Arc::new(Mutex::new(VmState {
-            token: token.into(),
-            redirect: None,
-            dart_io_major: 4,
-            requests: Vec::new(),
-            started: Instant::now(),
-            clock_set: 0,
-            full: HashMap::new(),
-            calls: Vec::new(),
-            logging: HashMap::new(),
-            isolates: vec![(MAIN, "main")],
-            paused: HashSet::new(),
-            keep_bodies: false,
-        }));
-        let (stop, stop_rx) = watch::channel(false);
-        let (changed, changed_rx) = watch::channel(0);
-        let st = state.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((s, _)) = listener.accept().await else { return };
-                let (st, mut stop, mut changed) = (st.clone(), stop_rx.clone(), changed_rx.clone());
-                if *stop.borrow_and_update() {
-                    continue;
-                }
-                tokio::spawn(async move {
-                    let _ = serve(s, st, &mut stop, &mut changed).await;
-                });
-            }
-        });
-        FakeVm { addr, state, stop, changed }
-    }
-
-    fn set(&self, f: impl FnOnce(&mut VmState)) {
-        f(&mut self.state.lock().unwrap());
-        self.changed.send_modify(|n| *n += 1);
-    }
-
-    /// Its connections drop, and it goes on.
-    fn hang_up(&self) {
-        self.stop.send_replace(false);
-    }
-
-    fn calls(&self, method: &str) -> Vec<Value> {
-        self.state.lock().unwrap().calls.iter().filter(|(m, _)| m == method).map(|(_, p)| p.clone()).collect()
-    }
-
-    async fn until_called(&self, what: &str, done: impl Fn(&FakeVm) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !done(self) {
-            assert!(
-                Instant::now() < deadline,
-                "the VM service was not asked {what}: {:?}",
-                self.state.lock().unwrap().calls
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-}
-
-async fn serve(
-    mut s: TcpStream,
-    state: Arc<Mutex<VmState>>,
-    stop: &mut watch::Receiver<bool>,
-    changed: &mut watch::Receiver<u64>,
-) -> std::io::Result<()> {
-    let mut buf = BytesMut::new();
-    let end = loop {
-        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i + 4;
-        }
-        if s.read_buf(&mut buf).await? == 0 {
-            return Ok(());
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
-    let _ = buf.split_to(end);
-    let (token, redirect) = {
-        let st = state.lock().unwrap();
-        (st.token.clone(), st.redirect.clone())
-    };
-    if let Some(to) = redirect {
-        let r = format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n");
-        return s.write_all(r.as_bytes()).await;
-    }
-    // the VM service checks the auth code and the Host
-    let host_ok = head.lines().any(|l| l.to_ascii_lowercase().starts_with("host: 127.0.0.1:"));
-    if !head.starts_with(&format!("GET /{token}/ws HTTP/1.1")) || !host_ok {
-        return s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
-    }
-    s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n")
-        .await?;
-    let mut asked: Vec<Value> = Vec::new();
-    loop {
-        while let Some(f) = ws::decode(&mut buf)? {
-            if f.opcode == ws::OP_CLOSE {
-                return Ok(());
-            }
-            if f.opcode != ws::OP_TEXT {
-                continue;
-            }
-            let req: Value = serde_json::from_slice(&f.payload).expect("JSON-RPC");
-            let method = req["method"].as_str().unwrap_or_default().to_string();
-            state.lock().unwrap().calls.push((method, req["params"].clone()));
-            asked.push(req);
-        }
-        let (wait, now): (Vec<Value>, Vec<Value>) = {
-            let st = state.lock().unwrap();
-            asked.into_iter().partition(|req| st.waits(req))
-        };
-        asked = wait;
-        for req in now {
-            let reply = answer(&state, &req);
-            // a long answer goes in two fragments, as servers may send it
-            let text = reply.to_string();
-            let (a, b) = text.split_at(text.len() / 2);
-            let mut first = ws::encode(ws::OP_TEXT, a.as_bytes(), None);
-            first[0] &= 0x7f; // not the last fragment
-            s.write_all(&first).await?;
-            s.write_all(&ws::encode(ws::OP_CONTINUATION, b.as_bytes(), None)).await?;
-        }
-        tokio::select! {
-            n = s.read_buf(&mut buf) => if n? == 0 { return Ok(()) },
-            _ = changed.changed() => {}
-            _ = stop.changed() => return Ok(()),
-        }
-    }
-}
-
-fn answer(state: &Mutex<VmState>, req: &Value) -> Value {
-    let mut st = state.lock().unwrap();
-    let result = match req["method"].as_str().unwrap_or_default() {
-        "getVM" => {
-            let isolates: Vec<Value> = st
-                .isolates
-                .iter()
-                .map(|(id, name)| {
-                    let number = id.trim_start_matches("isolates/");
-                    json!({ "type": "@Isolate", "id": id, "number": number, "name": name, "isSystemIsolate": false })
-                })
-                .collect();
-            json!({ "type": "VM", "version": "3.13.5 (stable) (Tue Sep 30 12:00:00 2026 +0000) on \"android_arm64\"",
-            "pid": PID, "isolates": isolates })
-        }
-        "streamListen" => json!({ "type": "Success" }),
-        "ext.dart.io.getVersion" => json!({ "type": "Version", "major": st.dart_io_major, "minor": 0 }),
-        "ext.dart.io.httpEnableTimelineLogging" => {
-            let iso = req["params"]["isolateId"].as_str().unwrap_or_default().to_string();
-            if let Some(on) = req["params"]["enabled"].as_bool() {
-                st.logging.insert(iso.clone(), on);
-            }
-            json!({ "type": "HttpTimelineLoggingState", "enabled": st.logging.get(&iso).copied().unwrap_or(false) })
-        }
-        "ext.dart.io.getHttpProfile" => {
-            let since = req["params"]["updatedSince"].as_i64();
-            let updated = |r: &Value| since.is_none_or(|t| r["updated"].as_i64().is_none_or(|u| u >= t));
-            let of_it: Vec<&Value> =
-                st.requests.iter().filter(|r| r["isolateId"] == req["params"]["isolateId"] && updated(r)).collect();
-            json!({ "type": "HttpProfile", "timestamp": st.now(), "requests": of_it })
-        }
-        "ext.dart.io.getHttpProfileRequest" => match st.full.get(req["params"]["id"].as_str().unwrap_or_default()) {
-            Some(f) => f.clone(),
-            None => {
-                return json!({ "jsonrpc": "2.0", "id": req["id"], "error": { "code": -32602, "message": "Invalid params",
-                    "data": { "details": "Unable to find request" } } });
-            }
-        },
-        _ => {
-            return json!({ "jsonrpc": "2.0", "id": req["id"], "error": { "code": -32601, "message": "Method not found" } });
-        }
-    };
-    json!({ "jsonrpc": "2.0", "id": req["id"], "result": result })
-}
-
-/// A GET as dart:io profiles it once it is done: gzip on the wire, decompressed for the app.
-fn get_entry() -> Value {
-    json!({ "type": "@HttpProfileRequest", "id": "-8392571130443811", "isolateId": "isolates/77", "method": "GET",
-        "uri": "https://api.example.com/v1/items?page=2", "startTime": 1_790_000_050_000_000i64,
-        "endTime": 1_790_000_050_020_000i64,
-        "events": [{ "timestamp": 1_790_000_050_010_000i64, "event": "Connection established" },
-                   { "timestamp": 1_790_000_050_010_050i64, "event": "Request sent" },
-                   { "timestamp": 1_790_000_050_200_000i64, "event": "Waiting (TTFB)" },
-                   { "timestamp": 1_790_000_050_230_000i64, "event": "Content Download" }],
-        "request": { "headers": { "user-agent": ["Dart/3.13 (dart:io)"], "accept-encoding": ["gzip"], "host": ["api.example.com"] },
-                     "connectionInfo": { "localPort": 40512, "remoteAddress": "203.0.113.10", "remotePort": 443 },
-                     "contentLength": 0, "method": "GET", "uri": "https://api.example.com/v1/items?page=2" },
-        "response": { "startTime": 1_790_000_050_200_100i64, "statusCode": 200, "reasonPhrase": "OK",
-                      "headers": { "content-type": ["application/json; charset=utf-8"], "content-encoding": ["gzip"] },
-                      "compressionState": "HttpClientResponseCompressionState.decompressed",
-                      "connectionInfo": { "localPort": 40512, "remoteAddress": "203.0.113.10", "remotePort": 443 },
-                      "contentLength": -1, "redirects": [], "endTime": 1_790_000_050_230_000i64 } })
-}
-
-/// A POST still being sent: dart:io has no `request` for it yet.
-fn post_entry() -> Value {
-    json!({ "type": "@HttpProfileRequest", "id": "17", "isolateId": "isolates/77", "method": "POST",
-        "uri": "http://10.0.2.2:9/v1/events", "startTime": 1_790_000_060_000_000i64, "events": [] })
-}
-
-fn serve_get(vm: &FakeVm) {
-    serve_get_of(vm, MAIN, "-8392571130443811");
-    vm.state.lock().unwrap().requests.push(post_entry());
-}
-
-/// The GET, as `isolate` made it.
-fn serve_get_of(vm: &FakeVm, isolate: &str, id: &str) {
-    let mut entry = get_entry();
-    entry["isolateId"] = json!(isolate);
-    entry["id"] = json!(id);
-    let mut full = entry.clone();
-    full["type"] = json!("HttpProfileRequest");
-    full["requestBody"] = json!([]);
-    full["responseBody"] = json!(br#"{"items":[1,2]}"#.to_vec());
-    let mut st = vm.state.lock().unwrap();
-    st.full.insert(id.into(), full);
-    st.requests.push(entry);
-}
-
-/// The GET as `isolate` made it, which ended just now by the app's clock.
-fn serve_get_now(vm: &FakeVm, isolate: &str, id: &str) {
-    fn shift(v: &mut Value, us: i64) {
-        match v {
-            Value::Object(o) => {
-                for (key, v) in o {
-                    match (key.as_str(), v.as_i64()) {
-                        ("startTime" | "endTime" | "timestamp", Some(t)) => *v = json!(t + us),
-                        _ => shift(v, us),
-                    }
-                }
-            }
-            Value::Array(a) => a.iter_mut().for_each(|v| shift(v, us)),
-            _ => {}
-        }
-    }
-    serve_get_of(vm, isolate, id);
-    let mut st = vm.state.lock().unwrap();
-    let now = st.now();
-    let ended = get_entry()["response"]["endTime"].as_i64().unwrap();
-    let mut entry = st.requests.pop().unwrap();
-    shift(&mut entry, now - ended);
-    entry["updated"] = json!(now);
-    shift(st.full.get_mut(id).unwrap(), now - ended);
-    st.requests.push(entry);
-}
-
-struct Harness {
-    store: SessionStore,
-    events: mpsc::Receiver<Vec<traffic_police_core::SessionEvent>>,
-    status: watch::Receiver<ConnectionStatus>,
-    commands: Option<mpsc::UnboundedSender<BackendCommand>>,
-    task: tokio::task::JoinHandle<()>,
-}
 
 fn target() -> DeviceTarget {
     DeviceTarget { serial: Some(SERIAL.into()), package: PACKAGE.into(), flutter: true, ..DeviceTarget::default() }
-}
-
-impl Harness {
-    fn start(fake: &FakeAdb) -> Harness {
-        let store = SessionStore::new();
-        let (event_tx, events) = mpsc::channel(256);
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (status_tx, status) = watch::channel(ConnectionStatus::Waiting(String::new()));
-        let task =
-            tokio::spawn(run_device(fake.client(), target(), store.source_ids(), event_tx, cmd_rx, status_tx, None));
-        Harness { store, events, status, commands: Some(cmd_tx), task }
-    }
-
-    async fn until(&mut self, what: &str, done: impl Fn(&SessionStore, &ConnectionStatus) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if done(&self.store, &self.status.borrow()) {
-                return;
-            }
-            tokio::select! {
-                batch = self.events.recv() => match batch {
-                    Some(batch) => batch.into_iter().for_each(|e| self.store.apply(e)),
-                    None => {
-                        assert!(done(&self.store, &self.status.borrow()), "the backend ended before {what}: {:?}", *self.status.borrow());
-                        return;
-                    }
-                },
-                _ = self.status.changed() => {}
-                _ = tokio::time::sleep_until(deadline) => {
-                    panic!("timed out waiting for {what}; status {:?}; {} requests", *self.status.borrow(), self.store.len());
-                }
-            }
-        }
-    }
-
-    fn send(&self, cmd: BackendCommand) {
-        self.commands.as_ref().expect("running").send(cmd).unwrap();
-    }
-
-    async fn quit(mut self) -> SessionStore {
-        if let Some(c) = self.commands.take() {
-            let _ = c.send(BackendCommand::Shutdown);
-        }
-        tokio::time::timeout(Duration::from_secs(5), &mut self.task).await.expect("the backend did not stop").unwrap();
-        while let Ok(batch) = self.events.try_recv() {
-            batch.into_iter().for_each(|e| self.store.apply(e));
-        }
-        self.store
-    }
 }
 
 fn the_app(fake: &FakeAdb, vm: &FakeVm) {
@@ -410,17 +55,13 @@ fn ended(s: &SessionStore, n: usize) -> bool {
     s.len() == n && s.txns().iter().all(|t| !t.state.is_open())
 }
 
-fn live(s: &ConnectionStatus) -> bool {
-    matches!(s, ConnectionStatus::Live(_))
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn reads_requests_with_their_bodies_and_follows_pause_and_exit() {
     let fake = FakeAdb::start().await;
     let vm = FakeVm::start(TOKEN).await;
     the_app(&fake, &vm);
     serve_get(&vm);
-    let mut h = Harness::start(&fake);
+    let mut h = Harness::start(&fake, target());
     h.until("the GET", |s, st| live(st) && s.len() == 1 && !s.txn(0).state.is_open()).await;
 
     // HTTP logging is on in the app's isolate (asked first, then turned on)
@@ -481,6 +122,37 @@ async fn reads_requests_with_their_bodies_and_follows_pause_and_exit() {
     assert!(fake.forwards().is_empty(), "none is made: {:?}", fake.forwards());
 }
 
+/// The app exits and is opened again, as the UI follows it: its new process has another VM
+/// service, and what was read before stays. The first one was picked by its pid; the next one may
+/// have the same (the device was started again).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_opened_again_is_read_again() {
+    for pid in [PID + 1000, PID] {
+        let fake = FakeAdb::start().await;
+        let vm = FakeVm::start(TOKEN).await;
+        the_app(&fake, &vm);
+        serve_get_of(&vm, MAIN, "1");
+        let mut h = Harness::start(&fake, DeviceTarget { pid: Some(PID), follow: true, ..target() });
+        h.until("the first GET", |s, st| live(st) && ended(s, 1)).await;
+        fake.kill_process(SERIAL, PID);
+        vm.stop.send_replace(true);
+        h.until("the way to go on", |_, st| matches!(st, ConnectionStatus::Detached(m) if m.contains("open it again")))
+            .await;
+        let again = FakeVm::start(TOKEN).await;
+        let port = DEVICE_PORT + 1;
+        fake.start_process(SERIAL, pid, PACKAGE);
+        fake.listen_tcp(SERIAL, port, again.addr);
+        again.set(|st| st.started = Instant::now());
+        serve_get_of(&again, MAIN, "1");
+        let address = format!("http://127.0.0.1:{port}/{TOKEN}/");
+        fake.log(SERIAL, pid, &format!("I/flutter ( {pid}): The Dart VM service is listening on {address}"));
+        h.until("the second GET", |s, st| live(st) && ended(s, 2)).await;
+        let store = h.quit().await;
+        let sources: Vec<(u32, bool)> = store.sources().map(|s| (s.pid, s.ended.is_some())).collect();
+        assert_eq!(sources, [(PID, true), (pid, true)]);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn waits_for_the_address_and_goes_through_dds() {
     let fake = FakeAdb::start().await;
@@ -494,7 +166,7 @@ async fn waits_for_the_address_and_goes_through_dds() {
     fake.listen_tcp(SERIAL, DEVICE_PORT, vm.addr);
     // the app starts: Flutter is loaded, and no address is known or logged yet
     fake.set_static(SERIAL, PID, ENGINE, "vmServiceUri", None);
-    let mut h = Harness::start(&fake);
+    let mut h = Harness::start(&fake, target());
     h.until(
         "waiting for the address",
         |_, st| matches!(st, ConnectionStatus::Waiting(m) if m.contains("Dart VM service")),
@@ -520,7 +192,7 @@ async fn a_dart_too_old_is_refused_with_its_version() {
     let vm = FakeVm::start(TOKEN).await;
     vm.state.lock().unwrap().dart_io_major = 3;
     the_app(&fake, &vm);
-    let mut h = Harness::start(&fake);
+    let mut h = Harness::start(&fake, target());
     h.until("the refusal", |_, st| matches!(st, ConnectionStatus::Failed(_))).await;
     let ConnectionStatus::Failed(m) = h.status.borrow().clone() else { unreachable!() };
     assert!(m.contains("version 3") && m.contains("Flutter 3.22"), "{m}");
@@ -537,7 +209,7 @@ async fn an_app_whose_log_line_is_gone_tells_its_address_itself() {
     the_app_without_a_line(&fake, &vm);
     fake.set_static(SERIAL, PID, ENGINE, "vmServiceUri", Some(ADDRESS));
     serve_get(&vm);
-    let mut h = Harness::start(&fake);
+    let mut h = Harness::start(&fake, target());
     h.until("the GET", |s, st| live(st) && ended(s, 1)).await;
     h.quit().await;
     assert!(fake.forwards().is_empty(), "none is made: {:?}", fake.forwards());
@@ -552,7 +224,7 @@ async fn the_address_an_app_tells_may_be_a_tools_on_this_computer() {
     the_app_without_a_line(&fake, &vm);
     fake.set_static(SERIAL, PID, ENGINE, "vmServiceUri", Some(&format!("http://127.0.0.1:{}/dds=/", dds.addr.port())));
     serve_get(&dds);
-    let mut h = Harness::start(&fake);
+    let mut h = Harness::start(&fake, target());
     h.until("the GET through DDS", |s, st| live(st) && ended(s, 1)).await;
     // the tool lets go of the app, which has the VM service to itself again
     fake.set_static(SERIAL, PID, ENGINE, "vmServiceUri", Some(ADDRESS));
@@ -571,7 +243,7 @@ async fn a_line_of_an_older_process_with_the_same_pid_does_not_hold_it_up() {
     fake.log(SERIAL, PID, "I/flutter ( 4321): The Dart VM service is listening on http://127.0.0.1:40999/older=/");
     fake.set_static(SERIAL, PID, ENGINE, "vmServiceUri", Some(ADDRESS));
     serve_get(&vm);
-    let mut h = Harness::start(&fake);
+    let mut h = Harness::start(&fake, target());
     h.until("the GET", |s, st| live(st) && ended(s, 1)).await;
     h.quit().await;
 }
@@ -591,7 +263,7 @@ async fn it_says_why_an_app_has_no_address() {
         let vm = FakeVm::start(TOKEN).await;
         the_app_without_a_line(&fake, &vm);
         set(&fake);
-        let mut h = Harness::start(&fake);
+        let mut h = Harness::start(&fake, target());
         h.until(says, |_, st| matches!(st, ConnectionStatus::Waiting(m) if m.contains(says) && m.contains(PACKAGE)))
             .await;
         h.quit().await;
@@ -647,7 +319,7 @@ async fn a_dropped_connection_comes_back_without_the_log_line() {
     let vm = FakeVm::start(TOKEN).await;
     the_app(&fake, &vm);
     serve_get(&vm);
-    let mut h = Harness::start(&fake);
+    let mut h = Harness::start(&fake, target());
     h.until("the GET", |s, st| live(st) && ended(s, 1)).await;
     fake.clear_log(SERIAL);
     fake.hold_debugger(SERIAL, PID, true);
@@ -668,7 +340,7 @@ async fn an_answer_adb_loses_is_not_the_apps_exit() {
     let vm = FakeVm::start(TOKEN).await;
     the_app(&fake, &vm);
     serve_get(&vm);
-    let mut h = Harness::start(&fake);
+    let mut h = Harness::start(&fake, target());
     h.until("the GET", |s, st| live(st) && ended(s, 1)).await;
     let next = fake.commands(SERIAL).len();
     fake.cut_commands(SERIAL, next..next + 1);
@@ -693,7 +365,7 @@ async fn a_paused_isolate_holds_nothing_up_and_is_read_when_it_goes_on() {
     });
     serve_get_of(&vm, MAIN, "1");
     serve_get_of(&vm, WORKER, "2");
-    let mut h = Harness::start(&fake);
+    let mut h = Harness::start(&fake, target());
     let start = Instant::now();
     h.until("the worker's GET", |s, st| live(st) && ended(s, 1)).await;
     assert!(start.elapsed() < Duration::from_secs(2), "after {:?}", start.elapsed());
@@ -729,7 +401,7 @@ async fn a_body_cut_off_is_fetched_again_and_given_up_the_second_time() {
     the_app(&fake, &vm);
     vm.set(|st| st.keep_bodies = true);
     serve_get_of(&vm, MAIN, "1");
-    let mut h = Harness::start(&fake);
+    let mut h = Harness::start(&fake, target());
     let fetched = |vm: &FakeVm| vm.calls("ext.dart.io.getHttpProfileRequest").len();
     vm.until_called("for the body", |vm| fetched(vm) == 1).await;
     // the profile lists what changed since the last read: not this one again
@@ -765,7 +437,7 @@ async fn a_request_that_ended_before_the_app_did_is_not_left_open() {
     vm.set(|st| st.keep_bodies = true);
     serve_get_of(&vm, MAIN, "1");
     serve_get_of(&vm, MAIN, "2");
-    let mut h = Harness::start(&fake);
+    let mut h = Harness::start(&fake, target());
     vm.until_called("for a body", |vm| !vm.calls("ext.dart.io.getHttpProfileRequest").is_empty()).await;
     fake.kill_process(SERIAL, PID);
     vm.stop.send_replace(true);
@@ -774,6 +446,38 @@ async fn a_request_that_ended_before_the_app_did_is_not_left_open() {
     let states: Vec<TxnState> = store.txns().iter().map(|t| t.state).collect();
     assert_eq!(states, [TxnState::Complete, TxnState::Complete]);
     assert_eq!(store.txn(0).status(), Some(200));
+}
+
+/// The device is started again, and its boot clock with it: the app's next process comes after the
+/// one before on the timeline.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_is_started_again_goes_on() {
+    let fake = FakeAdb::start().await;
+    let vm = FakeVm::start(TOKEN).await;
+    the_app(&fake, &vm);
+    let began = vm.state.lock().unwrap().started;
+    serve_get_now(&vm, MAIN, "1");
+    let mut h = Harness::start(&fake, DeviceTarget { follow: true, ..target() });
+    h.until("the first GET", |s, st| live(st) && ended(s, 1)).await;
+    vm.stop.send_replace(true);
+    fake.reboot(SERIAL, 20);
+    h.until("the device to be gone", |_, st| !live(st)).await;
+    fake.set_online(SERIAL, true);
+    let again = FakeVm::start(TOKEN).await;
+    let (pid, port) = (2050, DEVICE_PORT + 1);
+    fake.start_process(SERIAL, pid, PACKAGE);
+    fake.listen_tcp(SERIAL, port, again.addr);
+    // the wall clock went on
+    again.set(|st| st.started = began);
+    serve_get_now(&again, MAIN, "1");
+    let address = format!("http://127.0.0.1:{port}/{TOKEN}/");
+    fake.log(SERIAL, pid, &format!("I/flutter ( {pid}): The Dart VM service is listening on {address}"));
+    h.until("the second GET", |s, st| live(st) && ended(s, 2)).await;
+    let store = h.quit().await;
+    let ends: Vec<u64> = store.txns().iter().map(|t| t.end.unwrap()).collect();
+    let apart = (ends[1] as f64 - ends[0] as f64) / 1e9;
+    assert!((0.0..10.0).contains(&apart), "{apart} s apart");
+    assert!(store.sources().all(|s| s.started >= ends[0] - 1_000_000_000), "{:?}", store.sources().collect::<Vec<_>>());
 }
 
 /// The app's times are the device's wall clock. Until 0.5.2 its requests moved on the timeline
@@ -787,7 +491,7 @@ async fn a_clock_set_meanwhile_loses_no_request_and_moves_none() {
     vm.set(|st| st.isolates.push((WORKER, "worker")));
     serve_get_now(&vm, MAIN, "main 1");
     serve_get_now(&vm, WORKER, "worker 1");
-    let mut h = Harness::start(&fake);
+    let mut h = Harness::start(&fake, target());
     h.until("the GETs", |s, st| live(st) && ended(s, 2)).await;
     for (n, seconds) in [(2, -3_600), (3, 86_400), (4, 0)] {
         fake.set_clock(SERIAL, seconds);
@@ -815,7 +519,7 @@ async fn a_frozen_app_is_said_to_be_frozen() {
     let vm = FakeVm::start(TOKEN).await;
     the_app(&fake, &vm);
     serve_get(&vm);
-    let mut h = Harness::start(&fake);
+    let mut h = Harness::start(&fake, target());
     h.until("the GET", |s, st| live(st) && ended(s, 1)).await;
     fake.freeze(SERIAL, PID, true);
     vm.set(|st| _ = st.paused.insert(MAIN));

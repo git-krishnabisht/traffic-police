@@ -1,12 +1,16 @@
 //! The device backend (ARCHITECTURE.md §5.5): finds the app's capture runtime over adb, connects
 //! through a forward, does the handshake, and streams its events into the session. It keeps
-//! going across hiccups: the same process is resumed where it left off (by `seq`), a restarted
-//! app is followed with `--follow`, and anything else ends in DETACHED with all data kept.
+//! going across hiccups: the same process is resumed where it left off (by `seq`), and an app
+//! that exited is DETACHED with all data kept, until it starts again and is attached to by itself
+//! (always in the UI, with `--follow` elsewhere).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::attach::{self, AgentKit, Attacher, Problem, Step};
+use crate::beside::{Beside, Ctx, Sides};
+use crate::clock::{DeviceClock, SessionTime, Timeline};
+use crate::made::{Out, Process};
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -16,6 +20,7 @@ use tokio::time::Instant;
 use traffic_police_adb::{Adb, AdbError, Device, DeviceList, RuntimeSocket};
 use traffic_police_core::SessionEvent;
 use traffic_police_core::backend::{BackendCommand, ConnectionStatus};
+use traffic_police_core::event::moved;
 use traffic_police_core::model::{SourceId, SourceInfo};
 use traffic_police_core::normalize::{Control, Normalizer};
 use traffic_police_core::session::{DeviceRecord, StreamSink};
@@ -32,7 +37,8 @@ pub struct DeviceTarget {
     /// Process name (e.g. `com.app:sync`); the package's main process when absent.
     pub process: Option<String>,
     pub pid: Option<u32>,
-    /// Reattach when the app restarts, as a new segment on the timeline.
+    /// Attach again when the app starts again after its exit, as a new segment on the timeline.
+    /// The UI always does; `tail`, `record` and `export` with `--follow`.
     pub follow: bool,
     /// What to capture (`[capture]`); recording follows pause and resume.
     pub capture: CaptureConfig,
@@ -41,12 +47,18 @@ pub struct DeviceTarget {
     /// Attach mode (ARCHITECTURE.md §4.7): with no capture socket, the agent is put into the
     /// app and attached, instead of waiting for the library.
     pub attach: Option<Arc<AgentKit>>,
+    /// With `follow`: the agent for an app that one captured already when the session came (an
+    /// earlier session attached it). An agent goes with its process, so the app's next one needs
+    /// it again; an app with the library brings its own.
+    pub reattach: Option<Arc<AgentKit>>,
     /// `--launch`: start the app when the session starts. In attach mode the app is restarted
     /// with the agent loading at its start where Android allows it (§4.7.4).
     pub launch: Option<Launch>,
     /// Flutter mode (§5.16): the app's dart:io traffic from its Dart VM service, instead of a
     /// capture runtime.
     pub flutter: bool,
+    /// What else is read of the app beside that (§5.18).
+    pub beside: Beside,
 }
 
 /// How to start the app (`--launch`).
@@ -134,15 +146,21 @@ pub(crate) async fn is_frozen(adb: &Adb, device: &Device, pid: u32) -> bool {
     adb.frozen_pids(device.transport_id, &[pid]).await.is_ok_and(|f| f.contains(&pid))
 }
 
-pub(crate) fn frozen(process: &str, pid: u32) -> String {
-    format!("{process} (pid {pid}) is frozen by Android (cached in the background, it runs no code)")
+pub(crate) fn frozen(process: &str) -> String {
+    format!("{process} is frozen by Android in the background")
 }
 
 /// What to do about that.
-pub const THAW: &str = "bring the app to the front, and capture goes on";
+pub const THAW: &str = "open it, and capture starts";
 
-pub(crate) fn frozen_text(process: &str, pid: u32) -> String {
-    format!("{}: {THAW}", frozen(process, pid))
+pub(crate) fn frozen_text(process: &str) -> String {
+    format!("{} · {THAW}", frozen(process))
+}
+
+/// The same of an app that is captured, whose name is on the screen beside it. Until 0.5.3 it
+/// said that and its process's number again, which left no room for what to do.
+pub(crate) fn frozen_while_captured() -> String {
+    "frozen by Android in the background · open it, and capture goes on".into()
 }
 
 /// Publishes a status change (and logs it, for troubleshooting).
@@ -158,16 +176,73 @@ const PING_EVERY: Duration = Duration::from_secs(5);
 const STALL_AFTER: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_secs(1);
 
+/// What the header says of an app that exited, when its next start is attached to and when not.
+pub(crate) const EXITED: &str = "the app exited · open it again, and capture goes on";
+pub(crate) const ENDED: &str = "the app exited · data kept";
+
+/// An app that exited is often started again at once (a new build, a swipe and a tap): for this
+/// long it is looked for more often.
+const SOON: Duration = Duration::from_secs(15);
+const QUICK: Duration = Duration::from_millis(300);
+/// How long an app that runs again may take to open its capture socket before the header says
+/// that it has none.
+const OWN_SOCKET: Duration = Duration::from_secs(5);
+
+/// The app exited, and its next process is looked for: by its name, whatever its number. A device
+/// that is started again counts from the beginning, so it may have the one of the process that
+/// went. (Until 0.5.3 one that had was passed over for good.)
+pub(crate) struct Exited {
+    at: Instant,
+    /// The name of the process that went, when it had one.
+    pub process: Option<String>,
+    /// The process it runs in again, and since when, while that has no capture socket.
+    back: Option<(u32, Instant)>,
+}
+
+impl Exited {
+    pub fn now() -> Exited {
+        Exited { at: Instant::now(), process: None, back: None }
+    }
+
+    /// How long to wait before the next look.
+    pub fn poll(&self) -> Duration {
+        if self.at.elapsed() < SOON { QUICK } else { POLL }
+    }
+}
+
+/// Where a session's capture is: one that starts over goes on from there.
+#[derive(Clone, Default)]
+pub(crate) struct Place {
+    /// The process it is attached to, or was last, so nothing comes twice. A capture has it for
+    /// as long as it runs.
+    process: Arc<tokio::sync::Mutex<Option<Resume>>>,
+    time: SessionTime,
+}
+
+impl Place {
+    pub fn new(time: SessionTime) -> Place {
+        Place { time, ..Place::default() }
+    }
+}
+
 /// A process we were attached to, so a reconnect can resume it.
-struct Resume {
+pub(crate) struct Resume {
     instance: String,
     source: SourceId,
     pid: u32,
+    /// Its name, to find the app's next process by when this one was given by its pid.
+    process: String,
+    /// An agent captured it, not the library in the app.
+    agent: bool,
     last_seq: u64,
-    /// The device clock at a known host instant (from `hello`, refreshed by `pong`).
+    /// The device clock at a known host instant (from `hello`, refreshed by `pong`), and what
+    /// its times are moved by on the session's line.
     clock: (u64, Instant),
+    by: i64,
     /// Its source has been ended on the timeline (it gets a new segment if it comes back).
     closed: bool,
+    /// Its other sides, read for as long as it is captured.
+    sides: Sides,
 }
 
 impl Resume {
@@ -191,13 +266,6 @@ enum End {
     Mismatch(String),
 }
 
-/// Where a connection's results go: events for the store, and the captured stream for the
-/// session log (when one is kept).
-struct Out {
-    events: mpsc::Sender<Vec<SessionEvent>>,
-    log: Option<Arc<dyn StreamSink>>,
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn run_device(
     adb: Adb,
@@ -208,32 +276,56 @@ pub async fn run_device(
     status: watch::Sender<ConnectionStatus>,
     log: Option<Arc<dyn StreamSink>>,
 ) {
+    run_from(Place::default(), adb, target, ids, events, commands, status, log).await
+}
+
+/// [`run_device`], going on from `place` (not in Flutter mode, whose capture only starts over when
+/// it read nothing of the app's process).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_from(
+    place: Place,
+    adb: Adb,
+    target: DeviceTarget,
+    ids: SourceIds,
+    events: mpsc::Sender<Vec<SessionEvent>>,
+    commands: mpsc::UnboundedReceiver<BackendCommand>,
+    status: watch::Sender<ConnectionStatus>,
+    log: Option<Arc<dyn StreamSink>>,
+) {
     if target.flutter {
-        return crate::flutter::run_flutter(adb, target, ids, events, commands, status, log).await;
+        return crate::flutter::run_flutter(adb, target, ids, events, commands, status, log, place.time).await;
     }
     let mut attacher = target.attach.clone().map(|kit| Attacher::new(kit, &target));
-    run(&adb, &target, ids, Out { events, log }, commands, &status, attacher.as_mut()).await;
+    let mut resume = place.process.lock().await;
+    let out = Out { events, log, time: place.time.clone() };
+    run(&adb, target, ids, out.clone(), commands, &status, &mut attacher, &mut resume).await;
+    // (it was told to end while it waited to go on with the process)
+    if let Some(r) = resume.as_mut() {
+        close_source(&out, r, "traffic-police quit").await;
+    }
     // however the session ended, a startup agent does not outlive it
     if let Some(a) = attacher.as_mut() {
         a.finish(&adb).await;
     }
 }
 
+/// The capture of the library or the agent. `resume` is the process it attaches to, kept across
+/// hiccups and device disconnects.
+#[allow(clippy::too_many_arguments)]
 async fn run(
     adb: &Adb,
-    target: &DeviceTarget,
+    mut target: DeviceTarget,
     ids: SourceIds,
     out: Out,
     mut commands: mpsc::UnboundedReceiver<BackendCommand>,
     status: &watch::Sender<ConnectionStatus>,
-    mut attacher: Option<&mut Attacher>,
+    attacher: &mut Option<Attacher>,
+    resume: &mut Option<Resume>,
 ) {
-    // the process we attach to (kept across hiccups and device disconnects, to resume it)
-    let mut resume: Option<Resume> = None;
     let mut devices = adb.watch_devices();
     let mut wanted = Wanted { config: target.capture.clone(), rules: target.rules.clone() };
-    // with --follow, the process that exited (its socket may linger for a moment)
-    let mut followed_away_from: Option<u32> = None;
+    // the app exited, and its next start is waited for
+    let mut exited: Option<Exited> = None;
     // library mode's --launch, still to do (attach mode's is the attacher's), and whether it
     // happened
     let mut launch = target.launch.clone().filter(|_| attacher.is_none());
@@ -254,6 +346,9 @@ async fn run(
         let device = match choose_device(&snapshot, target.serial.as_deref()) {
             Ok(d) => d,
             Err(msg) => {
+                if let Some(a) = attacher.as_mut() {
+                    a.device_went();
+                }
                 let msg = if resume.is_some() {
                     format!("the device was disconnected; reconnect it to continue ({msg})")
                 } else {
@@ -270,8 +365,8 @@ async fn run(
             sweep_stale_forwards(adb, &device).await;
         }
         // before looking for the app: --launch, and attach mode's startup agent
-        let prepared = match attacher.as_deref_mut() {
-            Some(a) => a.prepare(adb, &device, target).await,
+        let prepared = match attacher.as_mut() {
+            Some(a) => a.prepare(adb, &device, &target).await,
             None => match launch.take() {
                 Some(l) => {
                     set_status(status, ConnectionStatus::Waiting(format!("starting {}…", target.package)));
@@ -291,44 +386,51 @@ async fn run(
                 None => None,
             },
         };
-        match prepared {
+        let hold = match prepared {
             Some(Step::Fail(msg)) => {
                 set_status(status, ConnectionStatus::Failed(msg));
                 return;
             }
-            Some(Step::Wait(msg, d)) => {
-                set_status(status, ConnectionStatus::Waiting(msg));
-                if wait_or_quit(&mut commands, &mut wanted, &mut devices, d).await {
-                    return;
-                }
-                continue;
+            Some(Step::Wait(msg, d)) => Some((msg, d)),
+            Some(Step::NotRunning(msg)) => Some((msg, POLL)),
+            None => None,
+        };
+        if let Some((msg, wait)) = hold {
+            set_status(status, ConnectionStatus::Waiting(msg));
+            if wait_or_quit(&mut commands, &mut wanted, &mut devices, wait).await {
+                return;
             }
-            None => {}
+            continue;
         }
-        let socket = match find_socket(adb, &device, target, resume.as_ref(), followed_away_from).await {
+        let socket = match find_socket(adb, &device, &target, resume.as_ref(), exited.as_ref()).await {
             Ok(Some(s)) => s,
             Ok(None) => {
-                if let Some(mut r) = resume.take() {
-                    close_source(&out, &mut r, "the app exited").await;
-                    if !target.follow {
-                        set_status(status, ConnectionStatus::Detached("the app exited · data kept".into()));
+                if let Some(r) = resume.take() {
+                    exited = app_exited(r, &mut target, attacher, &out, status).await;
+                    if exited.is_none() {
                         return;
                     }
-                    followed_away_from = Some(r.pid);
+                    continue;
                 }
-                let (what, wait) = match attacher.as_deref_mut() {
+                let (what, wait) = match (attacher.as_mut(), &mut exited) {
                     // attach mode: find the process and attach the agent (once per pid)
-                    Some(a) => match a.step(adb, &device, target, followed_away_from.is_some()).await {
-                        Step::Wait(what, wait) => (what, wait),
-                        Step::Fail(msg) => {
+                    (Some(a), exited) => match (a.step(adb, &device, &target, exited.as_ref()).await, exited) {
+                        (Step::Wait(what, wait), _) => (ConnectionStatus::Waiting(what), wait),
+                        (Step::NotRunning(_), Some(e)) => {
+                            let as_what = "as a build that is not debuggable: nothing captures it (attach mode needs one that is)";
+                            (waits_for_a_start(adb, &device, &target, e, as_what).await, e.poll())
+                        }
+                        (Step::NotRunning(what), None) => (ConnectionStatus::Waiting(what), POLL),
+                        (Step::Fail(msg), _) => {
                             set_status(status, ConnectionStatus::Failed(msg));
                             return;
                         }
                     },
-                    None if followed_away_from.is_some() => {
-                        (format!("{} exited; waiting for it to start again (--follow)", target.package), POLL)
+                    (None, Some(e)) => {
+                        let as_what = "as a build without the traffic-police library: nothing captures it (use one that has it, or --mode attach)";
+                        (waits_for_a_start(adb, &device, &target, e, as_what).await, e.poll())
                     }
-                    None => {
+                    (None, None) => {
                         let name = target.process.as_deref().unwrap_or(&target.package);
                         let name = match target.pid {
                             Some(pid) => format!("{name} pid {pid}"),
@@ -344,10 +446,10 @@ async fn run(
                                 device.label()
                             )
                         };
-                        (what, POLL)
+                        (ConnectionStatus::Waiting(what), POLL)
                     }
                 };
-                set_status(status, ConnectionStatus::Waiting(what));
+                set_status(status, what);
                 if wait_or_quit(&mut commands, &mut wanted, &mut devices, wait).await {
                     return;
                 }
@@ -361,21 +463,22 @@ async fn run(
                 continue;
             }
         };
-        if let Some(a) = attacher.as_deref_mut() {
+        if let Some(a) = attacher.as_mut() {
             a.found(adb, &device, socket.pid).await;
         }
 
         // a frozen process would leave our connection unanswered in its backlog: wait for it to thaw
         if is_frozen(adb, &device, socket.pid).await {
             let name = target.process.as_deref().unwrap_or(&target.package);
-            set_status(status, ConnectionStatus::Waiting(frozen_text(name, socket.pid)));
+            set_status(status, ConnectionStatus::Waiting(frozen_text(name)));
             if wait_or_quit(&mut commands, &mut wanted, &mut devices, POLL).await {
                 return;
             }
             continue;
         }
 
-        let end = connect(adb, &device, &socket, &ids, &out, &mut commands, status, &mut resume, &mut wanted).await;
+        let ctx = Ctx { adb: adb.clone(), ids: ids.clone(), out: out.clone(), capture: wanted.config.clone() };
+        let end = connect(&ctx, &device, &socket, target.beside, &mut commands, status, resume, &mut wanted).await;
         let reason = match end {
             End::Shutdown => {
                 if let Some(r) = resume.as_mut() {
@@ -389,6 +492,7 @@ async fn run(
             }
             End::Bye(reason, message) if reason == "replaced" => {
                 if let Some(r) = resume.as_mut() {
+                    r.sides.hand_over();
                     close_source(&out, r, "another traffic-police connected to the app").await;
                 }
                 set_status(status, ConnectionStatus::Detached(format!("another traffic-police took over ({message})")));
@@ -408,13 +512,19 @@ async fn run(
             End::NoRuntime => "the app exited".to_string(),
             End::Lost(reason) => reason,
         };
+        // nothing was captured yet, and what there is did not say hello: look again. (Until 0.5.3
+        // this counted as the app's exit, and with --follow the next try came without a pause.)
+        let Some(pid) = resume.as_ref().map(|r| r.pid) else {
+            set_status(status, ConnectionStatus::Waiting(format!("{reason}; trying again")));
+            if wait_or_quit(&mut commands, &mut wanted, &mut devices, POLL).await {
+                return;
+            }
+            continue;
+        };
         // Is the same process still there? Then this was a connection hiccup: resume it. A device
         // that is there but could not answer says nothing about the process, and the loop asks
         // again (until 0.5.2 it counted as "the app exited", which ends a session without --follow).
-        let process = match &resume {
-            Some(r) => package_sockets(adb, &device, &target.package, Some(r.pid)).await.map(|s| !s.is_empty()),
-            None => Ok(false),
-        };
+        let process = package_sockets(adb, &device, &target.package, Some(pid)).await.map(|s| !s.is_empty());
         if !matches!(process, Ok(true)) && find_device(adb, target.serial.as_deref()).await.is_err() {
             // keep `resume`: when the device returns with the process alive, it continues
             if let Some(r) = resume.as_mut() {
@@ -430,19 +540,81 @@ async fn run(
             continue;
         }
         // the process is gone
-        if let Some(mut r) = resume.take() {
-            close_source(&out, &mut r, "the app exited").await;
-            followed_away_from = Some(r.pid);
+        if let Some(r) = resume.take() {
+            exited = app_exited(r, &mut target, attacher, &out, status).await;
+            if exited.is_none() {
+                return;
+            }
         }
-        if !target.follow {
-            set_status(status, ConnectionStatus::Detached("the app exited · data kept".into()));
-            return;
-        }
-        set_status(
-            status,
-            ConnectionStatus::Waiting(format!("{} exited; waiting for it to start again (--follow)", target.package)),
-        );
     }
+}
+
+/// The process is gone: its source ends. With `follow` the app's next process is what to look for
+/// from now on: by its name, where this one was given by its pid, and with an agent, where one
+/// captured this one. `None` when the session ends with it.
+async fn app_exited(
+    mut r: Resume,
+    target: &mut DeviceTarget,
+    attacher: &mut Option<Attacher>,
+    out: &Out,
+    status: &watch::Sender<ConnectionStatus>,
+) -> Option<Exited> {
+    close_source(out, &mut r, "the app exited").await;
+    if !target.follow {
+        set_status(status, ConnectionStatus::Detached(ENDED.into()));
+        return None;
+    }
+    // (a process that was only starting may have had no name of its own yet)
+    let process = Some(r.process).filter(|name| !name.starts_with('<'));
+    if target.pid.take().is_some() && process.is_some() {
+        target.process = process.clone();
+    }
+    if attacher.is_none() && r.agent {
+        let started = DeviceTarget { launch: None, ..target.clone() };
+        *attacher = target.reattach.clone().map(|kit| Attacher::new(kit, &started));
+    }
+    set_status(status, ConnectionStatus::Detached(EXITED.into()));
+    Some(Exited { process, ..Exited::now() })
+}
+
+/// The app exited, and nothing captures it: it has not started again, or it has as another build,
+/// which opening it once more would not help. `as_what` says what that build lacks.
+async fn waits_for_a_start(
+    adb: &Adb,
+    device: &Device,
+    target: &DeviceTarget,
+    e: &mut Exited,
+    as_what: &str,
+) -> ConnectionStatus {
+    // (asking for one name is cheap, where the list of all processes is not on older devices)
+    let name = e.process.as_deref().or(target.process.as_deref()).unwrap_or(&target.package);
+    let pid = newest_named(adb, device, name).await.ok().flatten();
+    e.back = pid.map(|pid| match e.back {
+        Some((same, since)) if same == pid => (pid, since),
+        _ => (pid, Instant::now()),
+    });
+    match e.back {
+        Some((_, since)) if since.elapsed() >= OWN_SOCKET => {
+            ConnectionStatus::Waiting(format!("{name} runs again {as_what}"))
+        }
+        _ => ConnectionStatus::Detached(EXITED.into()),
+    }
+}
+
+/// The pid of the target's process, if it runs.
+pub(crate) async fn find_pid(adb: &Adb, device: &Device, target: &DeviceTarget) -> Result<Option<u32>, AdbError> {
+    if let Some(pid) = target.pid {
+        let out = adb.shell(device.transport_id, &format!("test -d /proc/{pid} && echo up")).await?;
+        return Ok(out.stdout_text().contains("up").then_some(pid));
+    }
+    newest_named(adb, device, target.process.as_deref().unwrap_or(&target.package)).await
+}
+
+/// The newest process with this name.
+async fn newest_named(adb: &Adb, device: &Device, name: &str) -> Result<Option<u32>, AdbError> {
+    let out = adb.shell(device.transport_id, &format!("pidof {}", traffic_police_adb::quote(name))).await?;
+    let pids = out.stdout_text();
+    Ok(pids.split_whitespace().filter_map(|p| p.parse::<u32>().ok()).max())
 }
 
 /// Waits up to `d`, or until the device list changes; true if a shutdown arrived meanwhile.
@@ -471,16 +643,30 @@ async fn wait_or_quit(
     }
 }
 
-/// Ends the process's source on the timeline (once).
+/// The end of a capture that could not say so itself (it panicked).
+pub(crate) async fn end_place(
+    place: &Place,
+    events: &mpsc::Sender<Vec<SessionEvent>>,
+    log: &Option<Arc<dyn StreamSink>>,
+    reason: &str,
+) {
+    if let Some(r) = place.process.lock().await.as_mut() {
+        let out = Out { events: events.clone(), log: log.clone(), time: place.time.clone() };
+        close_source(&out, r, reason).await;
+    }
+}
+
+/// Ends the process's source on the timeline (once), and those of its other sides before it.
 async fn close_source(out: &Out, r: &mut Resume, reason: &str) {
     if !r.closed {
         r.closed = true;
+        r.sides.end(reason).await;
         let at = r.device_now();
         if let Some(log) = &out.log {
             log.source_end(r.source, at, reason);
         }
-        let _ =
-            out.events.send(vec![SessionEvent::SourceDown { source: r.source, at, reason: reason.to_string() }]).await;
+        let end = SessionEvent::SourceDown { source: r.source, at: moved(at, r.by), reason: reason.to_string() };
+        let _ = out.events.send(vec![end]).await;
     }
 }
 
@@ -513,59 +699,68 @@ pub(crate) fn choose_device(list: &DeviceList, serial: Option<&str>) -> Result<D
     }
 }
 
-/// The runtime socket for the target, if its process runs with capture.
+/// Which of the package's processes is the one to capture, of these (their pids and names): the
+/// one that `process` names, else the main process, which has the package's name. An app can do
+/// without that one (`android:process`), or it captures nothing: then the newest of the others.
+/// But once the captured process exited, only one named as it was (`before`) will do. Others that
+/// run on do not take its place: the app would be opened again, and not be captured. (Until 0.5.3
+/// they did, for an app given by its package alone.)
+pub(crate) fn which(
+    procs: &[(u32, Option<&str>)],
+    package: &str,
+    process: Option<&str>,
+    before: Option<&str>,
+) -> Option<u32> {
+    let named = |name: &str| procs.iter().find(|(_, n)| *n == Some(name)).map(|(pid, _)| *pid);
+    named(process.unwrap_or(package)).or_else(|| match (process, before) {
+        (Some(_), _) => None,
+        (None, Some(before)) => named(before),
+        (None, None) => procs.iter().map(|(pid, _)| *pid).max(),
+    })
+}
+
+/// The runtime socket for the target, if its process runs with capture; after it `exited`, that of
+/// its next process.
 async fn find_socket(
     adb: &Adb,
     device: &Device,
     target: &DeviceTarget,
     resume: Option<&Resume>,
-    not_pid: Option<u32>,
+    exited: Option<&Exited>,
 ) -> Result<Option<RuntimeSocket>, AdbError> {
     let only = resume.map(|r| r.pid).or(target.pid);
     let sockets = package_sockets(adb, device, &target.package, only).await?;
-    if let Some(r) = resume {
-        return Ok(sockets.into_iter().find(|s| s.pid == r.pid));
+    if only.is_some() || sockets.is_empty() {
+        return Ok(sockets.into_iter().next());
     }
-    if let Some(pid) = target.pid {
-        return Ok(sockets.into_iter().find(|s| s.pid == pid));
-    }
-    let candidates: Vec<RuntimeSocket> = sockets.into_iter().filter(|s| Some(s.pid) != not_pid).collect();
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    // choose by process name: the requested one, else the package's main process
-    let wanted = target.process.clone().unwrap_or_else(|| target.package.clone());
-    let pids: Vec<u32> = candidates.iter().map(|s| s.pid).collect();
+    let pids: Vec<u32> = sockets.iter().map(|s| s.pid).collect();
     // without the names (adb hiccuped) the newest process would be taken for the main one
     let names = adb.process_names(device.transport_id, &pids).await?;
-    let named = |pid: u32| names.iter().find(|(p, _)| *p == pid).map(|(_, n)| n.as_str());
-    if let Some(s) = candidates.iter().find(|s| named(s.pid) == Some(wanted.as_str())) {
-        return Ok(Some(s.clone()));
-    }
-    if target.process.is_some() {
-        return Ok(None);
-    }
-    Ok(candidates.into_iter().max_by_key(|s| s.pid))
+    let name = |pid: u32| names.iter().find(|(p, _)| *p == pid).map(|(_, n)| n.as_str());
+    let procs: Vec<(u32, Option<&str>)> = pids.iter().map(|&pid| (pid, name(pid))).collect();
+    let before = exited.and_then(|e| e.process.as_deref());
+    let pid = which(&procs, &target.package, target.process.as_deref(), before);
+    Ok(sockets.into_iter().find(|s| Some(s.pid) == pid))
 }
 
 /// One connection: forward, handshake, stream until it ends. Always removes its forward.
 #[allow(clippy::too_many_arguments)]
 async fn connect(
-    adb: &Adb,
+    ctx: &Ctx,
     device: &Device,
     socket: &RuntimeSocket,
-    ids: &SourceIds,
-    out: &Out,
+    beside: Beside,
     commands: &mut mpsc::UnboundedReceiver<BackendCommand>,
     status: &watch::Sender<ConnectionStatus>,
     resume: &mut Option<Resume>,
     wanted: &mut Wanted,
 ) -> End {
+    let adb = &ctx.adb;
     let port = match adb.forward(device.transport_id, &format!("localabstract:{}", socket.name)).await {
         Ok(p) => p,
         Err(e) => return End::Lost(format!("adb forward failed: {e}")),
     };
-    let end = stream(adb, port, device, socket, ids, out, commands, status, resume, wanted).await;
+    let end = stream(ctx, port, device, socket, beside, commands, status, resume, wanted).await;
     if let Err(e) = adb.kill_forward(device.transport_id, port).await {
         tracing::debug!("removing forward tcp:{port}: {e}");
     }
@@ -574,17 +769,17 @@ async fn connect(
 
 #[allow(clippy::too_many_arguments)]
 async fn stream(
-    adb: &Adb,
+    ctx: &Ctx,
     port: u16,
     device: &Device,
     socket: &RuntimeSocket,
-    ids: &SourceIds,
-    out: &Out,
+    beside: Beside,
     commands: &mut mpsc::UnboundedReceiver<BackendCommand>,
     status: &watch::Sender<ConnectionStatus>,
     resume: &mut Option<Resume>,
     wanted: &mut Wanted,
 ) -> End {
+    let Ctx { adb, ids, out, .. } = ctx;
     let tcp = match TcpStream::connect(("127.0.0.1", port)).await {
         Ok(s) => s,
         Err(e) => return End::Lost(format!("cannot reach the forwarded port: {e}")),
@@ -611,7 +806,7 @@ async fn stream(
                 if !is_frozen(adb, device, socket.pid).await {
                     return End::NoRuntime;
                 }
-                set_status(status, ConnectionStatus::Waiting(frozen_text(&socket.package_part, socket.pid)));
+                set_status(status, ConnectionStatus::Waiting(frozen_text(&socket.package_part)));
             }
         }
     };
@@ -634,7 +829,10 @@ async fn stream(
         ));
     }
 
-    let resumed = resume.as_ref().filter(|r| r.instance == hello.instance).map(|r| (r.source, r.last_seq));
+    // the same process, further on. (One whose clock is behind came back from an emulator's
+    // snapshot of an earlier moment, and may number what it captures now as it did before)
+    let same = |r: &&Resume| r.instance == hello.instance && hello.clock.ts >= r.clock.0;
+    let resumed = resume.as_ref().filter(same).map(|r| (r.source, r.last_seq));
     if resumed.is_none()
         && let Some(old) = resume.as_mut()
     {
@@ -657,28 +855,48 @@ async fn stream(
     if resumed.is_some() {
         info.started = info.clock.map_or(info.started, |(ts, _)| ts);
     }
+    let by = out.time.shows(&device.serial, hello.clock.ts);
+    info.move_by(by);
     if let Some(log) = &out.log {
         let device = DeviceRecord { label: device.label(), serial: Some(device.serial.clone()) };
-        log.source(source, &device, &raw_hello, resumed.is_some());
+        log.source(source, &device, &raw_hello, resumed.is_some(), by);
     }
     // a resumed process gets a reattach marker from the store (same source, new segment)
     if out.events.send(vec![SessionEvent::SourceUp(Box::new(info))]).await.is_err() {
         return End::Shutdown;
     }
+    let sides = resume.take().filter(|_| resumed.is_some()).map(|r| r.sides);
+    let mut sides = sides.unwrap_or_else(|| Sides::new(beside, ctx.clone()));
+    let clock = Timeline::new(&DeviceClock::of(&hello.clock).moved(by));
+    let process = Process {
+        device: device.clone(),
+        package: hello.app.package.clone(),
+        name: hello.app.process.clone(),
+        pid: socket.pid,
+        info: hello.device.clone(),
+        clock,
+        by,
+        beside: Some((source, hello.instance.clone())),
+    };
+    sides.begin(process, wanted.config.recording).await;
     *resume = Some(Resume {
         instance: hello.instance.clone(),
         source,
         pid: socket.pid,
+        process: hello.app.process.clone(),
+        agent: hello.runtime.mode == "attach",
         last_seq: resume_after,
         clock: (hello.clock.ts, Instant::now()),
+        by,
         closed: false,
+        sides,
     });
     let live = format!("{} · {} (pid {})", device.label(), hello.app.process, hello.app.pid);
     set_status(status, ConnectionStatus::Live(live.clone()));
     let mut frozen = false;
 
-    let mut normalizer =
-        if resume_after > 0 { Normalizer::resume_after(source, resume_after) } else { Normalizer::new(source) };
+    let mut normalizer = Normalizer::resume_after(source, resume_after);
+    normalizer.move_by(by);
     let mut next_id = 2u64;
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -695,7 +913,8 @@ async fn stream(
                 r.last_seq = normalizer.last_seq();
                 for e in &batch {
                     if let SessionEvent::Clock { ts, .. } = e {
-                        r.clock = (*ts, Instant::now());
+                        r.clock = (moved(*ts, -by), Instant::now());
+                        out.time.has_shown(by, r.clock.0);
                     }
                 }
             }
@@ -726,6 +945,9 @@ async fn stream(
             cmd = commands.recv() => match cmd {
                 Some(BackendCommand::SetRecording(on)) => {
                     wanted.config.recording = on;
+                    if let Some(r) = resume.as_ref() {
+                        r.sides.record(on);
+                    }
                     let m = HostMsg::SetConfig(msg::SetConfig {
                         id: next_id,
                         config: CaptureConfigPatch { recording: Some(on), ..Default::default() },
@@ -761,7 +983,7 @@ async fn stream(
                         // the connection survives the freeze; the app answers once thawed
                         if !frozen {
                             frozen = true;
-                            set_status(status, ConnectionStatus::Waiting(frozen_text(&hello.app.process, hello.app.pid)));
+                            set_status(status, ConnectionStatus::Waiting(frozen_while_captured()));
                         }
                         continue;
                     }

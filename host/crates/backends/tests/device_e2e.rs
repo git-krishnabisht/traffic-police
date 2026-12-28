@@ -568,13 +568,8 @@ async fn sample_app_end_to_end() {
             serial: Some(serial.clone()),
             package: PACKAGE.into(),
             process: Some(process.into()),
-            pid: None,
             follow: true,
-            capture: Default::default(),
-            rules: Default::default(),
-            attach: None,
-            launch: None,
-            flutter: false,
+            ..DeviceTarget::default()
         };
         let (cmd_tx, task) = session.run(&adb, target);
         tasks.push(task);
@@ -711,13 +706,10 @@ fn attach_target(
         serial: Some(serial.to_string()),
         package: PLAIN.into(),
         process: Some(process.into()),
-        pid: None,
         follow,
-        capture: Default::default(),
-        rules: Default::default(),
         attach: Some(kit.clone()),
         launch,
-        flutter: false,
+        ..DeviceTarget::default()
     }
 }
 

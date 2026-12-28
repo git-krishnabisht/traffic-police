@@ -1,7 +1,8 @@
 //! Attach mode on the host (ARCHITECTURE.md §4.7): the agent and its two dex files go into the
 //! app's `code_cache` through `run-as`; then the agent is attached to the running process, or
 //! the app is started with it (`--launch`), or a startup agent loads it into every start of the
-//! app while `--follow` watches. When the agent's socket does not appear, the app's log says why.
+//! app while the session waits for those (the UI always does, the others with `--follow`). When
+//! the agent's socket does not appear, the app's log says why.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use anyhow::Context;
 use tokio::time::Instant;
 use traffic_police_adb::{Adb, AdbError, AppProcess, Device, TransportId, quote};
 
-use crate::device::{DeviceTarget, Launch};
+use crate::device::{DeviceTarget, Exited, Launch, which};
 
 /// The ABIs the agent is built for, in [`AgentKit`]'s order.
 pub const ABIS: [&str; 3] = ["arm64-v8a", "armeabi-v7a", "x86_64"];
@@ -187,23 +188,19 @@ pub fn of_package(p: &AppProcess, package: &str) -> bool {
 }
 
 /// The process to attach to: `--pid`, else `--process`, else the package's main process (named
-/// like the package), else its newest.
+/// like the package), else its newest, or once the captured one exited (`before` is its name) the
+/// next one of that name.
 pub fn pick_process<'a>(
     procs: &'a [AppProcess],
     package: &str,
     process: Option<&str>,
     pid: Option<u32>,
+    before: Option<&str>,
 ) -> Option<&'a AppProcess> {
-    let mut candidates = procs.iter().filter(|p| of_package(p, package));
-    if let Some(pid) = pid {
-        return candidates.find(|p| p.pid == pid);
-    }
-    let wanted = process.unwrap_or(package);
-    let all: Vec<&AppProcess> = candidates.collect();
-    all.iter()
-        .find(|p| p.process_name.as_deref() == Some(wanted))
-        .copied()
-        .or_else(|| if process.is_some() { None } else { all.into_iter().max_by_key(|p| p.pid) })
+    let of_it: Vec<&AppProcess> = procs.iter().filter(|p| of_package(p, package)).collect();
+    let names: Vec<(u32, Option<&str>)> = of_it.iter().map(|p| (p.pid, p.process_name.as_deref())).collect();
+    let pid = pid.or_else(|| which(&names, package, process, before))?;
+    of_it.into_iter().find(|p| p.pid == pid)
 }
 
 /// The agent in the app's `code_cache`, as `install` left it.
@@ -347,6 +344,23 @@ pub async fn install(
         return Err(Problem::Fatal(format!("{package}'s data directory did not read ({data_dir:?})")));
     }
     Ok(Installed { data_dir, abi: abi.to_string() })
+}
+
+/// Whether the app's next start loads our startup agent: it is there, and its stamp has not
+/// passed. An update of the app takes `code_cache` with it, and a device that was away for longer
+/// than the stamp lasts had nobody to renew it.
+async fn startup_agent_is_ready(adb: &Adb, device: &Device, package: &str) -> Result<bool, Problem> {
+    let script = format!("[ -f {STARTUP_DIR}/{AGENT_LIB} ] && cat {CACHE_DIR}/{AGENT_CONF}; date +%s");
+    let out = adb.shell(device.transport_id, &format!("run-as {} sh -c {}", quote(package), quote(&script))).await?;
+    Ok(stamp_is_fresh(&out.stdout_text()))
+}
+
+/// Reads what [`startup_agent_is_ready`] asked for: `agent.conf`, when the agent is there, and the
+/// device's time in seconds on the last line.
+fn stamp_is_fresh(text: &str) -> bool {
+    let expires = text.lines().find_map(|l| l.trim().strip_prefix("expires_at_ms=")?.parse::<i64>().ok());
+    let now = text.lines().last().and_then(|l| l.trim().parse::<i64>().ok());
+    matches!((expires, now), (Some(expires), Some(now)) if now * 1000 < expires)
 }
 
 /// Renews the startup agent's expiry stamp.
@@ -552,6 +566,9 @@ async fn crashed(adb: &Adb, device: &Device, pid: u32) -> Option<String> {
 pub enum Step {
     /// Show this and look again after the duration.
     Wait(String, Duration),
+    /// The app does not run: this says so at the session's start (after its exit, the header says
+    /// what to do).
+    NotRunning(String),
     /// Stop: waiting cannot help.
     Fail(String),
 }
@@ -581,14 +598,15 @@ struct Sent {
 struct Startup {
     serial: String,
     package: String,
-    /// Kept after the first connection only with `--follow`.
+    /// Kept after the first connection only when the app's later starts are waited for.
     keep: bool,
     renewer: tokio::task::JoinHandle<()>,
 }
 
 /// Attach mode inside the device backend (ARCHITECTURE.md §4.7.2, §4.7.4): starts the app when
-/// asked, keeps a startup agent while `--launch` or `--follow` needs one, attaches the agent to
-/// the target process once per pid, and reads the app's log when the socket does not appear.
+/// asked, keeps a startup agent while `--launch` or the app's next start needs one, attaches the
+/// agent to the target process once per pid, and reads the app's log when the socket does not
+/// appear.
 pub struct Attacher {
     kit: Arc<AgentKit>,
     launch: Option<Launch>,
@@ -599,6 +617,9 @@ pub struct Attacher {
     api: u32,
     sent: Option<Sent>,
     startup: Option<Startup>,
+    /// What the start of the session just put into the app, and when: the attach that follows at
+    /// once does not need the same files again.
+    installed: Option<(Installed, Instant)>,
     /// When each pid was first seen, and whether it loads the agent itself at start (a startup
     /// agent, or the process `--attach-agent` started): those get a moment before a runtime
     /// attach, so a process never gets two copies.
@@ -618,18 +639,33 @@ impl Attacher {
             api: 0,
             sent: None,
             startup: None,
+            installed: None,
             seen: HashMap::new(),
             launched_until: None,
         }
     }
 
-    /// A new device (or the same one after a reconnect, with a new transport id). Its API level
-    /// decides how `--launch` works, so without it (adb hiccuped) nothing else is done yet.
+    /// The device went away. It may have been started again when it is back, also with the same
+    /// transport id, which one over Wi-Fi keeps.
+    pub fn device_went(&mut self) {
+        self.device = None;
+    }
+
+    /// A new device, or the same one when it is back. Its API level decides how `--launch` works,
+    /// so without it (adb hiccuped) nothing else is done yet.
     async fn on_device(&mut self, adb: &Adb, device: &Device) -> Result<(), Problem> {
         if self.device != Some(device.transport_id) {
             self.api = api_level(adb, device).await?;
             self.device = Some(device.transport_id);
+            // its processes may be others now, whatever their numbers
             self.sent = None;
+            self.seen.clear();
+            // back after a while: the stamp may have passed, and its next renewal is a minute away
+            if let Some(s) = &self.startup
+                && let Err(p) = renew_stamp(adb, device.transport_id, &s.package).await
+            {
+                tracing::warn!("renewing the startup agent's stamp: {}", p.text());
+            }
         }
         Ok(())
     }
@@ -658,7 +694,6 @@ impl Attacher {
         }
         let startup = self.api >= 30 && (self.launch.is_some() || self.follow);
         let with_flag = self.launch.is_some() && (27..30).contains(&self.api);
-        let mut installed = None;
         if startup || with_flag {
             self.note_running(adb, device).await;
             let abi = match process_abi(adb, device, package, None).await {
@@ -666,7 +701,7 @@ impl Attacher {
                 Err(e) => return Some(Problem::from(e).into()),
             };
             match install(adb, device, package, &abi, &self.kit, startup).await {
-                Ok(i) => installed = Some(i),
+                Ok(i) => self.installed = Some((i, Instant::now())),
                 Err(p) => return Some(p.into()),
             }
             if startup && self.startup.is_none() {
@@ -683,7 +718,7 @@ impl Attacher {
             if !startup && !with_flag {
                 self.note_running(adb, device).await;
             }
-            let agent = installed.as_ref().filter(|_| with_flag).map(|i| i.agent_arg(package, true));
+            let agent = self.installed.as_ref().filter(|_| with_flag).map(|(i, _)| i.agent_arg(package, true));
             if let Err(p) = start_app(adb, device, package, true, agent.as_deref(), &launch.extras).await {
                 if matches!(p, Problem::Passing(_)) {
                     self.launch = Some(launch);
@@ -707,8 +742,14 @@ impl Attacher {
     }
 
     /// The target has no socket yet: find its process, and attach the agent once per pid.
-    /// `restarted`: the watched process exited (`--follow`).
-    pub async fn step(&mut self, adb: &Adb, device: &Device, target: &DeviceTarget, restarted: bool) -> Step {
+    /// After its process `exited`, that is its next one.
+    pub(crate) async fn step(
+        &mut self,
+        adb: &Adb,
+        device: &Device,
+        target: &DeviceTarget,
+        exited: Option<&Exited>,
+    ) -> Step {
         if let Err(p) = self.on_device(adb, device).await {
             return p.into();
         }
@@ -732,23 +773,33 @@ impl Attacher {
         {
             return Step::Fail(format!("{name} (pid {}) crashed after the agent was attached: {why}", sent.pid));
         }
-        let Some(proc) = pick_process(&procs, package, target.process.as_deref(), target.pid) else {
-            let text = if restarted {
-                format!("{package} exited; waiting for it to start again (--follow)")
-            } else {
-                format!("waiting for {name} on {} (start the app, or use --launch)", device.label())
-            };
-            return Step::Wait(text, POLL);
+        let before = exited.and_then(|e| e.process.as_deref());
+        let Some(proc) = pick_process(&procs, package, target.process.as_deref(), target.pid, before) else {
+            let what = format!("waiting for {name} on {} (start the app, or use --launch)", device.label());
+            return Step::NotRunning(what);
         };
         let pid = proc.pid;
-        let now = Instant::now();
-        let at_start = self.startup.is_some() || self.launched_until.is_some_and(|t| now < t);
-        let (first_seen, loads_itself) = *self.seen.entry(pid).or_insert((now, at_start));
+        let (first_seen, loads_itself) = match self.seen.get(&pid) {
+            Some(seen) => *seen,
+            None => {
+                // One that has no startup agent to load gets the agent now. Until 0.5.3 it was
+                // given the time to load one all the same: after an update of the app (Android
+                // Studio's Run) 5 s of requests were missed.
+                let loads_itself = match &self.startup {
+                    Some(_) => match startup_agent_is_ready(adb, device, package).await {
+                        Ok(ready) => ready,
+                        Err(p) => return p.into(),
+                    },
+                    None => self.launched_until.is_some_and(|t| Instant::now() < t),
+                };
+                *self.seen.entry(pid).or_insert((Instant::now(), loads_itself))
+            }
+        };
         if !proc.debuggable {
             return Step::Fail(format!("{name} (pid {pid}) is not debuggable; attach mode needs a debuggable build"));
         }
         if adb.frozen_pids(device.transport_id, &[pid]).await.is_ok_and(|f| f.contains(&pid)) {
-            return Step::Wait(crate::device::frozen_text(name, pid), POLL);
+            return Step::Wait(crate::device::frozen_text(name), POLL);
         }
         if let Some(sent) = self.sent.as_mut().filter(|s| s.pid == pid) {
             // and again now and then: one that is slow to start can still fail
@@ -793,9 +844,14 @@ impl Attacher {
             Ok(abi) => abi,
             Err(e) => return Problem::from(e).into(),
         };
-        let installed = match install(adb, device, package, &abi, &self.kit, false).await {
-            Ok(i) => i,
-            Err(p) => return p.into(),
+        let just_now = |(i, at): &(Installed, Instant)| i.abi == abi && at.elapsed() < START_GRACE;
+        let installed = match self.installed.take().filter(just_now) {
+            Some((i, _)) => i,
+            // (and the startup agent once more, for the start after this one)
+            None => match install(adb, device, package, &abi, &self.kit, self.startup.is_some()).await {
+                Ok(i) => i,
+                Err(p) => return p.into(),
+            },
         };
         match attach_agent(adb, device, pid, &installed, package).await {
             Ok(()) => {
@@ -876,18 +932,27 @@ mod tests {
     fn the_main_process_unless_another_is_named() {
         // before Android 15 adbd lists no packages: the names decide
         let procs = [proc(10, "com.app:sync", &[]), proc(20, "com.app", &[]), proc(30, "com.apple", &[])];
-        assert_eq!(pick_process(&procs, "com.app", None, None).map(|p| p.pid), Some(20));
-        assert_eq!(pick_process(&procs, "com.app", Some("com.app:sync"), None).map(|p| p.pid), Some(10));
-        assert_eq!(pick_process(&procs, "com.app", Some("com.app:gone"), None), None);
-        assert_eq!(pick_process(&procs, "com.app", None, Some(10)).map(|p| p.pid), Some(10));
+        let pick = |procs: &[AppProcess], process: Option<&str>, pid: Option<u32>, before: Option<&str>| {
+            pick_process(procs, "com.app", process, pid, before).map(|p| p.pid)
+        };
+        assert_eq!(pick(&procs, None, None, None), Some(20));
+        assert_eq!(pick(&procs, Some("com.app:sync"), None, None), Some(10));
+        assert_eq!(pick(&procs, Some("com.app:gone"), None, None), None);
+        assert_eq!(pick(&procs, None, Some(10), None), Some(10));
         // not a process of com.app
-        assert_eq!(pick_process(&procs, "com.app", None, Some(30)), None);
+        assert_eq!(pick(&procs, None, Some(30), None), None);
         // only a secondary process runs: the newest one
         let only = [proc(10, "com.app:sync", &[]), proc(11, "com.app:push", &[])];
-        assert_eq!(pick_process(&only, "com.app", None, None).map(|p| p.pid), Some(11));
+        assert_eq!(pick(&only, None, None, None), Some(11));
         // a process named otherwise, listed under the package (Android 15+)
         let named = [proc(40, "custom.name", &["com.app"])];
-        assert_eq!(pick_process(&named, "com.app", None, None).map(|p| p.pid), Some(40));
+        assert_eq!(pick(&named, None, None, None), Some(40));
+        // the main process exited, and others run on: it is waited for
+        assert_eq!(pick(&only, None, None, Some("com.app")), None);
+        // so is one of an app without a main process; where that runs, it is the one
+        assert_eq!(pick(&only, None, None, Some("com.app:sync")), Some(10));
+        assert_eq!(pick(&only, None, None, Some("com.app:ui")), None);
+        assert_eq!(pick(&procs, None, None, Some("com.app:sync")), Some(20));
     }
 
     #[test]
@@ -913,6 +978,16 @@ mod tests {
         );
         // the agent holds only an app that is starting
         assert!(i.agent_arg("com.app", true).ends_with(";package=com.app;launch=1"));
+    }
+
+    #[test]
+    fn a_startup_agent_is_ready_while_its_stamp_is() {
+        let conf = "expires_at_ms=1790000300000\npackage=com.app\n";
+        assert!(stamp_is_fresh(&format!("{conf}1790000299\n")));
+        assert!(!stamp_is_fresh(&format!("{conf}1790000300\n")), "it has passed");
+        assert!(!stamp_is_fresh("1790000299\n"), "no agent there, so no stamp was printed");
+        assert!(!stamp_is_fresh(conf), "the time did not read");
+        assert!(!stamp_is_fresh(""));
     }
 
     #[test]

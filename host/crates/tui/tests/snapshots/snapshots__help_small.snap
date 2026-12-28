@@ -21,8 +21,8 @@ expression: "frame(12.0, SMALL, \"?\")"
 │ re│ Live     Space pause · F freeze · L live · +/= zoom in · - zoom out · 0 reset zoom       │   │
 │ no│          v range                                                                         │   │
 │ ch│ Graph    T source · t clock                                                              │▎  │
-│ ca│ Session  y copy · w save body · e export · : commands · ? help · x clear · A app         │   ┃
-│ lo│          :q quit                                                                         │▏  ┃
+│ ca│ Session  y copy · w save body · e export · : commands · ? help · x clear                 │   ┃
+│ lo│          Ctrl+t l attached apps · A another app · :q quit                                │▏  ┃
 │ no│ Mouse    click a row, a tab, a column's title · double-click opens                       │🮋▎ ┃
 │ ev│          wheel scrolls (zooms on the graph; Shift+wheel moves in time)                   │🮊  ┃
 │ st│          drag the graph to select a range, the border between boxes to resize            │🮇  ┃

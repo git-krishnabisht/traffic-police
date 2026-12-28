@@ -17,15 +17,29 @@ traffic-police doctor -p com.example.app
   traffic-police library (then use `--mode attach`). On the device, `adb logcat -s TrafficPolice`
   shows `capturing in <process>; socket @traffic-police_...` when capture starts, or why it did not
   (`... is not debuggable`).
-- **WAITING "... is frozen by Android":** Android 11 and later freeze apps cached in the background;
-  they run no code, so capture cannot answer until the app runs again. Bring it to the foreground.
-  On a test device you can turn freezing off in Developer options ("Suspend execution for cached
-  apps"; the name varies between versions).
+- **WAITING "frozen by Android in the background":** Android 11 and later freeze apps cached in the
+  background; they run no code, so capture cannot answer until the app runs again. Open it, and
+  capture starts, or goes on. On a test device you can turn freezing off in Developer options
+  ("Suspend execution for cached apps"; the name varies between versions).
+- **WAITING "com.example.app runs again as a build without the traffic-police library":** the app
+  you opened again is another build than the one that was captured. Install the one that has the
+  library, or start with `--mode attach`.
 - **DETACHED "another traffic-police took over":** a second traffic-police connected to the same
-  process.
+  process. Pick the app again (`A`) to take it back.
+- **The graph moves, but the list is empty:** the graph counts every byte of the app, also what goes
+  past the HTTP clients that can be read. The list then says how much that is, and why when it is
+  known. `doctor` looks at each part of the app.
+- **`⚠ webview not debuggable` in the footer:** the app does not let its web pages be read. WebView
+  113 and newer does by itself in a debuggable app, unless the app calls
+  `WebView.setWebContentsDebuggingEnabled(false)`; with an older one, the app has to call it with
+  `true`.
+- **`⚠ webview too old` in the footer:** web pages are read from WebView 91 on. Update Android System
+  WebView on the device. An emulator without the Play Store keeps the one that its image has.
+- **`⚠ flutter not read` in the footer:** the app has Flutter in it whose requests cannot be read,
+  because it is older than 3.22 or built for release, for example. `doctor` says why.
 - **Some requests are missing:** each mode's page lists what it does not capture
   ([library](library-mode.md#what-you-see), [attach](attach-mode.md#what-it-captures),
-  [Flutter](flutter-mode.md#what-it-cannot-do)). No mode sees WebView, Cronet or native sockets.
+  [Flutter](flutter-mode.md#what-it-cannot-do)). No mode sees Cronet or native sockets.
 
 ## Attach mode
 

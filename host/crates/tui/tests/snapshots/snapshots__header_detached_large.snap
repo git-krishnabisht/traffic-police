@@ -1,0 +1,5 @@
+---
+source: crates/tui/tests/snapshots.rs
+expression: "header_at(&mut app, LARGE, exited())"
+---
+ traffic-police  Pixel 8 [demo]  com.example.shop  ● DETACHED  the app exited · open it again, and capture goes on  ✎ 1 rule active                       26 requests · 14 KB in · 18 KB out · 1 failed

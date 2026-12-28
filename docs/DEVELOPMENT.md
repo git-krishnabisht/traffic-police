@@ -9,7 +9,7 @@
 ```sh
 cd host
 
-# unit, behavior, conformance and fake-adb tests, 65 UI snapshots
+# unit, behavior, conformance and fake-adb tests, 84 UI snapshots
 cargo test
 # after an intended UI change; review the snapshot diff
 INSTA_UPDATE=always cargo test -p traffic-police-tui

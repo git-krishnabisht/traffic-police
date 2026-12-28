@@ -129,6 +129,8 @@ Every OkHttp request that reaches the network, with:
 
 Also the HttpURLConnection connections you wrap, and the WebSockets you open with
 `TrafficPolice.newWebSocket`: a `ws` row, whose Response tab lists every message (`Enter` opens one).
+What the app's Flutter code and its web pages request is listed too, with nothing to add to the app:
+[Flutter apps and web pages](attach-mode.md#flutter-apps-and-web-pages).
 
 **Not captured in library mode:** responses OkHttp serves from its cache (they never reach the
 network), other HTTP stacks (Cronet, Ktor engines other than OkHttp, ...), gRPC channels without the

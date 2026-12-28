@@ -1,6 +1,7 @@
 //! Named actions and the keymap (ARCHITECTURE.md §5.13). Every command has a name (used by the
 //! user config's `[keymap]` and the command palette), a description, and default keys; the help
-//! screen, the key hints in the footer and the palette are all built from this table.
+//! screen, the key hints in the footer and the palette are all built from this table. A binding is
+//! one key, or two pressed one after the other (`ctrl+t l`).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -66,6 +67,7 @@ pub enum Action {
     Palette,
     Help,
     Clear,
+    Apps,
     SwitchApp,
     FrameRate,
     MoveUp,
@@ -249,11 +251,19 @@ pub const ACTIONS: &[Info] = &[
     info!(Help, "help", Session, "help", "Help: every key", ["?"]),
     info!(Clear, "clear", Session, "clear", "Clear the session (asks first)", ["x"]),
     info!(
+        Apps,
+        "apps",
+        Session,
+        "attached apps",
+        "Attached apps: go to one, as you left it, or attach another",
+        ["ctrl+t l"]
+    ),
+    info!(
         SwitchApp,
         "switch-app",
         Session,
-        "app",
-        "App: inspect another debuggable app (the device and app picker)",
+        "another app",
+        "Another app, attached beside the ones there are (the device and app picker)",
         ["A"]
     ),
     info!(FrameRate, "frame-rate", Session, "fps", "Show or hide the frame rate (fps)", []),
@@ -265,7 +275,7 @@ pub const ACTIONS: &[Info] = &[
         "remove",
         Rules,
         "remove",
-        "Rule form: remove the action or query parameter",
+        "Rule form: remove the action or query parameter; attached apps: detach one",
         ["delete", "backspace"]
     ),
     info!(SaveRule, "save-rule", Rules, "save", "Rule form: save the rule to rules.toml", ["ctrl+s"]),
@@ -401,9 +411,50 @@ impl fmt::Display for Key {
     }
 }
 
+/// What is pressed for an action: a key, or two one after the other, as `[keymap]` writes them
+/// (`ctrl+t l`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Binding {
+    pub key: Key,
+    pub then: Option<Key>,
+}
+
+impl Binding {
+    pub fn parse(s: &str) -> Result<Binding, String> {
+        let mut keys = s.split_whitespace();
+        let (key, then) = (keys.next().unwrap_or_default(), keys.next());
+        if keys.next().is_some() {
+            return Err(format!("{s:?} is more than two keys"));
+        }
+        Ok(Binding { key: Key::parse(key)?, then: then.map(Key::parse).transpose()? })
+    }
+
+    /// Whether both cannot be there: the same keys, or one is the first key of the other, which
+    /// then would never come to its second.
+    fn clashes(&self, other: &Binding) -> bool {
+        self.key == other.key && (self.then == other.then || self.then.is_none() || other.then.is_none())
+    }
+}
+
+impl From<Key> for Binding {
+    fn from(key: Key) -> Binding {
+        Binding { key, then: None }
+    }
+}
+
+impl fmt::Display for Binding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.key.fmt(f)?;
+        match &self.then {
+            Some(then) => write!(f, " {then}"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// An action's keys as `[keymap]` writes them, and whether they include `":q"`: only quit takes
 /// that, and `":wq"`, `":x"` and Neovim's other quit commands mean the same. `":"` alone is the key.
-fn bindings(action: Action, written: &[String]) -> Result<(Vec<Key>, bool), String> {
+fn bindings(action: Action, written: &[String]) -> Result<(Vec<Binding>, bool), String> {
     let mut keys = Vec::new();
     let mut colon_q = false;
     for w in written {
@@ -417,7 +468,7 @@ fn bindings(action: Action, written: &[String]) -> Result<(Vec<Key>, bool), Stri
                 }
                 colon_q = true;
             }
-            _ => keys.push(Key::parse(w)?),
+            _ => keys.push(Binding::parse(w)?),
         }
     }
     Ok((keys, colon_q))
@@ -427,8 +478,8 @@ fn bindings(action: Action, written: &[String]) -> Result<(Vec<Key>, bool), Stri
 /// there replaces its default keys.
 #[derive(Debug, Clone)]
 pub struct Keymap {
-    by_key: HashMap<Key, Action>,
-    by_action: HashMap<Action, Vec<Key>>,
+    by_key: HashMap<Binding, Action>,
+    by_action: HashMap<Action, Vec<Binding>>,
     /// `":q"` among quit's keys (see [`Keymap::colon_q`]).
     colon_q: bool,
 }
@@ -449,24 +500,22 @@ impl Default for Keymap {
 }
 
 impl Keymap {
-    fn set(&mut self, action: Action, keys: Vec<Key>) {
-        if let Some(old) = self.by_action.remove(&action) {
-            for k in old {
-                if self.by_key.get(&k) == Some(&action) {
-                    self.by_key.remove(&k);
+    fn set(&mut self, action: Action, keys: Vec<Binding>) {
+        for old in self.by_action.remove(&action).unwrap_or_default() {
+            self.by_key.remove(&old);
+        }
+        for k in keys {
+            // a key moved to this action leaves the action that had it, and so does one that is
+            // now the first of two, or that two began with
+            let gone: Vec<Binding> = self.by_key.keys().filter(|b| b.clashes(&k)).copied().collect();
+            for b in gone {
+                if let Some(v) = self.by_key.remove(&b).and_then(|had| self.by_action.get_mut(&had)) {
+                    v.retain(|x| *x != b);
                 }
             }
+            self.by_key.insert(k, action);
+            self.by_action.entry(action).or_default().push(k);
         }
-        for k in &keys {
-            // a key moved to this action leaves the action that had it
-            if let Some(prev) = self.by_key.insert(*k, action)
-                && prev != action
-                && let Some(v) = self.by_action.get_mut(&prev)
-            {
-                v.retain(|x| x != k);
-            }
-        }
-        self.by_action.insert(action, keys);
     }
 
     /// Apply `[keymap]` entries: `name = "key"` or `name = ["key", "key"]` (an empty list
@@ -493,10 +542,33 @@ impl Keymap {
     }
 
     pub fn action(&self, k: &KeyEvent) -> Option<Action> {
-        self.by_key.get(&Key::of(k)).copied()
+        self.by_key.get(&Key::of(k).into()).copied()
     }
 
-    pub fn keys(&self, action: Action) -> &[Key] {
+    /// The key, when it is the first of two for some action.
+    pub fn begins(&self, k: &KeyEvent) -> Option<Key> {
+        let key = Key::of(k);
+        self.by_key.keys().any(|b| b.key == key && b.then.is_some()).then_some(key)
+    }
+
+    /// The action of `first` and then this key, also with the first one's Ctrl or Alt still held
+    /// (`Ctrl+t Ctrl+l` for `Ctrl+t l`).
+    pub fn after(&self, first: Key, k: &KeyEvent) -> Option<Action> {
+        let then = Key::of(k);
+        let let_go = Key { mods: then.mods.difference(first.mods), ..then };
+        [then, let_go].iter().find_map(|&then| self.by_key.get(&Binding { key: first, then: Some(then) }).copied())
+    }
+
+    /// The keys that go on after `first`, and what they do, for the footer.
+    pub fn after_labels(&self, first: Key) -> Vec<(String, &'static str)> {
+        let then = |i: &'static Info| {
+            let seconds = self.keys(i.action).iter().filter(move |b| b.key == first).filter_map(|b| b.then);
+            seconds.map(|then| (then.to_string(), i.hint))
+        };
+        ACTIONS.iter().flat_map(then).collect()
+    }
+
+    pub fn keys(&self, action: Action) -> &[Binding] {
         self.by_action.get(&action).map_or(&[], |v| v.as_slice())
     }
 
@@ -602,9 +674,57 @@ mod tests {
         assert_eq!(m.action(&ev(KeyCode::Char(' '), KeyModifiers::NONE)), Some(Action::Freeze));
         assert_eq!(m.action(&ev(KeyCode::Char('q'), KeyModifiers::NONE)), None);
         assert_eq!(m.action(&ev(KeyCode::Char('F'), KeyModifiers::NONE)), None, "freeze's old key is gone");
-        assert!(m.keys(Action::Pause).iter().all(|k| k.code != KeyCode::Char(' ')));
+        assert!(m.keys(Action::Pause).iter().all(|k| k.key.code != KeyCode::Char(' ')));
         assert_eq!(Key::parse("shift+tab").unwrap().code, KeyCode::BackTab);
         assert_eq!(Key::parse("shift+g").unwrap(), Key::parse("G").unwrap());
+    }
+
+    #[test]
+    fn two_keys_one_after_the_other() {
+        let ctrl_t = ev(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        let l = ev(KeyCode::Char('l'), KeyModifiers::NONE);
+        let mut m = Keymap::default();
+        assert_eq!(m.key_label(Action::Apps), "Ctrl+t l");
+        assert_eq!(m.action(&ctrl_t), None, "the first key alone does nothing");
+        assert_eq!(m.begins(&l), None);
+        let first = m.begins(&ctrl_t).expect("the first of two");
+        assert_eq!(m.after(first, &l), Some(Action::Apps));
+        assert_eq!(m.after(first, &ev(KeyCode::Char('l'), KeyModifiers::CONTROL)), Some(Action::Apps), "Ctrl held");
+        assert_eq!(m.after(first, &ev(KeyCode::Char('L'), KeyModifiers::SHIFT)), None);
+        assert_eq!(m.after(first, &ctrl_t), None);
+        assert_eq!(m.after_labels(first), [("l".to_string(), "attached apps")]);
+        assert_eq!(m.action(&l), Some(Action::Right), "a second key keeps what it does alone");
+        // more on the same first key, and one that ends in a key with Ctrl
+        let two = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let errors = m.apply(&[
+            ("switch-app".into(), two(&["A", "ctrl+t a"])),
+            ("copy".into(), two(&["ctrl+t ctrl+l"])),
+            ("pause".into(), two(&["ctrl+t l x"])),
+        ]);
+        assert_eq!(errors, ["pause: \"ctrl+t l x\" is more than two keys"]);
+        assert_eq!(m.after(first, &ev(KeyCode::Char('a'), KeyModifiers::NONE)), Some(Action::SwitchApp));
+        assert_eq!(m.after(first, &ev(KeyCode::Char('l'), KeyModifiers::CONTROL)), Some(Action::Copy));
+        assert_eq!(m.after(first, &l), Some(Action::Apps));
+        assert_eq!(m.labels(Action::SwitchApp), ["A", "Ctrl+t a"]);
+        // a key alone takes the ones that began with it, and the first of two takes the key alone
+        assert!(m.apply(&[("freeze".into(), two(&["ctrl+t"])), ("find".into(), two(&["g f"]))]).is_empty());
+        assert_eq!((m.action(&ctrl_t), m.begins(&ctrl_t)), (Some(Action::Freeze), None));
+        assert!(m.keys(Action::Apps).is_empty() && m.keys(Action::Copy).is_empty());
+        assert_eq!(m.labels(Action::SwitchApp), ["A"]);
+        let g = ev(KeyCode::Char('g'), KeyModifiers::NONE);
+        assert_eq!(m.action(&g), None);
+        assert_eq!(m.labels(Action::Top), ["Home"]);
+        assert_eq!(m.after(Key::of(&g), &ev(KeyCode::Char('f'), KeyModifiers::NONE)), Some(Action::Find));
+    }
+
+    /// No default binding is lost to another one.
+    #[test]
+    fn the_default_keys_do_not_clash() {
+        let m = Keymap::default();
+        for i in ACTIONS {
+            let written = i.keys.iter().filter(|k| !k.starts_with(":") || k.len() == 1).count();
+            assert_eq!(m.keys(i.action).len(), written, "{}", i.name);
+        }
     }
 
     #[test]

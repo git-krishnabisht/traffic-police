@@ -8,8 +8,11 @@ mod common;
 
 use common::*;
 use traffic_police_backends::demo::DemoConfig;
+use traffic_police_core::SessionEvent;
 use traffic_police_core::backend::ConnectionStatus;
-use traffic_police_tui::Theme;
+use traffic_police_tui::apps::{Attached, Offered, State};
+use traffic_police_tui::picker::{Attach, Picked};
+use traffic_police_tui::{App, Theme};
 
 macro_rules! snap {
     ($name:literal, $frame:expr) => {
@@ -29,6 +32,39 @@ fn connections_at_each_size() {
 #[test]
 fn connections_empty_before_traffic() {
     snap!("connections_empty", frame(0.0, MEDIUM, ""));
+}
+
+/// The graph moves and nothing is listed: what that can be, and what is known of it.
+#[test]
+fn connections_empty_while_the_app_is_not() {
+    let mut app = empty_app();
+    let second = |s: u64, m: serde_json::Value| {
+        let mut m = m;
+        m["ts"] = (s * traffic_police_core::fmt::NS_PER_SEC).into();
+        m
+    };
+    let why = "The app's web pages (WebView 151.0.7922.199) cannot be read, so their requests are not listed: it has to call WebView.setWebContentsDebuggingEnabled(true).";
+    let messages = vec![
+        second(2, serde_json::json!({ "t": "traffic", "rx": 9_000, "tx": 1_000 })),
+        second(
+            3,
+            serde_json::json!({ "t": "diag", "level": "warn", "code": "webview_not_debuggable", "message": why }),
+        ),
+        second(
+            4,
+            serde_json::json!({ "t": "diag", "level": "warn", "code": "studio_inspector_present", "message": "Android Studio's network interceptor is also installed" }),
+        ),
+        second(6, serde_json::json!({ "t": "traffic", "rx": 409_000, "tx": 71_000 })),
+    ];
+    feed(&mut app, "attach", None, messages);
+    app.connection = Some(ConnectionStatus::Live(String::new()));
+    snap!("connections_empty_while_the_app_is_not", press(&mut app, MEDIUM, ""));
+}
+
+/// The app's Flutter code and web pages, read beside its Java code.
+#[test]
+fn connections_of_every_side() {
+    snap!("connections_of_every_side", press(&mut app_with_sides(), MEDIUM, ""));
 }
 
 #[test]
@@ -55,9 +91,13 @@ fn connections_sorted_and_extra_columns() {
 
 // --- header: what a device backend says about the connection ------------------------------
 
-fn header(app: &mut traffic_police_tui::App, status: ConnectionStatus) -> String {
+fn header(app: &mut App, status: ConnectionStatus) -> String {
+    header_at(app, MEDIUM, status)
+}
+
+fn header_at(app: &mut App, size: (u16, u16), status: ConnectionStatus) -> String {
     app.connection = Some(status);
-    press(app, MEDIUM, "").lines().next().unwrap_or_default().trim_end().to_string()
+    press(app, size, "").lines().next().unwrap_or_default().trim_end().to_string()
 }
 
 #[test]
@@ -68,15 +108,18 @@ fn header_connection_states() {
     );
     snap!("header_waiting_for_the_app", header(&mut app_at(0.0), waiting));
     snap!(
-        "header_following",
+        "header_runs_again_uncaptured",
         header(
             &mut app_at(12.0),
-            ConnectionStatus::Waiting("com.example.app exited; waiting for it to start again (--follow)".into())
+            ConnectionStatus::Waiting("com.example.app runs again as a build without the traffic-police library: nothing captures it (use one that has it, or --mode attach)".into())
         )
     );
     snap!(
         "header_detached",
-        header(&mut app_at(12.0), ConnectionStatus::Detached("the app exited · data kept".into()))
+        header(
+            &mut app_at(12.0),
+            ConnectionStatus::Detached("the app exited · open it again, and capture goes on".into())
+        )
     );
     snap!(
         "header_failed",
@@ -85,6 +128,22 @@ fn header_connection_states() {
             ConnectionStatus::Failed("the capture runtime in com.example.app speaks protocol 2; this traffic-police supports 1. The host is older: update traffic-police.".into())
         )
     );
+    // others are attached beside it
+    let mut app = beside_others(12.0);
+    snap!("header_beside_others", header(&mut app, ConnectionStatus::Live(String::new())));
+    // it exited: what to do about it is there whole, also in the smallest terminal. Its process's
+    // number goes, and the device's name where there is no room
+    let exited = || ConnectionStatus::Detached("the app exited · open it again, and capture goes on".into());
+    let end = |app: &mut App| {
+        let source = app.store.current_source().expect("the demo's app").id;
+        app.ingest(vec![SessionEvent::SourceDown { source, at: app.store.latest(), reason: "the app exited".into() }]);
+    };
+    end(&mut app);
+    snap!("header_detached_beside_others", header(&mut app, exited()));
+    let mut app = app_at(12.0);
+    end(&mut app);
+    snap!("header_detached_large", header_at(&mut app, LARGE, exited()));
+    snap!("header_detached_small", header_at(&mut app, SMALL, exited()));
     // before any traffic, the list tells the whole story
     let mut app = app_at(0.0);
     app.connection = Some(ConnectionStatus::Failed(
@@ -100,6 +159,64 @@ fn header_connection_states() {
             ConnectionStatus::Live("Pixel 8 [emulator-5554] · com.example.app (pid 4242)".into())
         )
     );
+}
+
+// --- the attached apps -------------------------------------------------------------------------
+
+/// The demo's app as one of four that are attached, on two devices.
+fn beside_others(at_s: f64) -> App {
+    let mut app = app_at(at_s);
+    (app.others, app.session) = (Some(Attach::Agent), 1);
+    let other = |id, process: &str, device: &str, state, pid, requests, new| Attached {
+        id,
+        serial: Some(device.into()),
+        device: format!("{} [{device}]", if device == "emulator-5554" { "Pixel 8" } else { "SM-A546E" }),
+        process: process.into(),
+        pid,
+        state,
+        requests,
+        new,
+        writes: false,
+    };
+    let me = app.store.current_source().expect("the demo's app");
+    let (process, pid, requests) = (me.process.clone(), me.pid, app.store.len());
+    app.attached = vec![
+        other(0, "com.example.maps", "emulator-5554", State::Live, Some(5100), 128, 3),
+        other(1, &process, "emulator-5554", State::Live, Some(pid), requests, 0),
+        other(2, "com.example.pay:sync", "emulator-5554", State::Detached, None, 1, 1),
+        other(5, "com.example.notes", "R5CW", State::Waiting, None, 0, 0),
+    ];
+    app
+}
+
+#[test]
+fn attached_apps() {
+    let offered = |process: &str, serial: &str, pid, capturing, frozen| {
+        let device = format!("{} [{serial}]", if serial == "R5CX" { "SM-S921B" } else { "Pixel 8" });
+        let (serial, package, process) = (serial.into(), process.into(), process.into());
+        Offered { app: Picked { serial, package, process, pid, capturing }, device, frozen }
+    };
+    let mut app = beside_others(12.0);
+    snap!("apps_looking", press(&mut app, MEDIUM, "<C-t>l"));
+    app.apps_offered(Ok(Vec::new()));
+    snap!("apps_no_other", press(&mut app, MEDIUM, ""));
+    let found = vec![
+        offered("com.example.maps", "emulator-5554", 5100, true, false),
+        offered("com.example.chat", "emulator-5554", 6200, true, false),
+        offered("com.example.mail", "R5CX", 911, false, false),
+        offered("com.example.shop", "R5CX", 1204, false, true),
+    ];
+    app.apps_offered(Ok(found.clone()));
+    snap!("apps_with_others_to_attach", press(&mut app, MEDIUM, "j"));
+    snap!("apps_detach", press(&mut app, MEDIUM, "kk<Del>"));
+    // the smallest terminal there is a screen for
+    let mut app = beside_others(12.0);
+    press(&mut app, SMALL, "<C-t>l");
+    app.apps_offered(Ok(found));
+    snap!("apps_small", press(&mut app, SMALL, "G"));
+    // one app, and the demo, where no other can be attached
+    snap!("apps_demo", frame(12.0, MEDIUM, "<C-t>l"));
+    snap!("first_of_two_keys", frame(12.0, MEDIUM, "<C-t>"));
 }
 
 // --- graph -----------------------------------------------------------------------------------

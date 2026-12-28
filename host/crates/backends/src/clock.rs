@@ -1,11 +1,16 @@
 //! The device's clocks. Its log and a Flutter app's VM service give wall-clock times, and the
 //! network timeline counts the device's boot clock. What is between the two changes when the
-//! wall clock is set: by the network, or by someone who tests what happens then.
+//! wall clock is set: by the network, or by someone who tests what happens then. The boot clock
+//! begins again when the device is started again; a session goes on all the same
+//! ([`SessionTime`]).
+
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::time::Instant;
 use traffic_police_adb::{Adb, Device};
 use traffic_police_core::Ts;
-use traffic_police_proto::msg::MAX_DEVICE_TS;
+use traffic_police_core::event::moved;
+use traffic_police_proto::msg::{Clock, MAX_DEVICE_TS};
 
 /// A time this far from where the clock should be, in nanoseconds, says that it was set.
 pub(crate) const JUMP: i128 = 2_000_000_000;
@@ -26,6 +31,12 @@ pub(crate) struct DeviceClock {
 const TICK: &str = "a=$(date +%s); while [ \"$(date +%s)\" = \"$a\" ]; do :; done; cat /proc/uptime; date +%s";
 
 impl DeviceClock {
+    /// As a runtime's `hello` has them: read back to back, its wall clock in milliseconds.
+    pub fn of(c: &Clock) -> DeviceClock {
+        let wall = i128::from(c.wall_ms) * 1_000_000;
+        DeviceClock { offset: wall - i128::from(c.ts), wall }
+    }
+
     /// Asks the device. `/proc/uptime` has hundredths of a second, so half of one is added to
     /// center the error. Android 8's `date` has no `%N` (it prints a literal N): then the shell
     /// waits for the next second to begin and reads the uptime right away, which puts the wall
@@ -48,6 +59,71 @@ impl DeviceClock {
     pub fn boot(&self) -> i128 {
         self.wall - self.offset
     }
+
+    /// The boot clock then, as a time of the device.
+    pub fn ts(&self) -> Ts {
+        self.boot().clamp(0, i128::from(MAX_DEVICE_TS)) as Ts
+    }
+
+    /// The clocks with a boot clock that is on the session's line ([`SessionTime`]).
+    pub fn moved(self, by: i64) -> DeviceClock {
+        DeviceClock { offset: self.offset - i128::from(by), ..self }
+    }
+}
+
+/// A session's line of time, which the readers of its device share (the capture and the log's):
+/// the boot clock of the device. When the device is started again (an emulator, mostly) that
+/// clock begins again, and another device has another one. The session goes on, so the times that
+/// come from then on are moved, to where the line would be by now. (Until 0.5.3 they were taken
+/// as they came: new requests were drawn before the ones captured earlier, off the graph.)
+#[derive(Debug, Clone, Default)]
+pub struct SessionTime(Arc<Mutex<Option<Boot>>>);
+
+/// The device's present boot.
+#[derive(Debug)]
+struct Boot {
+    serial: String,
+    /// The latest time its clock is known to have shown, and when that was.
+    shown: (Ts, Instant),
+    /// What its times are moved by.
+    by: i64,
+}
+
+impl SessionTime {
+    /// The device's boot clock shows `ts` now: what its times are moved by.
+    pub(crate) fn shows(&self, serial: &str, ts: Ts) -> i64 {
+        self.shows_at(Instant::now(), serial, ts)
+    }
+
+    fn shows_at(&self, at: Instant, serial: &str, ts: Ts) -> i64 {
+        let mut boot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let by = match boot.as_mut() {
+            None => 0,
+            // (two readers may bring what they read in the other order)
+            Some(b) if b.serial == serial && i128::from(b.shown.0) - i128::from(ts) < JUMP => {
+                if ts > b.shown.0 {
+                    b.shown = (ts, at);
+                }
+                return b.by;
+            }
+            Some(b) => {
+                let line = i128::from(moved(b.shown.0, b.by)) + (at - b.shown.1).as_nanos() as i128;
+                let by = i64::try_from(line - i128::from(ts)).unwrap_or(0);
+                tracing::info!(serial, "the device was started again: its times are moved by {by} ns");
+                by
+            }
+        };
+        *boot = Some(Boot { serial: serial.to_string(), shown: (ts, at), by });
+        by
+    }
+
+    /// The same boot's clock (its times are moved by `by`) has shown `ts` since.
+    pub(crate) fn has_shown(&self, by: i64, ts: Ts) {
+        let mut boot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(b) = boot.as_mut().filter(|b| b.by == by && ts > b.shown.0) {
+            b.shown = (ts, Instant::now());
+        }
+    }
 }
 
 /// The clocks from `/proc/uptime` and a `date` line, and whether they are exact: a date without
@@ -66,7 +142,7 @@ fn clock_from(text: &str) -> Result<(DeviceClock, bool), String> {
 }
 
 /// A device's wall-clock times on its boot clock, while its wall clock may be set.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Timeline {
     /// Wall clock minus boot clock, in nanoseconds: before each change, and now (last).
     offsets: Vec<i128>,
@@ -90,6 +166,13 @@ impl Timeline {
         (self.boot + self.at.elapsed().as_nanos() as i128).clamp(0, i128::from(MAX_DEVICE_TS)) as Ts
     }
 
+    /// Both clocks now.
+    pub fn sample(&self) -> Clock {
+        let ts = self.now();
+        let wall = i128::from(ts) + self.offsets.last().copied().unwrap_or_default();
+        Clock { ts, wall_ms: (wall / 1_000_000) as i64 }
+    }
+
     /// The boot time of a wall-clock time. After the clock was set there are several: the latest
     /// that has been is the likely one.
     pub fn of(&self, wall: i128) -> Ts {
@@ -102,15 +185,21 @@ impl Timeline {
         self.offsets.iter().map(of).filter(|t| *t <= now).max().unwrap_or_else(|| of(last))
     }
 
+    /// Whether `wall` is about what the device's wall clock shows now.
+    pub fn is_near(&self, wall: i128) -> bool {
+        let boot = wall - self.offsets.last().copied().unwrap_or_default();
+        (boot - i128::from(self.now())).abs() < JUMP
+    }
+
     /// The device's wall clock is `wall` now. False when that is not where it should be: it was
     /// set, or this computer slept. Then the clocks are to be read again.
     pub fn agrees(&mut self, wall: i128) -> bool {
-        let boot = wall - self.offsets.last().copied().unwrap_or_default();
-        if (boot - i128::from(self.now())).abs() >= JUMP {
-            return false;
+        let near = self.is_near(wall);
+        if near {
+            let boot = wall - self.offsets.last().copied().unwrap_or_default();
+            (self.boot, self.at) = (boot, Instant::now());
         }
-        (self.boot, self.at) = (boot, Instant::now());
-        true
+        near
     }
 
     /// The clocks read again; true when the wall clock was set.
@@ -147,6 +236,34 @@ mod tests {
         assert!(exact);
         assert_eq!(c.offset, 1_791_639_343 * S - 1_198_405_000_000);
         assert!(clock_from("").is_err());
+    }
+
+    #[test]
+    fn a_session_goes_on_when_its_device_is_started_again() {
+        const S: u64 = 1_000_000_000;
+        let began = Instant::now();
+        let at = |s: u64| began + std::time::Duration::from_secs(s);
+        let time = SessionTime::default();
+        assert_eq!(time.shows_at(at(0), "a", 7_200 * S), 0, "the first boot's times are the line");
+        assert_eq!(time.shows_at(at(100), "a", 7_300 * S), 0);
+        // the log's reader brings an earlier reading a moment later
+        assert_eq!(time.shows_at(at(100), "a", 7_299 * S), 0);
+        // started again: 20 s after the boot it is 40 s later than when its clock was read last
+        let by = time.shows_at(at(140), "a", 20 * S);
+        assert_eq!(moved(20 * S, by), 7_340 * S);
+        // the other reader comes to the same
+        assert_eq!(time.shows_at(at(150), "a", 30 * S), by);
+        // what was still on its way from the boot before says nothing of this one
+        time.has_shown(0, 7_301 * S);
+        assert_eq!(time.shows_at(at(155), "a", 35 * S), by);
+        // once more, before the clock is as far as it was: from where the line is now
+        let again = time.shows_at(at(215), "a", 12 * S);
+        assert_eq!(moved(12 * S, again), 7_415 * S);
+        // another device, which has been on for longer: its times are moved back
+        let other = time.shows_at(at(220), "b", 90_000 * S);
+        assert_eq!((moved(90_000 * S, other), other < 0), (7_420 * S, true));
+        // what it recorded before it was there may be from before the session's line began
+        assert_eq!(moved(S, other), 0);
     }
 
     #[test]

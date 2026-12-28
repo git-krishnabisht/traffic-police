@@ -7,9 +7,10 @@ or change a response's status, headers or body.
   <img src="../images/rules.png" alt="The rule form: the rule's name, the method, host and path it matches, and its actions, which replace pending with captured in the body and delay the response by 1500 ms">
 </p>
 
-They work in [library](library-mode.md) and [attach mode](attach-mode.md). In
-[Flutter mode](flutter-mode.md) nothing can change a response. WebSocket and gRPC calls pass as they
-are: rules see only HTTP requests. The demo shows two built-in rules.
+They work in [library](library-mode.md) and [attach mode](attach-mode.md), on the requests of the
+app's Java and Kotlin code. Nothing can change a response of its
+[Flutter code or web pages](attach-mode.md#flutter-apps-and-web-pages), in any mode. WebSocket and
+gRPC calls pass as they are: rules see only HTTP requests. The demo shows two built-in rules.
 
 ## Make a rule
 

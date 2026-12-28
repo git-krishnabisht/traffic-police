@@ -19,7 +19,6 @@ traffic-police                                                     # choose the 
 traffic-police -p com.example.app                                  # its main process
 traffic-police -s emulator-5554 -p com.example.app --launch        # start the app first
 traffic-police -p com.example.app --process com.example.app:sync   # another process
-traffic-police -p com.example.app --follow                         # keep watching across restarts
 ```
 
 `-s` chooses the device, by its serial from `adb devices`; with only one connected you do not need
@@ -39,20 +38,50 @@ Requests the app made before traffic-police connected are shown too (the runtime
 | **PAUSED** | You pressed `Space`: the app stops recording new requests |
 | **FROZEN** | You pressed `F`: the view stands still, and the capture continues |
 | **WAITING** | For the device, for the app to start, or for Android to unfreeze a cached app |
-| **DETACHED** | The app exited; everything captured stays on screen. With `--follow`, a restarted app continues as a new segment of the same timeline |
+| **DETACHED** | The app exited: it crashed, was stopped, or was swiped away. [Open it again](#when-the-app-exits), and capture goes on |
 | **FAILED** | The app cannot be watched, for the reason shown ([Troubleshooting](troubleshooting.md)) |
 | **REPLAY** | An opened file |
 
 One traffic-police watches a process at a time: a second one takes over, and the first shows
-DETACHED.
+DETACHED. Picking the app again there (`A`) takes it back.
 
-### Another app, without quitting
+### When the app exits
 
-Press `A` (or `:app`): the app picker opens on the session's device (`Esc` there lists the devices).
-Picking a debuggable app moves the network capture and the [log](logdawg.md)'s `package:mine` to it,
-the way the picker at the start would watch it (the agent is attached to an app without the
-library). The requests and lines so far stay, and the timeline marks the switch. `:q` in the picker
-goes back to the session.
+Everything captured stays on the screen, with your filter and your place in the list. Open the app
+again, and traffic-police attaches to it by itself: its requests go on below the earlier ones, and
+the graph marks where it exited and where it started. The same happens after the phone or the
+emulator restarts, and in every [mode](../../README.md#watch-your-app). An app that only goes to the
+background stays attached.
+
+What was captured is kept until you quit; `e` saves it to a [file](keys.md#copy-save-and-export).
+
+### Several apps at once
+
+Press `A` (or `:app`) to attach another app. The app picker opens on the device of the app you are
+looking at (`Esc` there lists the devices), and watches the app you pick as the picker at the start
+does: the agent is attached to an app without the library. `:q` goes back without picking.
+
+The apps from before stay attached, and are captured while you look at another one. The header
+counts them (`+1 app`).
+
+Press `Ctrl+T` and then `l` (or `:apps`) for the list of apps. It has the attached ones first, each
+with its state, its requests, and how many of them came since you left it. Below them, under **Ready
+to attach**, are the other apps you can attach.
+
+| Key | What it does |
+|---|---|
+| `Enter`, or its number | goes to the app. It is as you left it: its requests, log, view, filter, open request and place in the list. An app that is ready to attach is attached first |
+| `A` | opens the app picker |
+| `Delete` or `Backspace` | detaches the app, and asks first when that discards its requests |
+| `Esc` | closes the list |
+
+Ready to attach is every debuggable app that runs on one of your devices, whether capture runs in it
+already or not. With `--mode library` it is the apps that run capture (with the library, or with the
+agent from an earlier session), and with `--mode flutter` the Flutter apps. The list follows what
+you open and close while you look at it. An app that Android froze in the background can be attached
+too: its capture starts when you open it.
+
+[Rules](rules.md) apply to all attached apps; `Space` pauses the one on the screen.
 
 ## Without the UI
 
@@ -74,8 +103,9 @@ traffic-police tail --mode attach -p com.example.app --launch # attach mode, fro
 - **`record`** writes the file as it captures (with `--filter`, only matching requests, at the end).
 - **`doctor`** checks adb, the config, the terminal and clipboard, the project's `rules.toml`, each
   device, and with `--package` that the app is installed, debuggable and capturing (with
-  `--mode attach` or `--mode flutter`, what that mode needs). It changes nothing and exits with 1
-  when a check fails.
+  `--mode attach` or `--mode flutter`, what that mode needs), and whether its [Flutter requests and
+  web pages](attach-mode.md#flutter-apps-and-web-pages) can be read. It changes nothing and exits
+  with 1 when a check fails.
 
 Like the UI, `tail` and `record` begin with the requests the app made before they connected (the app
 keeps its last 1,000), and they apply your [rules](rules.md). Status goes to stderr, data to stdout;
@@ -109,7 +139,7 @@ leaves your machine: the traffic is made up.
 |---|---|
 | `--seed N` | Different traffic (the same seed always gives the same traffic) |
 | `--speed X` | Run simulated time faster, e.g. `--speed 3` |
-| `--restart-after SECS` | Make the app die and restart, to see DETACHED and re-attach markers |
+| `--restart-after SECS` | Make the app die and start again, to see it DETACHED and attached again |
 | `--theme dark\|light\|auto` | Color theme (`auto` reads `COLORFGBG` if your terminal sets it) |
 | `--no-images` | Draw images with half-blocks instead of terminal graphics |
 | `--log-file PATH` | Write the log somewhere else |

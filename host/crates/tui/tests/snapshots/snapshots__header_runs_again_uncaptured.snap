@@ -1,0 +1,5 @@
+---
+source: crates/tui/tests/snapshots.rs
+expression: "header(&mut app_at(12.0),\nConnectionStatus::Waiting(\"com.example.app runs again as a build without the traffic-police library: nothing captures it (use one that has it, or --mode attach)\".into()))"
+---
+ traffic-police  com.example.shop  pid 4312  ● WAITING  com.example.app runs again as a build without the traffic-police library: nothing …

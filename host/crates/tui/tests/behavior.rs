@@ -15,6 +15,8 @@ use traffic_police_core::fmt::{NS_PER_MS, NS_PER_SEC};
 use traffic_police_core::rows::Column;
 use traffic_police_core::store::SessionStore;
 use traffic_police_tui::app::{Focus, Overlay, Target};
+use traffic_police_tui::apps::{Ask, Attached, Offered, State};
+use traffic_police_tui::picker::{Attach, Picked};
 use traffic_police_tui::theme::{Depth, Palette};
 use traffic_police_tui::{App, Theme, render_text, ui};
 
@@ -67,6 +69,7 @@ fn the_mirror_layout_keeps_a_trickle_readable_next_to_a_flood() {
         process: "com.example.poller".into(),
         pid: 4242,
         instance: "test".into(),
+        part_of: None,
         mode: "library".into(),
         api: Some(35),
         runtime_version: None,
@@ -1955,27 +1958,229 @@ fn space_pauses_the_log_and_goes_on() {
     assert!(!app.recording && !app.log_paused);
 }
 
-/// `A`: another app to inspect. The demo says why not; a session on a device opens the picker
-/// (the event loop runs it), and a choice leaves a mark on the timeline. Then `package:mine` is
-/// the new app: its uid's lines, and the old app's processes no longer count.
+/// `A`: another app, attached beside this one. The demo says why not; a session on a device asks
+/// for the picker, which the event loop runs.
 #[test]
-fn another_app_is_picked_in_the_session_and_the_log_follows_it() {
-    use traffic_police_core::SessionEvent;
-    use traffic_police_core::event::MarkerKind;
-    use traffic_police_core::logdawg::{Level, LogInfo, LogLine};
+fn another_app_is_asked_for() {
     let mut app = app_at(12.0);
     let text = press(&mut app, MEDIUM, "A");
-    assert!(!app.switch_request && text.contains("not in the demo"), "{text}");
-    app.switch_apps = true;
+    assert!(app.ask.is_none() && text.contains("not in the demo"), "{text}");
+    app.others = Some(Attach::Agent);
     press(&mut app, MEDIUM, "A");
-    assert!(app.switch_request, "the picker is to open");
-    app.switch_request = false;
-    assert!(app.inspecting("demo", "com.example.shop") || !app.inspecting("emulator-5554", "com.example.other"));
-    let marks = app.store.markers().len();
-    app.switched_to("com.example.other", "emulator-5554");
-    let mark = &app.store.markers()[marks];
-    assert_eq!((mark.kind, mark.label.as_str()), (MarkerKind::Note, "switched to com.example.other"));
-    // the reader says the new app and its uid; only its lines are the app's now
+    assert_eq!(app.ask, Some(Ask::Pick));
+}
+
+/// Two keys, one after the other: the footer says how they go on; a key that does nothing after
+/// the first one says so and does nothing else; Esc and the mouse take the first one back.
+#[test]
+fn the_first_of_two_keys_waits_for_the_second() {
+    let mut app = app_at(12.0);
+    app.prefs.hints = false;
+    let footer = |text: &str| text.lines().last().unwrap().to_string();
+    let text = press(&mut app, LARGE, "<C-t>");
+    assert_eq!(app.begun.map(|k| k.to_string()), Some("Ctrl+t".into()));
+    let line = footer(&text);
+    assert!(line.contains("Ctrl+t then") && line.contains("l attached apps") && line.contains("Esc cancel"), "{line}");
+    assert_eq!(app.overlay, Overlay::None);
+    // x alone clears the session (it asks first)
+    let text = press(&mut app, LARGE, "x");
+    assert_eq!((app.overlay, app.begun), (Overlay::None, None));
+    assert!(text.contains("Ctrl+t x does nothing"), "{text}");
+    app.message = None;
+    let text = press(&mut app, LARGE, "<C-t><Esc>");
+    assert!(app.begun.is_none() && !text.contains("does nothing"), "{text}");
+    // held a little too long it comes twice, and the mouse may move meanwhile
+    press(&mut app, LARGE, "<C-t><C-t>");
+    app.handle_mouse(mouse(MouseEventKind::Moved, 40, 20));
+    assert!(app.begun.is_some());
+    wheel(&mut app, 40, 20, true);
+    assert_eq!(app.begun, None);
+    // l goes on, also with Ctrl still held; the same keys close the list
+    for keys in ["<C-t>l", "<C-t><C-l>"] {
+        press(&mut app, LARGE, keys);
+        assert_eq!(app.overlay, Overlay::Apps, "{keys}");
+        press(&mut app, LARGE, keys);
+        assert_eq!(app.overlay, Overlay::None, "{keys}");
+    }
+    // where a text is typed, the keys are the text's
+    press(&mut app, LARGE, "/<C-t>");
+    assert_eq!((app.overlay, app.begun), (Overlay::Filter, None));
+}
+
+/// An app attached beside the demo's.
+fn beside(id: u64, process: &str, state: State, requests: usize, new: usize) -> Attached {
+    Attached {
+        id,
+        serial: Some("emulator-5554".into()),
+        device: "Pixel 8 [emulator-5554]".into(),
+        process: process.into(),
+        pid: (state == State::Live).then_some(5100),
+        state,
+        requests,
+        new,
+        writes: false,
+    }
+}
+
+/// An app that can be attached: it runs capture, or it does not yet.
+fn offered(process: &str, pid: u32, capturing: bool) -> Offered {
+    let package = process.split(':').next().unwrap().to_string();
+    let app = Picked { serial: "emulator-5554".into(), package, process: process.into(), pid, capturing };
+    Offered { app, device: "Pixel 8 [emulator-5554]".into(), frozen: false }
+}
+
+/// The demo's app as one of three that are attached, with the list open.
+fn with_apps() -> App {
+    let mut app = app_at(12.0);
+    app.others = Some(Attach::Agent);
+    app.session = 1;
+    app.attached = vec![
+        beside(0, "com.example.maps", State::Live, 128, 3),
+        app_line(&app),
+        beside(4, "com.example.pay", State::Waiting, 0, 0),
+    ];
+    press(&mut app, LARGE, "<C-t>l");
+    app.apps_offered(Ok(vec![
+        offered("com.example.maps", 5100, true),
+        offered("com.example.chat", 6200, true),
+        offered("com.example.news", 6300, false),
+    ]));
+    app
+}
+
+fn app_line(app: &App) -> Attached {
+    let source = app.store.current_source().unwrap();
+    Attached { serial: source.serial.clone(), ..beside(1, &source.process, State::Live, app.store.len(), 0) }
+}
+
+/// The list of the attached apps: the cursor starts on the one on the screen, and Enter, a number
+/// or a click goes to another; one that is not attached is, whether it runs capture or not.
+#[test]
+fn the_list_goes_to_an_attached_app() {
+    let mut app = with_apps();
+    let text = press(&mut app, LARGE, "");
+    assert!(text.contains("com.example.maps") && text.contains("128 requests · 3 new"), "{text}");
+    let line = |name: &str| text.lines().find(|l| l.contains(name)).unwrap_or_default();
+    assert!(text.contains("Ready to attach"), "{text}");
+    assert!(line("com.example.chat").contains("● capture running"), "{text}");
+    assert!(line("com.example.news").contains("○ no capture yet"), "{text}");
+    assert_eq!(text.matches("com.example.maps").count(), 1, "an attached app is not offered again: {text}");
+    assert_eq!(app.apps.as_ref().unwrap().cursor, 1, "on the app on the screen");
+    // Enter on it closes the list
+    press(&mut app, LARGE, "<CR>");
+    assert_eq!((app.overlay, app.ask.take()), (Overlay::None, None));
+    let to = |keys: &str| {
+        let mut app = with_apps();
+        press(&mut app, LARGE, keys);
+        assert_eq!(app.overlay, Overlay::None, "{keys}");
+        app.ask.take()
+    };
+    assert_eq!(to("k<CR>"), Some(Ask::Show(0)));
+    assert_eq!(to("j<CR>"), Some(Ask::Show(4)));
+    assert_eq!(to("3"), Some(Ask::Show(4)));
+    assert_eq!(to("jj<CR>"), Some(Ask::Attach(offered("com.example.chat", 6200, true).app)));
+    assert_eq!(to("5"), Some(Ask::Attach(offered("com.example.news", 6300, false).app)));
+    assert_eq!(to("jjjj<CR>"), Some(Ask::Show(0)), "round to the first");
+    assert_eq!(to("A"), Some(Ask::Pick));
+    assert_eq!(to("<Esc>"), None);
+    // a click on its line
+    let mut app = with_apps();
+    let text = press(&mut app, LARGE, "");
+    let y = text.lines().position(|l| l.contains("com.example.pay")).unwrap();
+    let x = text.lines().nth(y).unwrap().find("com.example.pay").unwrap();
+    let x = text.lines().nth(y).unwrap()[..x].chars().count();
+    click(&mut app, x as u16, y as u16);
+    assert_eq!(app.ask.take(), Some(Ask::Show(4)));
+}
+
+/// The devices are looked at again and again while the list is open: the cursor stays on its app
+/// as others come and go, and when that app starts again in another process. The footer says what
+/// Enter does with it, and the box why there is nothing to attach.
+#[test]
+fn the_list_follows_what_can_be_attached() {
+    let footer = |text: &str| text.lines().last().unwrap().to_string();
+    let mut app = with_apps();
+    let text = press(&mut app, LARGE, "");
+    assert!(footer(&text).contains("Enter go to it") && footer(&text).contains("Del detach"), "{text}");
+    let text = press(&mut app, LARGE, "jj");
+    assert!(footer(&text).contains("Enter attach it") && !footer(&text).contains("detach"), "{text}");
+    app.apps_offered(Ok(vec![offered("com.example.bank", 7000, true), offered("com.example.chat", 6200, true)]));
+    app.apps_offered(Ok(vec![offered("com.example.bank", 7000, true), offered("com.example.chat", 8100, false)]));
+    press(&mut app, LARGE, "<CR>");
+    assert_eq!(app.ask.take(), Some(Ask::Attach(offered("com.example.chat", 8100, false).app)));
+    // it is attached now, and no longer offered
+    app.attached.push(beside(9, "com.example.chat", State::Waiting, 0, 0));
+    press(&mut app, LARGE, "<C-t>l");
+    app.apps_offered(Ok(vec![offered("com.example.chat", 8100, false)]));
+    let text = press(&mut app, LARGE, "G");
+    assert_eq!(text.matches("com.example.chat").count(), 1, "{text}");
+    assert_eq!(app.apps.as_ref().unwrap().cursor, 3, "on the last app: {text}");
+    assert!(text.contains("No other debuggable app is running: open one to attach it"), "{text}");
+    // what else there is to say
+    app.apps_offered(Err("No device is online".into()));
+    let text = press(&mut app, LARGE, "");
+    assert!(text.contains("No device is online") && !text.contains("No other"), "{text}");
+    for (attach, says) in [
+        (Attach::Flutter, "No other Flutter app is running: open one to attach it"),
+        (Attach::Not("no agent".into()), "No other app runs capture now"),
+    ] {
+        app.others = Some(attach);
+        app.apps_offered(Ok(Vec::new()));
+        let text = press(&mut app, LARGE, "");
+        assert!(text.contains(says), "{text}");
+    }
+}
+
+/// Detaching: asked first when requests go with it; not the only app, nor one that a file is
+/// being written from.
+#[test]
+fn an_app_is_detached_from_the_list() {
+    let mut app = with_apps();
+    let text = press(&mut app, LARGE, "k<Del>");
+    assert_eq!(app.overlay, Overlay::ConfirmDetach);
+    assert!(text.contains("Detach com.example.maps") && text.contains("Discard its 128 requests?"), "{text}");
+    press(&mut app, LARGE, "n");
+    assert_eq!((app.overlay, app.ask.take()), (Overlay::Apps, None), "the list stays");
+    press(&mut app, LARGE, "<Del>y");
+    assert_eq!((app.overlay, app.ask.take()), (Overlay::Apps, Some(Ask::Detach(0))));
+    // nothing would be lost: not asked
+    press(&mut app, LARGE, "jj<Del>");
+    assert_eq!((app.overlay, app.ask.take()), (Overlay::Apps, Some(Ask::Detach(4))));
+    // one that is not attached
+    let text = press(&mut app, LARGE, "j<Del>");
+    assert!(app.ask.is_none() && text.contains("this app is not attached"), "{text}");
+    app.attached[0].writes = true;
+    let text = press(&mut app, LARGE, "gg<Del>");
+    assert!(app.ask.is_none() && text.contains("a file is being written"), "{text}");
+    let mut app = app_at(12.0);
+    app.others = Some(Attach::Agent);
+    let text = press(&mut app, LARGE, "<C-t>l<Del>");
+    assert!(app.ask.is_none() && text.contains("the only attached app stays"), "{text}");
+}
+
+/// In the rule form the two keys open the list too, unless a value is being typed; the form is
+/// there when the app comes back.
+#[test]
+fn the_list_opens_over_the_rule_form() {
+    let mut app = app_at(12.0);
+    let (dir, _) = with_rules(&mut app, "form-apps", ONE_RULE);
+    press(&mut app, LARGE, "3<Enter><Enter>");
+    assert!(app.form.as_ref().is_some_and(|f| f.editing.is_some()), "a value is typed");
+    press(&mut app, LARGE, "<C-t>");
+    assert_eq!(app.begun, None, "the value takes the key");
+    press(&mut app, LARGE, "<Esc><C-t>l");
+    assert_eq!(app.overlay, Overlay::Apps);
+    press(&mut app, LARGE, "<Esc>");
+    assert!(app.overlay == Overlay::None && app.form.is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The log of an app that is installed once more: `package:mine` is its new uid's lines.
+#[test]
+fn the_logs_lines_are_the_apps_uid() {
+    use traffic_police_core::SessionEvent;
+    use traffic_police_core::logdawg::{Level, LogInfo, LogLine};
+    let mut app = app_at(12.0);
     press(&mut app, MEDIUM, "4");
     assert!(app.logdawg.lines() > 0, "the shop's lines");
     let info = LogInfo { package: Some("com.example.other".into()), uid: Some(10_301), ..LogInfo::default() };
@@ -3147,4 +3352,80 @@ fn zooming_keeps_in_view_what_is_looked_at() {
         let off = app.graph_time_at(x).unwrap().abs_diff(at);
         assert!(off <= 3 * column, "{} off, a column is {}", secs(off), secs(column));
     }
+}
+
+/// The header names what is read beside the capture, for as long as it is.
+#[test]
+fn the_header_names_the_sides_that_are_read() {
+    use traffic_police_core::SessionEvent;
+    let mut app = app_with_sides();
+    let header = |app: &mut App| press(app, MEDIUM, "").lines().next().unwrap().to_string();
+    assert!(header(&mut app).contains("  pid 4242  attach · Dart · WebView  ● LIVE"), "{}", header(&mut app));
+    let end = |app: &mut App, mode: &str| {
+        let source = app.store.sources().find(|s| s.mode == mode).unwrap().id;
+        app.ingest(vec![SessionEvent::SourceDown { source, at: 9 * NS_PER_SEC, reason: "the app exited".into() }]);
+    };
+    end(&mut app, "webview");
+    assert!(header(&mut app).contains("  attach · Dart  ● LIVE"), "{}", header(&mut app));
+    end(&mut app, "flutter");
+    assert!(header(&mut app).contains("  attach  ● LIVE"), "{}", header(&mut app));
+}
+
+/// The body box says why a body is not there, as the detail pane does. (Until 0.5.3 one that was
+/// not captured was "no response body".)
+#[test]
+fn the_body_box_says_why_a_body_is_not_there() {
+    let mut app = empty_app();
+    let mut messages = answered(1, 0, "https://api.example.com/none", "okhttp", serde_json::Value::Null);
+    (messages[2]["state"], messages[2]["bytes"]) = ("none".into(), 0.into());
+    let off = answered(2, 100, "https://api.example.com/off", "okhttp", serde_json::Value::Null);
+    let mut failed = answered(3, 200, "https://api.example.com/failed", "webview", serde_json::Value::Null);
+    failed.truncate(1);
+    failed.push(serde_json::json!({ "t": "fail", "ts": 2 * NS_PER_SEC, "txn": 3, "phase": null,
+        "error": { "class": "net::ERR_CONNECTION_REFUSED" } }));
+    messages.extend(off.into_iter().chain(failed));
+    feed(&mut app, "library", None, messages);
+    for (path, want) in [
+        ("/none", "no response body"),
+        ("/off", "response body not captured (capture disabled), 5.0 KB passed through"),
+        ("/failed", "no response · net::ERR_CONNECTION_REFUSED  "),
+    ] {
+        let to = goto(&mut app, LARGE, path_is(path));
+        let text = press(&mut app, LARGE, &format!("{to}<Enter>"));
+        assert!(text.contains(want), "{path}: {text}");
+        press(&mut app, LARGE, "<Esc>");
+    }
+}
+
+/// Where a request of the app's Flutter code or of a web page came from, what became of a body
+/// that the page let go, and that no rule changes it.
+#[test]
+fn requests_of_the_other_sides_say_what_they_are() {
+    let mut app = app_with_sides();
+    let open = |app: &mut App, path: &'static str, tab: &str| {
+        let to = goto(app, LARGE, path_is(path));
+        press(app, LARGE, &format!("{to}<Enter>{tab}"))
+    };
+    let text = open(&mut app, "/v1/items", "");
+    assert!(text.contains("isolate main") && text.contains("id 77 · Dart code"), "{text}");
+    let text = press(&mut app, LARGE, "<Esc>");
+    assert!(!text.contains("id 77"), "{text}");
+    let text = open(&mut app, "/session", "");
+    assert!(text.contains("page  id 1 · web page"), "{text}");
+    assert!(text.contains("the page no longer had this body when it was read"), "{text}");
+    press(&mut app, LARGE, "<Esc>");
+
+    let (dir, _) = with_rules(&mut app, "sides", "");
+    for (path, whose) in [("/v1/items", "Flutter (Dart) code"), ("/session", "web pages")] {
+        let to = goto(&mut app, LARGE, path_is(path));
+        press(&mut app, LARGE, &format!("{to}r"));
+        let said = app.current_message().map(str::to_string);
+        assert_eq!(
+            said,
+            Some(format!("rules do not reach the app's {whose}, only its Java and Kotlin code")),
+            "{path}"
+        );
+        press(&mut app, LARGE, "<Esc>1");
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

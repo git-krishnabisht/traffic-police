@@ -127,6 +127,8 @@ struct Capture {
     backend: tokio::task::JoinHandle<()>,
     status: watch::Receiver<ConnectionStatus>,
     rules: Option<RulesWatch>,
+    /// Why requests are not listed, as far as it was said.
+    hidden: HashSet<String>,
 }
 
 /// The project's rules file while a capture runs (ARCHITECTURE.md §5.11).
@@ -205,7 +207,7 @@ impl Capture {
                 })
             }
         };
-        Ok(Capture { store, events, commands: Some(command_tx), backend, status, rules })
+        Ok(Capture { store, events, commands: Some(command_tx), backend, status, rules, hidden: HashSet::new() })
     }
 
     /// Runs until Ctrl+C, the duration, the backend's end, or `each` returning false; `each`
@@ -227,6 +229,9 @@ impl Capture {
                     Some(b) => {
                         self.store.apply_all(b);
                         self.report_rules_ack();
+                        for why in unsaid(&self.store, &mut self.hidden) {
+                            note(why);
+                        }
                         if !each(&mut self.store) {
                             return Stop::Done;
                         }
@@ -316,6 +321,13 @@ impl Capture {
     }
 }
 
+/// Why requests of the app are not listed, once each: nothing else says that some are missing.
+fn unsaid(store: &SessionStore, said: &mut HashSet<String>) -> Vec<String> {
+    let mut new: Vec<String> = store.hidden_because().iter().map(|d| d.message.clone()).collect();
+    new.retain(|why| said.insert(why.clone()));
+    new
+}
+
 /// The requests of a capture that finished since it last looked, in the order they came: `tail`
 /// prints them and `record` judges them, and then the store lets them go
 /// ([`SessionStore::forget`]), so a run of a day does not keep a day of requests.
@@ -383,13 +395,17 @@ struct EventLines {
 }
 
 impl StreamSink for EventLines {
-    fn source(&self, source: SourceId, device: &DeviceRecord, hello: &[u8], resumed: bool) {
+    fn source(&self, source: SourceId, device: &DeviceRecord, hello: &[u8], resumed: bool, ts_offset: i64) {
         let hello: serde_json::Value = serde_json::from_slice(hello).unwrap_or_default();
-        self.lines.write(&json!({
+        let mut v = json!({
             "v": 1, "type": "source", "source": source,
             "device": { "label": device.label, "serial": device.serial },
             "resumed": resumed, "hello": hello,
-        }));
+        });
+        if ts_offset != 0 {
+            v["ts_offset"] = json!(ts_offset);
+        }
+        self.lines.write(&v);
     }
 
     fn frame(&self, source: SourceId, f: &Frame) {
@@ -628,6 +644,7 @@ fn open_file(path: &Path) -> anyhow::Result<SessionStore> {
 mod tests {
     use super::*;
     use serde_json::Value;
+    use traffic_police_core::model::SourceInfo;
 
     /// Lines written to memory.
     #[derive(Clone, Default)]
@@ -676,6 +693,50 @@ mod tests {
             assert_ne!(r["state"], "waiting");
         }
         assert!(rows.iter().any(|r| r["response"]["body"].is_object()), "bodies are included");
+    }
+
+    #[test]
+    fn it_is_said_once_why_requests_are_not_listed() {
+        let (mut store, mut said) = (SessionStore::new(), HashSet::new());
+        let diag = |source, code: &str, message: &str| SessionEvent::Diagnostic {
+            source,
+            at: 0,
+            level: "warn".into(),
+            code: code.into(),
+            message: message.into(),
+        };
+        // the app starts twice, and the reason is the same
+        for (source, why) in [(1, vec!["its web pages cannot be read"]), (2, vec![])] {
+            store.apply(SessionEvent::SourceUp(Box::new(app(source))));
+            store.apply(diag(source, "webview_too_old", "its web pages cannot be read"));
+            store.apply(diag(source, "something_else", "nothing is missing"));
+            assert_eq!(unsaid(&store, &mut said), why);
+            assert_eq!(unsaid(&store, &mut said), [""; 0]);
+            store.apply(SessionEvent::SourceDown { source, at: 0, reason: "the app exited".into() });
+        }
+    }
+
+    /// An app that runs, as a source.
+    fn app(id: SourceId) -> SourceInfo {
+        SourceInfo {
+            id,
+            device_label: "Pixel".into(),
+            serial: None,
+            package: "com.example".into(),
+            process: "com.example".into(),
+            pid: 1,
+            instance: id.to_string(),
+            part_of: None,
+            mode: "attach".into(),
+            api: None,
+            runtime_version: None,
+            capabilities: Vec::new(),
+            hooks: Vec::new(),
+            okhttp_version: None,
+            clock: None,
+            started: 0,
+            ended: None,
+        }
     }
 
     #[tokio::test]
@@ -784,6 +845,7 @@ mod tests {
             backend,
             status,
             rules: Some(RulesWatch::start(path.clone(), first.clone())),
+            hidden: HashSet::new(),
         };
         // a file with a mistake is not sent, and the same rules are not sent again
         let bad = dir.join("bad.toml");

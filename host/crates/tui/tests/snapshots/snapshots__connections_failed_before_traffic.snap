@@ -2,7 +2,7 @@
 source: crates/tui/tests/snapshots.rs
 expression: "press(&mut app, SMALL, \"\")"
 ---
- traffic-police   ● FAILED  the capture runtime in com.example.app speaks protocol 2; this traffic-p
+ traffic-police   ● FAILED  the capture runtime in com.example.app speaks protocol 2; this traffic…
 ╭─ Network ────────────────────────────────────────────────── ━ Receiving 0 B/s   ━ Sending 0 B/s ─╮
 │ 1.0 KB/s                                                                                         │
 │                                                                                                  │

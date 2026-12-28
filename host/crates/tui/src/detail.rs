@@ -199,7 +199,20 @@ fn http_version(t: &Transaction) -> String {
     }
 }
 
-fn body_state_note(meta: &BodyMeta, dir: BodyDir, t: &Transaction) -> Option<String> {
+/// A failure's class, and its message when it has one.
+pub(crate) fn with_message(class: &str, message: Option<&str>) -> String {
+    message.map_or_else(|| class.to_string(), |m| format!("{class}: {m}"))
+}
+
+/// Why a web page's body is not there: Chrome keeps the bodies of a page up to a limit, and those
+/// of a page that was left no longer.
+fn gone(meta: &BodyMeta) -> String {
+    let size = if meta.total > 0 { format!(", {}", fmt::bytes(meta.total)) } else { String::new() };
+    format!("the page no longer had this body when it was read (too large, or the page was left){size}")
+}
+
+/// What there is to know about a body that is not here whole, or not at all.
+pub(crate) fn body_state_note(meta: &BodyMeta, dir: BodyDir, t: &Transaction) -> Option<String> {
     let what = if dir == BodyDir::Request { "request body" } else { "response body" };
     let s = match meta.state {
         BodyState::Truncated => {
@@ -210,6 +223,7 @@ fn body_state_note(meta: &BodyMeta, dir: BodyDir, t: &Transaction) -> Option<Str
         BodyState::NotCaptured => {
             format!("{what} not captured (capture disabled), {} passed through", fmt::bytes(meta.total))
         }
+        BodyState::Gone => gone(meta),
         BodyState::Streaming => format!("streaming… {} so far", fmt::bytes(meta.total)),
         BodyState::Error => format!("{what} ended with an error after {}", fmt::bytes(meta.total)),
         BodyState::Pending if t.state.is_open() => "waiting for the body…".into(),
@@ -358,10 +372,10 @@ pub fn build_doc(app: &mut App) -> Doc {
             if !has_resp {
                 let failure = app.view_store().txn(txn).failure.clone();
                 match failure {
-                    Some(f) => doc.head.push(DocRow::Line(Line::styled(
-                        format!("No response: {}: {}", f.class, f.message.unwrap_or_default()),
-                        theme.error(),
-                    ))),
+                    Some(f) => {
+                        let text = format!("No response: {}", with_message(&f.class, f.message.as_deref()));
+                        doc.head.push(DocRow::Line(Line::styled(text, theme.error())));
+                    }
                     None => doc.head.push(DocRow::Line(Line::styled("Waiting for the response…", theme.dim()))),
                 }
                 return doc;
@@ -440,6 +454,8 @@ pub fn build_doc(app: &mut App) -> Doc {
                             "captured in the network interceptor (no event listener installed; for enqueue() this is an OkHttp thread)"
                         }
                         Some("huc") => "captured on the thread that opened the HttpURLConnection",
+                        Some("isolate") => "made by the app's Dart code: dart:io tells its isolate, and no call stack",
+                        Some("page") => "made by a web page in the app's WebView: the script calls that led to it",
                         _ => "origin unknown",
                     };
                     doc.head.push(DocRow::Line(Line::styled(origin.to_string(), theme.faint())));
@@ -725,7 +741,7 @@ fn frame_line(theme: &Theme, f: &StackFrame) -> Line<'static> {
     let style = if app_frame { theme.accent().add_modifier(Modifier::BOLD) } else { theme.dim() };
     Line::from(vec![
         Span::styled(if app_frame { "  at " } else { "    at " }, theme.faint()),
-        Span::styled(format!("{}.{}", f.c, f.m), style),
+        Span::styled(f.name(), style),
         Span::styled(loc, if app_frame { theme.text() } else { theme.faint() }),
     ])
 }
@@ -924,7 +940,9 @@ fn overview_rows(app: &mut App, txn: TxnIdx, rows: &mut Vec<DocRow>, tokens: &mu
             Some("call") => "call site",
             Some("interceptor") => "interceptor thread",
             Some("huc") => "HttpURLConnection",
-            _ => "",
+            Some("isolate") => "Dart code",
+            Some("page") => "web page",
+            _ => "origin unknown",
         };
         rows.push(label_row(
             &theme,
@@ -1056,7 +1074,7 @@ fn overview_rows(app: &mut App, txn: TxnIdx, rows: &mut Vec<DocRow>, tokens: &mu
         rows.push(label_row(
             &theme,
             kind,
-            vec![Span::styled(format!("{}: {}{phase}", f.class, f.message.clone().unwrap_or_default()), theme.error())],
+            vec![Span::styled(with_message(&f.class, f.message.as_deref()) + &phase, theme.error())],
         ));
     }
     if t.lossy {

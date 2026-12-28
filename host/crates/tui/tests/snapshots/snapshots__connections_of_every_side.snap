@@ -1,0 +1,44 @@
+---
+source: crates/tui/tests/snapshots.rs
+expression: "press(&mut app_with_sides(), MEDIUM, \"\")"
+---
+ traffic-police  Pixel 8 [emulator-5554]  com.example.app  pid 4242  attach · Dart · WebView  ● LIVE      3 requests · 15 KB in · 144 B out
+╭─ Network · captured requests (whole-app data not available) ─────────────────────────────────────── ━ Receiving 0 B/s   ━ Sending 0 B/s ─╮
+│ 8.0 KB/s     ┊▄▅▄▅▄                                                                                                                      │
+│              ███████▂                                                                                                                    │
+│ 4.0 KB/s     ████████▃                                                                                                                   │
+│              █████████▅▁                                                                                                                 │
+│        0 ┄┄┄┄┊┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │
+│              🮂🮂🮂🮂🮂🮂🮂▔▔▔▔                                                                                                                 │
+│  512 B/s     ┊                                                                                                                           │
+│              ┊                                                                                                                           │
+│ 1.0 KB/s     ┊                                                                                                                           │
+│              00:00.000            00:05.000            00:10.000            00:15.000            00:20.000             00:25.000         │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Requests 3 ─ Connection ─ Thread ─ Rules ─ Logdawg ─────────────────────────────────────────────────────────────────────────────────────╮
+│ Name                                                     Size  Type      Status         Time   Timeline                                  │
+│ config                                                 5.0 KB  json      200           90 ms       ▍                                     │
+│ items                                                  5.0 KB  json      200           90 ms          ▍                                  │
+│ session                                                5.0 KB  json      200           90 ms             ▍                               │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter open   / filter   Space pause   m pin   y copy   e export   c collapse   s sort   Tab next panel   :q quit   ? help

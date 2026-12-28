@@ -662,6 +662,36 @@ fn draw_once(app: &mut App) -> Duration {
     t.elapsed()
 }
 
+/// Going back to an app that was busy while another one was on the screen: the first frame places
+/// all that came, in each view. Until 0.5.3 Logdawg put every request in by itself, walking back
+/// over the new lines: five hours of the demo's traffic took 1.6 s.
+#[test]
+#[ignore = "run in release: cargo test --release -p traffic-police-tui --test perf -- --ignored --nocapture"]
+fn coming_back_to_an_app_that_was_busy() {
+    let _alone = alone();
+    let mut first = Vec::new();
+    for (view, keys) in
+        [("Connection View", "1"), ("its filter", "1/method:GET<CR>"), ("Thread", "2"), ("Logdawg", "4")]
+    {
+        let mut app = App::new(Default::default(), Default::default());
+        let mut demo = DemoSession::new(Default::default(), app.store.source_ids());
+        app.ingest(demo.advance(12 * NS_PER_SEC));
+        parse_keys(keys).unwrap().into_iter().for_each(|k| app.handle_key(k));
+        render_text(&mut app, 200, 50);
+        for minute in 1..=12 * 60 {
+            app.ingest(demo.advance((12 + minute * 60) * NS_PER_SEC));
+        }
+        let took = draw_once(&mut app);
+        let (requests, lines) = (app.store.len(), app.store.logs().len());
+        println!("back in {view:<36} {took:>8.2?}  ({requests} requests and {lines} log lines later)");
+        assert!(requests > 40_000 && lines > 100_000);
+        first.push((view, took));
+    }
+    for (view, took) in first {
+        assert!(took < WORST_FRAME, "{view}: the first frame took {took:?}");
+    }
+}
+
 /// Bodies that are large, or small and decode large (ARCHITECTURE.md §5.9): the frame that
 /// opens one (the UI task's part), the build (a worker's), what the view holds, and frames with
 /// it open. Up to 0.5.1 a body of up to 256 KB as captured was built on the UI task however

@@ -1,0 +1,5 @@
+---
+source: crates/tui/tests/snapshots.rs
+expression: "header(&mut app, ConnectionStatus::Live(String::new()))"
+---
+ traffic-police  Pixel 8 [demo]  com.example.shop  pid 4312  +3 apps  ● LIVE  ✎ 1 rule active            26 requests · 14 KB in · 18 KB out

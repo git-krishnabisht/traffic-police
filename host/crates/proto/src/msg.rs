@@ -30,6 +30,9 @@ pub enum DeviceMsg {
     Mark(Mark),
     Done(Done),
     Fail(Fail),
+    /// A transaction's headers as they went over the wire, when that is known only after its
+    /// `req` or `resp`.
+    Headers(WireHeaders),
     Rule(RuleApplied),
     /// A WebSocket message on a transaction's socket.
     Ws(Ws),
@@ -56,6 +59,7 @@ impl DeviceMsg {
             DeviceMsg::Mark(m) => m.ts,
             DeviceMsg::Done(m) => m.ts,
             DeviceMsg::Fail(m) => m.ts,
+            DeviceMsg::Headers(m) => m.ts,
             DeviceMsg::Rule(m) => m.ts,
             DeviceMsg::Ws(m) => m.ts,
             DeviceMsg::Dropped(m) => m.ts,
@@ -75,6 +79,7 @@ impl DeviceMsg {
             DeviceMsg::Mark(m) => m.seq,
             DeviceMsg::Done(m) => m.seq,
             DeviceMsg::Fail(m) => m.seq,
+            DeviceMsg::Headers(m) => m.seq,
             DeviceMsg::Rule(m) => m.seq,
             DeviceMsg::Ws(m) => m.seq,
             DeviceMsg::Dropped(m) => m.seq,
@@ -105,6 +110,10 @@ pub struct Hello {
     pub buffer: Option<BufferInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<CaptureConfig>,
+    /// The `instance` this one is a part of: traffic-police reads the same process in more than
+    /// one way (its Dart side, its web pages), and each way is a source of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_of: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -112,7 +121,7 @@ pub struct RuntimeInfo {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
-    /// `"library"` or `"attach"`.
+    /// `"library"` or `"attach"`; traffic-police's own readers are `"flutter"` and `"webview"`.
     pub mode: String,
 }
 
@@ -262,6 +271,13 @@ pub struct StackFrame {
     pub l: Option<i32>,
 }
 
+impl StackFrame {
+    /// `class.method`; a script's function has no class.
+    pub fn name(&self) -> String {
+        if self.c.is_empty() { self.m.clone() } else { format!("{}.{}", self.c, self.m) }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReqBodyInfo {
     #[serde(default = "minus_one")]
@@ -380,7 +396,7 @@ pub struct BodyEnd {
     pub dir: BodyDir,
     pub bytes: u64,
     pub captured: u64,
-    /// `complete`, `truncated`, `closed_early`, `none`, `not_captured`, `error`.
+    /// `complete`, `truncated`, `closed_early`, `none`, `not_captured`, `gone`, `error`.
     pub state: String,
     /// The bytes are after Content-Encoding decoding: the HTTP client decompressed them before
     /// the capture saw them (dart:io does); the headers stay as received.
@@ -494,6 +510,21 @@ pub struct Fail {
     /// A gRPC call's status: what the client library reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grpc: Option<GrpcStatus>,
+}
+
+/// The `headers` event: they replace those of the `req` or `resp`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireHeaders {
+    pub seq: u64,
+    pub ts: u64,
+    pub txn: u64,
+    /// `request` or `response`.
+    pub dir: BodyDir,
+    /// The status on the wire, where the client reported another one (304 for a cached copy that
+    /// was asked about and is still good, which the app gets as 200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub headers: Headers,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -894,6 +925,8 @@ mod tests {
             r#"{ "t": "mark", "seq": 45, "ts": 5822011500000, "txn": 7, "m": "resp_body_start" }"#,
             r#"{ "t": "done", "seq": 52, "ts": 5822130100000, "txn": 7 }"#,
             r#"{ "t": "fail", "seq": 70, "ts": 5830000000000, "txn": 11, "phase": "response_headers", "canceled": false, "simulated": false, "error": { "class": "java.net.SocketTimeoutException", "message": "timeout" } }"#,
+            r#"{ "t": "headers", "seq": 71, "ts": 5822012000000, "txn": 7, "dir": "request", "headers": [["Host", "api.example.com"], ["Cookie", "session=abc123"]] }"#,
+            r#"{ "t": "headers", "seq": 72, "ts": 5822013000000, "txn": 7, "dir": "response", "status": 304, "headers": [["etag", "\"5f1\""]] }"#,
             r#"{ "t": "dropped", "seq": 900, "ts": 5900000000000, "events": 412, "bytes": 3355443, "txns": [301, 302, 305], "txns_truncated": false }"#,
             r#"{ "t": "traffic", "seq": 88, "ts": 5824000000000, "rx": 18234112, "tx": 1203340, "since": 5823500000000 }"#,
             r#"{ "t": "diag", "seq": 3, "ts": 5800000000000, "level": "warn", "code": "hook_failed", "message": "not found", "data": { "hook": "okhttp.networkInterceptors" } }"#,

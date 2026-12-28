@@ -121,7 +121,7 @@ pub fn json_line(store: &SessionStore, i: TxnIdx, now: Ts, bodies: bool) -> Valu
                 (Some(file), _) => file.clone(),
                 (None, _) => "Unknown Source".to_string(),
             };
-            format!("{}.{}({at})", f.c, f.m)
+            format!("{}({at})", f.name())
         }).collect::<Vec<_>>(),
         "client": t.client.as_ref().map(|c| match &c.version {
             Some(v) => format!("{}/{v}", c.kind),

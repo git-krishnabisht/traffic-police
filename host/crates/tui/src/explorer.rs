@@ -14,7 +14,7 @@ use traffic_police_core::model::{BodyDir, TxnIdx};
 use crate::actions::Action;
 use crate::app::{App, Focus, Target};
 use crate::cells::{cols, draw_line, truncate};
-use crate::wrap;
+use crate::{detail, wrap};
 
 /// Which body the box shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -282,18 +282,18 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) {
         if has_body {
             return app.body_decoding(txn, dir).then(|| "decoding…".to_string());
         }
-        Some(if dir == BodyDir::Request {
-            if tx.req_body.total > 0 {
-                format!("request body not captured ({} sent)", fmt::bytes(tx.req_body.total))
-            } else {
-                "no request body".into()
+        let request = dir == BodyDir::Request;
+        let (what, meta) = if request { ("request", &tx.req_body) } else { ("response", &tx.resp_body) };
+        Some(match &tx.failure {
+            Some(f) if !request => {
+                format!("no response · {}", detail::with_message(f.short_class(), f.message.as_deref()))
             }
-        } else if let Some(f) = &tx.failure {
-            format!("no response · {}: {}", f.short_class(), f.message.clone().unwrap_or_default())
-        } else if tx.state.is_open() {
-            "waiting for the response…".into()
-        } else {
-            "no response body".into()
+            None if !request && tx.resp.is_none() && tx.state.is_open() => "waiting for the response…".into(),
+            // (until 0.5.3 one that was not captured was "no response body")
+            _ => detail::body_state_note(meta, dir, tx).unwrap_or_else(|| match meta.total {
+                0 => format!("no {what} body"),
+                n => format!("{what} body not captured ({})", fmt::bytes(n)),
+            }),
         })
     };
     let note = message(app);

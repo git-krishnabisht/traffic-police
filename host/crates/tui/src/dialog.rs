@@ -134,24 +134,31 @@ pub(crate) fn draw_columns(app: &mut App, area: Rect, buf: &mut Buffer, cursor: 
     }
 }
 
+/// A list's cursor after a turn of the wheel: a line on or back, among `len`.
+pub(crate) fn step(cursor: usize, by: isize, len: usize) -> usize {
+    cursor.saturating_add_signed(by.signum()).min(len.saturating_sub(1))
+}
+
 /// What a question asks: the box's title, the question, and what yes and no do.
-fn question(overlay: Overlay) -> Option<[&'static str; 4]> {
-    Some(match overlay {
+fn question(app: &App) -> Option<[String; 4]> {
+    let asks = match app.overlay {
         Overlay::ConfirmClear => ["Clear the session", "Discard every captured request?", "discard them", "keep them"],
         Overlay::ConfirmClearLogs => {
             ["Clear the log", "Discard the log's lines? The requests stay.", "discard them", "keep them"]
         }
         Overlay::ConfirmDiscard => ["Rule form", "Leave without saving the changes?", "leave", "stay in the form"],
+        Overlay::ConfirmDetach => return app.detach_question(),
         _ => return None,
-    })
+    };
+    Some(asks.map(String::from))
 }
 
 /// A question: `y` is yes, any other key no.
 pub(crate) fn draw_question(app: &mut App, area: Rect, buf: &mut Buffer) {
-    let Some([title, asks, yes, no]) = question(app.overlay) else { return };
+    let Some([title, asks, yes, no]) = question(app) else { return };
     let t = app.theme.clone();
     let r = centered(area, 56, 6);
-    let inner = open(app, buf, r, title);
+    let inner = open(app, buf, r, &title);
     text(buf, inner.x, inner.y, inner.width, vec![Span::styled(asks, t.text())]);
     for (i, (key, what)) in [("y", yes), ("n", no)].into_iter().enumerate() {
         let y = inner.y + 2 + i as u16;
@@ -238,6 +245,7 @@ impl App {
             Overlay::ConfirmClear if yes => self.clear_session(),
             Overlay::ConfirmClearLogs if yes => self.clear_logs(),
             Overlay::ConfirmDiscard if yes => self.form_discard(),
+            Overlay::ConfirmDetach => self.detach_answered(yes),
             _ => {}
         }
     }
@@ -281,6 +289,9 @@ impl App {
             Overlay::Palette => self.palette = None,
             Overlay::Diff => self.diff = None,
             Overlay::Help => self.help = Scroll::default(),
+            Overlay::Apps => self.apps = None,
+            // back to the list it was asked from
+            Overlay::ConfirmDetach => return self.detach_answered(false),
             _ => {}
         }
         self.overlay = Overlay::None;
@@ -295,7 +306,10 @@ impl App {
             _ => return self.close_dialog(),
         };
         match self.overlay {
-            Overlay::ConfirmClear | Overlay::ConfirmClearLogs | Overlay::ConfirmDiscard => self.answer(i == 0),
+            Overlay::ConfirmClear | Overlay::ConfirmClearLogs | Overlay::ConfirmDiscard | Overlay::ConfirmDetach => {
+                self.answer(i == 0)
+            }
+            Overlay::Apps => self.choose_app(i),
             Overlay::Columns { .. } => {
                 self.overlay = Overlay::Columns { cursor: i };
                 self.toggle_column(i);
@@ -318,7 +332,6 @@ impl App {
 
     /// The wheel over the screen while a box is open: a text scrolls, a list's cursor moves.
     pub(crate) fn dialog_wheel(&mut self, by: isize) {
-        let step = |cursor: usize, len: usize| cursor.saturating_add_signed(by.signum()).min(len.saturating_sub(1));
         match self.overlay {
             Overlay::Diff => self.diff_wheel(by),
             Overlay::Decoded => self.decoded_wheel(by),
@@ -326,18 +339,19 @@ impl App {
                 self.help.wheel(by);
             }
             Overlay::Columns { cursor } => {
-                self.overlay = Overlay::Columns { cursor: step(cursor, Column::OPTIONAL.len()) };
+                self.overlay = Overlay::Columns { cursor: step(cursor, by, Column::OPTIONAL.len()) };
             }
             Overlay::Menu => {
                 if let Some(m) = &mut self.menu {
-                    m.cursor = step(m.cursor, m.items.len());
+                    m.cursor = step(m.cursor, by, m.items.len());
                 }
             }
             Overlay::Palette => {
                 if let Some(p) = &mut self.palette {
-                    p.cursor = step(p.cursor, p.shown.len());
+                    p.cursor = step(p.cursor, by, p.shown.len());
                 }
             }
+            Overlay::Apps => self.apps_wheel(by),
             _ => {}
         }
     }

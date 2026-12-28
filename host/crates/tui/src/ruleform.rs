@@ -525,8 +525,19 @@ impl App {
             return;
         }
         let file = self.rules_path().map(|p| rules::load(&p)).unwrap_or_default();
-        let draft = RuleDraft::for_request(&file, self.view_store().txn(txn));
+        let t = self.view_store().txn(txn);
+        let draft = RuleDraft::for_request(&file, t);
+        // what the app's other sides send is read from outside, and cannot be changed
+        let out_of_reach = match t.client.as_ref().map(|c| c.kind.as_str()) {
+            Some("dart:io") => Some("Flutter (Dart) code"),
+            Some("webview") => Some("web pages"),
+            _ => None,
+        };
         self.open_form(draft, None);
+        if let Some(what) = out_of_reach {
+            self.flash(format!("rules do not reach the app's {what}, only its Java and Kotlin code"));
+            return;
+        }
         self.flash(format!(
             "a rule that matches the request{}{}",
             self.keymap.note(Action::AddItem, "adds what it does"),
@@ -602,7 +613,7 @@ impl App {
         self.form_action(Action::Pause);
     }
 
-    fn form_action(&mut self, a: Action) {
+    pub(crate) fn form_action(&mut self, a: Action) {
         let page = usize::from(self.area.height / 2).max(1);
         let Some(form) = &mut self.form else { return };
         let row = form.row();
@@ -695,6 +706,8 @@ impl App {
             }
             Action::Back | Action::Quit => return self.form_leave(),
             Action::Help | Action::Palette => return self.run(a),
+            // the form stays open, and is there when this app comes back
+            Action::Apps | Action::SwitchApp => return self.run(a),
             Action::ViewConnections | Action::ViewThreads | Action::ViewLogdawg => return self.run(a),
             _ => {}
         }

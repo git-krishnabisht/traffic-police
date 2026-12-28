@@ -29,7 +29,10 @@ pub struct SourceInfo {
     pub process: String,
     pub pid: u32,
     pub instance: String,
-    /// `library`, `attach`, `demo`, `file`, `har`.
+    /// The instance it is a part of: the same process read in another way (its Dart side, its web
+    /// pages) beside its capture.
+    pub part_of: Option<String>,
+    /// `library`, `attach`, `flutter`, `webview`, `demo`, `file`, `har`.
     pub mode: String,
     pub api: Option<u32>,
     pub runtime_version: Option<String>,
@@ -47,6 +50,13 @@ impl SourceInfo {
     pub fn wall_ms(&self, ts: Ts) -> Option<i64> {
         let (mono, wall) = self.clock?;
         Some(wall + ((ts as i128 - mono as i128) / 1_000_000) as i64)
+    }
+
+    /// Moves its times by `by` ([`crate::event::moved`]).
+    pub fn move_by(&mut self, by: i64) {
+        let clock = self.clock.iter_mut().map(|(ts, _)| ts);
+        let ended = self.ended.iter_mut().map(|(ts, _)| ts);
+        clock.chain(ended).chain([&mut self.started]).for_each(|t| *t = crate::event::moved(*t, by));
     }
 }
 
@@ -136,7 +146,7 @@ impl Url {
 /// Which HTTP client produced a transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientInfo {
-    /// `okhttp`, `huc`, `har`, ...
+    /// `okhttp`, `huc`, `dart:io`, `webview`, `har`, ...
     pub kind: String,
     pub version: Option<String>,
 }
@@ -146,6 +156,7 @@ impl ClientInfo {
         let name = match self.kind.as_str() {
             "okhttp" => "OkHttp",
             "huc" => "HttpURLConnection",
+            "webview" => "WebView",
             "har" => "HAR",
             other => other,
         };
@@ -173,6 +184,8 @@ pub enum BodyState {
     None,
     /// Capture was disabled for this direction.
     NotCaptured,
+    /// A web page's: the page had let it go when it was asked for.
+    Gone,
     /// Reading or writing failed.
     Error,
 }
@@ -185,6 +198,7 @@ impl BodyState {
             "closed_early" => BodyState::ClosedEarly,
             "none" => BodyState::None,
             "not_captured" => BodyState::NotCaptured,
+            "gone" => BodyState::Gone,
             "error" => BodyState::Error,
             _ => BodyState::Complete,
         }

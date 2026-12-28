@@ -8,7 +8,7 @@
 mod jdwp;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -79,6 +79,10 @@ struct Dev {
     uids: HashMap<String, u32>,
     /// Device TCP ports and the host address that serves each (`forward tcp:0 tcp:<port>`).
     tcp: HashMap<u16, std::net::SocketAddr>,
+    /// Abstract sockets other than the runtimes', and the host address that serves each.
+    locals: HashMap<String, std::net::SocketAddr>,
+    /// Packages whose APK has Flutter's engine in it.
+    flutter: HashSet<String>,
     /// Packages `run-as` refuses (release builds; a userdebug image lists every app as
     /// debuggable).
     run_as_refused: HashSet<String>,
@@ -86,10 +90,7 @@ struct Dev {
     run_as_disabled: bool,
     /// No process is debuggable (`jdwp:<pid>` is refused).
     no_debuggers: bool,
-    /// How far the device's wall clock was set from where it was, in seconds.
-    clock_set: i64,
-    /// Since when its clocks run.
-    clock_runs: Option<std::time::Instant>,
+    clocks: Clocks,
     /// Shell commands with this in them are not answered yet.
     stalled: Option<String>,
     /// Which shell commands end without an exit code, by their place in `commands`.
@@ -98,12 +99,37 @@ struct Dev {
     files: HashMap<String, Vec<u8>>,
     /// Runtimes that start when the agent is attached to their process.
     agents: Vec<FakeRuntime>,
+    /// Packages with our agent in `code_cache/startup_agents`, and when its stamp passes.
+    startup_agents: HashMap<String, i64>,
     /// What `am start` does.
     on_start: Option<OnStart>,
 }
 
 /// Called for every `am start`, with whether it stops the app first (`-S`).
 type OnStart = Arc<dyn Fn(&FakeAdb, bool) + Send + Sync>;
+
+/// A device's clocks, in hundredths of a second.
+#[derive(Clone, Copy)]
+struct Clocks {
+    /// The boot clock and the wall clock, at `since`.
+    up: i64,
+    wall: i64,
+    since: Instant,
+    /// The device's shell says how far they are. Until then it says where they began, for tests
+    /// that compare times. (The apps' clock always runs.)
+    run: bool,
+    /// How far the wall clock was set from where it was.
+    set: i64,
+}
+
+impl Clocks {
+    fn passed(&self) -> i64 {
+        self.since.elapsed().as_millis() as i64 / 10
+    }
+}
+
+/// How long a device was on when it was made.
+const BASE_UP: i64 = 828_309;
 
 #[derive(Clone)]
 struct Process {
@@ -177,15 +203,17 @@ impl FakeAdb {
                 log_epoch: 0,
                 uids: HashMap::new(),
                 tcp: HashMap::new(),
+                locals: HashMap::new(),
+                flutter: HashSet::new(),
                 run_as_refused: HashSet::new(),
                 run_as_disabled: false,
                 no_debuggers: false,
-                clock_set: 0,
-                clock_runs: None,
+                clocks: Clocks { up: BASE_UP, wall: 1_790_000_000 * 100, since: Instant::now(), run: false, set: 0 },
                 stalled: None,
                 cut: 0..0,
                 files: HashMap::new(),
                 agents: Vec::new(),
+                startup_agents: HashMap::new(),
                 on_start: None,
             });
             id
@@ -236,24 +264,41 @@ impl FakeAdb {
         });
     }
 
-    /// Android freezes the process, or lets it run again: `cgroup.events` says so. What answers
-    /// for the process stops only where the test makes it.
+    /// Android freezes the process, or lets it run again: `cgroup.events` says so, and its
+    /// runtime says nothing meanwhile. What else answers for the process (a Dart VM service) stops
+    /// only where the test makes it.
     pub fn freeze(&self, serial: &str, pid: u32, frozen: bool) {
         self.with_device(serial, |d| {
             d.processes.iter_mut().find(|p| p.pid == pid).expect("the process runs").frozen = frozen;
+            for r in d.sockets.values().filter(|r| r.pid() == pid) {
+                r.inner.frozen.send_replace(frozen);
+            }
         });
     }
 
     /// The device's clocks run from now on. Until then they stand still at 1790000000 s, 8283.09 s
     /// after the boot.
     pub fn run_clocks(&self, serial: &str) {
-        self.with_device(serial, |d| d.clock_runs = Some(std::time::Instant::now()));
+        self.with_device(serial, |d| (d.clocks.since, d.clocks.run) = (Instant::now(), true));
     }
 
     /// The device's wall clock is set `seconds` from where it began. Records keep the times they
     /// are given.
     pub fn set_clock(&self, serial: &str, seconds: i64) {
-        self.with_device(serial, |d| d.clock_set = seconds);
+        self.with_device(serial, |d| d.clocks.set = seconds * 100);
+    }
+
+    /// The device is started again: its processes go, and so does its log. It is offline until
+    /// `set_online`; its boot clock shows `up` seconds now, and its wall clock went on.
+    pub fn reboot(&self, serial: &str, up: i64) {
+        self.set_online(serial, false);
+        let pids: Vec<u32> = self.with_device(serial, |d| d.processes.iter().map(|p| p.pid).collect());
+        pids.into_iter().for_each(|pid| self.kill_process(serial, pid));
+        self.with_device(serial, |d| {
+            let wall = d.clocks.wall + d.clocks.passed();
+            d.clocks = Clocks { up: up * 100, wall, since: Instant::now(), ..d.clocks };
+            d.records.clear();
+        });
     }
 
     /// Shell commands with `text` in them get their answers once this is set back to `None`.
@@ -271,9 +316,11 @@ impl FakeAdb {
         self.with_device(serial, |d| (d.logs.clear(), d.records.clear()));
     }
 
-    /// A line the process logs (what `logcat -d --pid=<pid>` shows).
+    /// A line the process logs (what `logcat -d --pid=<pid>` shows); one that is read as it comes
+    /// has it at once.
     pub fn log(&self, serial: &str, pid: u32, line: &str) {
         self.with_device(serial, |d| d.logs.push((pid, line.to_string())));
+        self.inner.log_changed.send_modify(|n| *n += 1);
     }
 
     /// A line of the device's log, as `logcat -B` writes it; open streams get it at once.
@@ -319,9 +366,21 @@ impl FakeAdb {
         self.with_device(serial, |d| d.files.keys().cloned().collect())
     }
 
+    /// The packages whose next start would load our agent (`code_cache/startup_agents`).
+    pub fn startup_agents(&self, serial: &str) -> Vec<String> {
+        self.with_device(serial, |d| d.startup_agents.keys().cloned().collect())
+    }
+
+    /// The app is updated: Android empties its `code_cache`, and the agent there goes.
+    pub fn update_app(&self, serial: &str, package: &str) {
+        self.with_device(serial, |d| d.startup_agents.remove(package));
+    }
+
     /// A debuggable process without capture; its runtime starts when the agent is attached.
     pub fn start_plain_app(&self, serial: &str, runtime: &FakeRuntime) {
+        runtime.inner.agent.store(true, Ordering::Relaxed);
         self.with_device(serial, |d| {
+            runtime.runs_on(d);
             d.processes.push(Process::new(runtime.pid(), runtime.process()));
             d.agents.push(runtime.clone());
         });
@@ -339,10 +398,25 @@ impl FakeAdb {
         });
     }
 
+    /// An abstract socket on the device, served by `to` on this computer (a WebView's DevTools);
+    /// it is gone with `None`.
+    pub fn listen_local(&self, serial: &str, name: &str, to: Option<std::net::SocketAddr>) {
+        self.with_device(serial, |d| match to {
+            Some(to) => drop(d.locals.insert(name.to_string(), to)),
+            None => drop(d.locals.remove(name)),
+        });
+    }
+
+    /// The package is a Flutter app: its APK has the engine's library in it.
+    pub fn has_flutter(&self, serial: &str, package: &str) {
+        self.with_device(serial, |d| d.flutter.insert(package.to_string()));
+    }
+
     /// A process with a capture runtime listening on its socket.
     pub fn start_app(&self, serial: &str, runtime: &FakeRuntime) {
         let name = runtime.socket_name();
         self.with_device(serial, |d| {
+            runtime.runs_on(d);
             d.processes.push(Process::new(runtime.pid(), runtime.process()));
             d.sockets.insert(name, runtime.clone());
         });
@@ -351,6 +425,7 @@ impl FakeAdb {
     /// The runtime in a process that runs already opens its socket.
     pub fn open_socket(&self, serial: &str, runtime: &FakeRuntime) {
         self.with_device(serial, |d| {
+            runtime.runs_on(d);
             d.sockets.insert(runtime.socket_name(), runtime.clone());
         });
     }
@@ -649,8 +724,17 @@ async fn transport_command(inner: &Arc<Inner>, s: &mut TcpStream, serial: &str, 
 }
 
 async fn device_service(inner: &Arc<Inner>, mut s: TcpStream, serial: &str, service: &str) {
-    if let Some(command) = service.strip_prefix("shell,v2,raw:") {
+    if let Some(command) = service.strip_prefix("shell,v2,raw:exec logcat ") {
+        serve_log_lines(inner, s, serial, command).await;
+    } else if let Some(command) = service.strip_prefix("shell,v2,raw:") {
         if !okay(&mut s).await {
+            return;
+        }
+        if command.contains("/proc/net/unix; r=$?") {
+            let r = wait_for_socket(inner, serial, command).await;
+            let mut packets = vec![1, 2, 0, 0, 0, b'0' + r, b'\n'];
+            packets.extend_from_slice(&[3, 1, 0, 0, 0, 0]);
+            let _ = s.write_all(&packets).await;
             return;
         }
         let ((out, err, exit), cut, start) = {
@@ -723,12 +807,15 @@ async fn device_service(inner: &Arc<Inner>, mut s: TcpStream, serial: &str, serv
         }
         let _ = s.write_all(b"OKAY\0\0\0\0").await;
         let _ = tokio::time::timeout(Duration::from_secs(1), s.read_to_end(&mut Vec::new())).await;
-    } else if let Some(port) = service.strip_prefix("tcp:") {
-        // a port of the device's own, as a forward to it reaches it
+    } else if service.starts_with("tcp:") || service.starts_with("localabstract:") {
+        // a port or socket of the device's own, as a forward to it reaches it
         let to = {
             let st = inner.state.lock().unwrap();
             let d = st.devices.iter().find(|d| d.serial == serial);
-            d.and_then(|d| d.tcp.get(&port.parse().ok()?).copied())
+            d.and_then(|d| match service.split_once(':')? {
+                ("tcp", port) => d.tcp.get(&port.parse().ok()?).copied(),
+                (_, name) => d.locals.get(name).copied(),
+            })
         };
         let there = match to {
             Some(to) => TcpStream::connect(to).await.ok(),
@@ -770,6 +857,81 @@ async fn device_service(inner: &Arc<Inner>, mut s: TcpStream, serial: &str, serv
     } else {
         fail(&mut s, &format!("unknown service {service}")).await;
     }
+}
+
+/// `exec logcat -v brief --pid=<pid> -e '<regex>' -s <tag>:I …`, for as long as it is read: the
+/// process's lines with one of the tags, those from before first.
+async fn serve_log_lines(inner: &Arc<Inner>, mut s: TcpStream, serial: &str, command: &str) {
+    let mut changed = inner.log_changed.subscribe();
+    let pid: u32 = (command.split("--pid=").nth(1))
+        .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+        .expect("a process's log");
+    let tags: Vec<String> = (command.split(" -s ").nth(1).unwrap_or_default().split_whitespace())
+        .map(|t| format!("I/{}", t.trim_end_matches(":I")))
+        .collect();
+    let epoch = {
+        let mut st = inner.state.lock().unwrap();
+        let Some(d) = st.devices.iter_mut().find(|d| d.serial == serial) else { return };
+        d.commands.push(format!("exec logcat {command}"));
+        d.log_epoch
+    };
+    if !okay(&mut s).await {
+        return;
+    }
+    let mut had = 0;
+    let mut ended = [0u8; 1];
+    loop {
+        let lines = {
+            let st = inner.state.lock().unwrap();
+            match st.devices.iter().find(|d| d.serial == serial) {
+                Some(d) if d.state == "device" && d.log_epoch == epoch => {
+                    let of_it = d.logs.iter().filter(|(p, l)| *p == pid && tags.iter().any(|t| l.starts_with(t)));
+                    of_it.map(|(_, l)| format!("{l}\n")).collect::<Vec<_>>()
+                }
+                _ => return,
+            }
+        };
+        for l in lines.iter().skip(had) {
+            let mut packet = vec![1u8];
+            packet.extend_from_slice(&(l.len() as u32).to_le_bytes());
+            packet.extend_from_slice(l.as_bytes());
+            if s.write_all(&packet).await.is_err() {
+                return;
+            }
+        }
+        // (a log that was cleared begins anew)
+        had = lines.len();
+        tokio::select! {
+            r = changed.changed() => if r.is_err() { return },
+            _ = s.read(&mut ended) => return, // the client hung up
+        }
+    }
+}
+
+/// The device looks for an abstract socket in its list, up to so many times 30 ms, as grep says
+/// it: 0 there, 1 not there, 2 the list may not be read.
+async fn wait_for_socket(inner: &Arc<Inner>, serial: &str, command: &str) -> u8 {
+    let word = |before: &str, end: char| command.split(before).nth(1).and_then(|r| r.split(end).next()).unwrap_or("");
+    let (name, times) = (word("grep -q -F '@", '\''), word("-lt ", ' ').parse().unwrap_or(1));
+    for i in 0..times {
+        {
+            let mut st = inner.state.lock().unwrap();
+            let Some(d) = st.devices.iter_mut().find(|d| d.serial == serial) else { return 1 };
+            if i == 0 {
+                d.commands.push(command.to_string());
+            }
+            if !d.unix_readable {
+                return 2;
+            }
+            if d.locals.contains_key(name) {
+                return 0;
+            }
+        }
+        if i + 1 < times {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+    1
 }
 
 /// `exec:logcat -B … [-T <count | sssss.mmm>]`: the lines of the device's log from there (all it
@@ -857,9 +1019,9 @@ fn later_than(records: &[traffic_police_adb::logcat::Record], at: i128) -> usize
 /// `/proc/uptime` and `date`, now or at the next second's start (`tick`): both in the same steps
 /// of a hundredth. Android 8's date has no nanoseconds.
 fn clocks(d: &Dev, tick: bool) -> String {
-    let run = d.clock_runs.map_or(0, |since| since.elapsed().as_millis() as i64 / 10);
+    let run = if d.clocks.run { d.clocks.passed() } else { 0 };
     let run = if tick { (run + 99) / 100 * 100 } else { run };
-    let (up, wall) = (828_309 + run, (1_790_000_000 + d.clock_set) * 100 + run);
+    let (up, wall) = (d.clocks.up + run, d.clocks.wall + d.clocks.set + run);
     let date = match (tick, d.api < 28) {
         (true, _) => (wall / 100).to_string(),
         (false, true) => format!("{}N", wall / 100),
@@ -914,6 +1076,14 @@ fn run_shell(d: &mut Dev, command: &str) -> (String, String, u8) {
         let exit = u8::from(out.is_empty() && !with.is_empty());
         return (out, String::new(), exit);
     }
+    // which of the packages have Flutter's engine in an APK
+    if command.contains("/libflutter.so")
+        && let Some(list) = command.strip_prefix("for p in ").and_then(|rest| rest.split_once("; do"))
+    {
+        let asked = list.0.split_whitespace().map(unquote);
+        let out = asked.filter(|p| d.flutter.contains(p)).map(|p| format!("{p}\n")).collect();
+        return (out, String::new(), 0);
+    }
     if let Some(rest) = command.strip_prefix("test -d /proc/") {
         let pid: u32 = rest.split_whitespace().next().and_then(|p| p.parse().ok()).unwrap_or(0);
         return if d.processes.iter().any(|p| p.pid == pid) {
@@ -945,9 +1115,8 @@ fn run_shell(d: &mut Dev, command: &str) -> (String, String, u8) {
             (String::new(), "run-as: run-as is disabled from the kernel commandline\n".into(), 1)
         } else if d.run_as_refused.contains(&package) {
             (String::new(), format!("run-as: package not debuggable: {package}\n"), 1)
-        } else if what.starts_with("sh -c ") {
-            // the install script prints the data directory first
-            (format!("/data/user/0/{package}\n"), String::new(), 0)
+        } else if let Some(script) = what.strip_prefix("sh -c ") {
+            (run_as_script(d, &package, &unquote(script)), String::new(), 0)
         } else {
             (String::new(), String::new(), 0)
         };
@@ -1027,6 +1196,28 @@ fn run_shell(d: &mut Dev, command: &str) -> (String, String, u8) {
     (String::new(), format!("/system/bin/sh: {command}: not found\n"), 127)
 }
 
+/// The attach module's scripts in the app's data directory: the install, which prints the
+/// directory first, and what is done with the startup agent.
+fn run_as_script(d: &mut Dev, package: &str, script: &str) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let stamp = script.split_once("package=%s\\n' ").and_then(|(_, rest)| rest.split(' ').next()?.parse::<i64>().ok());
+    if script.starts_with("umask 077; pwd; ") {
+        if let Some(stamp) = stamp {
+            d.startup_agents.insert(package.to_string(), stamp);
+        }
+        return format!("/data/user/0/{package}\n");
+    }
+    if script.starts_with("rm -f code_cache/startup_agents/") {
+        d.startup_agents.remove(package);
+    } else if let (Some(stamp), Some(there)) = (stamp, d.startup_agents.get_mut(package)) {
+        *there = stamp;
+    } else if script.ends_with("date +%s") {
+        let conf = d.startup_agents.get(package).map(|at| format!("expires_at_ms={at}\npackage={package}\n"));
+        return format!("{}{now}\n", conf.unwrap_or_default());
+    }
+    String::new()
+}
+
 /// A word as the shell reads it: 'quoted' (traffic_police_adb::quote) or bare.
 fn unquote(word: &str) -> String {
     word.strip_prefix('\'').and_then(|w| w.strip_suffix('\'')).map_or(word.to_string(), |w| w.replace("'\\''", "'"))
@@ -1045,43 +1236,61 @@ struct Rt {
     process: String,
     pid: u32,
     instance: String,
+    /// The attach agent started it, not the library.
+    agent: AtomicBool,
     protocol: AtomicU32,
     /// Every event so far, encoded, with `seq` = index + 1.
     events: Mutex<Vec<Value>>,
     added: watch::Sender<usize>,
     alive: watch::Sender<bool>,
+    /// Frozen by Android: it runs no code.
+    frozen: watch::Sender<bool>,
     /// Bumped to close the connections (the process runs on).
     hung_up: watch::Sender<u64>,
+    /// Bumped when another host takes over.
+    replaced: watch::Sender<u64>,
     next_txn: AtomicU64,
-    started: Instant,
-    /// The `hello_ack`s received, for tests to look at.
+    /// The device's boot clock at one moment.
+    clock: Mutex<(u64, Instant)>,
+    /// The `hello_ack`s received, for tests to look at, and what `set_config` asked for since.
     acks: Mutex<Vec<Value>>,
+    configs: Mutex<Vec<Value>>,
 }
-
-/// The device clock at the fake process's start (nanoseconds).
-const BASE_TS: u64 = 5_000_000_000_000;
 
 impl FakeRuntime {
     pub fn new(package: &str, process: &str, pid: u32) -> FakeRuntime {
         let (added, _) = watch::channel(0);
         let (alive, _) = watch::channel(true);
+        let (frozen, _) = watch::channel(false);
         let (hung_up, _) = watch::channel(0);
+        let (replaced, _) = watch::channel(0);
         FakeRuntime {
             inner: Arc::new(Rt {
                 package: package.to_string(),
                 process: process.to_string(),
                 pid,
                 instance: format!("fake-{package}-{pid}"),
+                agent: AtomicBool::new(false),
                 protocol: AtomicU32::new(PROTOCOL_VERSION),
                 events: Mutex::new(Vec::new()),
                 added,
                 alive,
+                frozen,
                 hung_up,
+                replaced,
                 next_txn: AtomicU64::new(1),
-                started: Instant::now(),
+                clock: Mutex::new((BASE_UP as u64 * 10_000_000, Instant::now())),
                 acks: Mutex::new(Vec::new()),
+                configs: Mutex::new(Vec::new()),
             }),
         }
+    }
+
+    /// The attach agent put it into the app, in another session (`start_plain_app` says it of its
+    /// own).
+    pub fn of_an_agent(self) -> FakeRuntime {
+        self.inner.agent.store(true, Ordering::Relaxed);
+        self
     }
 
     /// Speaks another protocol version (for mismatch tests).
@@ -1107,8 +1316,24 @@ impl FakeRuntime {
         self.inner.acks.lock().unwrap().clone()
     }
 
+    /// The changes to its configuration that this runtime received (pause and resume).
+    pub fn configs(&self) -> Vec<Value> {
+        self.inner.configs.lock().unwrap().clone()
+    }
+
+    /// Another traffic-police connects: this one's connection is told so and ends.
+    pub fn replace(&self) {
+        self.inner.replaced.send_modify(|n| *n += 1);
+    }
+
+    /// Its clock is the device's from now on.
+    fn runs_on(&self, d: &Dev) {
+        *self.inner.clock.lock().unwrap() = (d.clocks.up as u64 * 10_000_000, d.clocks.since);
+    }
+
     fn now(&self) -> u64 {
-        BASE_TS + self.inner.started.elapsed().as_nanos() as u64
+        let (up, since) = *self.inner.clock.lock().unwrap();
+        up + since.elapsed().as_nanos() as u64
     }
 
     /// A finished request: `req`, `resp`, an empty response body, and `done`. Returns its id.
@@ -1148,8 +1373,9 @@ impl FakeRuntime {
     }
 
     fn hello(&self) -> Value {
+        let mode = if self.inner.agent.load(Ordering::Relaxed) { "attach" } else { "library" };
         json!({"t": "hello", "protocol": self.inner.protocol.load(Ordering::Relaxed),
-            "runtime": {"version": "0.1.0", "build": "fake", "mode": "library"},
+            "runtime": {"version": "0.1.0", "build": "fake", "mode": mode},
             "instance": self.inner.instance,
             "app": {"package": self.inner.package, "process": self.inner.process, "pid": self.inner.pid,
                 "debuggable": true},
@@ -1164,8 +1390,10 @@ impl FakeRuntime {
 
     async fn serve(&self, mut s: TcpStream) {
         let mut alive = self.inner.alive.subscribe();
+        let mut frozen = self.inner.frozen.subscribe();
         let mut hung_up = self.inner.hung_up.subscribe();
-        if !*alive.borrow() {
+        let mut replaced = self.inner.replaced.subscribe();
+        if !*alive.borrow() || !thawed(&mut frozen, &mut alive).await {
             return;
         }
         if send(&mut s, &self.hello()).await.is_err() {
@@ -1196,6 +1424,9 @@ impl FakeRuntime {
         let mut sent = ack["resume_after_seq"].as_u64().unwrap_or(0) as usize;
         let mut added = self.inner.added.subscribe();
         loop {
+            if !thawed(&mut frozen, &mut alive).await {
+                return;
+            }
             let batch: Vec<Value> = {
                 let events = self.inner.events.lock().unwrap();
                 events.get(sent.min(events.len())..).map(<[Value]>::to_vec).unwrap_or_default()
@@ -1208,7 +1439,13 @@ impl FakeRuntime {
             }
             tokio::select! {
                 _ = added.changed() => {}
+                _ = frozen.changed() => {}
                 _ = hung_up.changed() => return,
+                _ = replaced.changed() => {
+                    let bye = json!({"t": "bye", "reason": "replaced", "message": "another host connected"});
+                    let _ = send(&mut s, &bye).await;
+                    return;
+                }
                 _ = alive.changed() => {
                     if !*alive.borrow() {
                         return;
@@ -1227,6 +1464,7 @@ impl FakeRuntime {
                             let _ = send(&mut s, &json!({"t": "rules_ack", "id": m["id"], "active": 0})).await;
                         }
                         Some("set_config") => {
+                            self.inner.configs.lock().unwrap().push(m["config"].clone());
                             let config = json!({"recording": true, "body_cap": 10485760,
                                 "capture_request_bodies": true, "capture_response_bodies": true, "stack_depth": 64});
                             let _ = send(&mut s, &json!({"t": "config_ack", "id": m["id"], "config": config})).await;
@@ -1237,6 +1475,14 @@ impl FakeRuntime {
                 },
             }
         }
+    }
+}
+
+/// Waits while the process is frozen; `false` once it is gone.
+async fn thawed(frozen: &mut watch::Receiver<bool>, alive: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        r = frozen.wait_for(|frozen| !frozen) => r.is_ok(),
+        _ = alive.wait_for(|alive| !alive) => false,
     }
 }
 

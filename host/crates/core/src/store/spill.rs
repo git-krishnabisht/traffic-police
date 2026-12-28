@@ -1,8 +1,8 @@
 //! The spill file: body bytes past the memory budget, appended to one file in a private per-run
-//! directory, `<temp>/traffic-police-<pid>-<suffix>/` (mode 0700 on Unix). The directory goes
-//! away when the store that made it is dropped, when the process ends (also after a panic in the
-//! UI, or SIGTERM/SIGHUP: [`remove_all`]), and at the next start if this process died without
-//! either ([`remove_stale`]).
+//! directory, `<temp>/traffic-police-<pid>-<suffix>/` (mode 0700 on Unix); a temporary session
+//! recording has one too. The directory goes away with what made it ([`PrivateDir`]), when the
+//! process ends (also after a panic in the UI, or SIGTERM/SIGHUP: [`remove_all`]), and at the
+//! next start if this process died without either ([`remove_stale`]).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -30,9 +30,10 @@ pub fn parent() -> PathBuf {
 
 #[derive(Debug)]
 pub(crate) struct SpillFile {
-    dir: PathBuf,
     /// The file and its length (the offset of the next append).
     file: Mutex<(File, u64)>,
+    /// Last, so that the file in it is closed by then.
+    _dir: PrivateDir,
 }
 
 impl SpillFile {
@@ -41,16 +42,11 @@ impl SpillFile {
     }
 
     pub(crate) fn create_in(parent: &Path) -> io::Result<SpillFile> {
-        let dir = private_dir_in(parent)?;
-        let file = match OpenOptions::new().read(true).write(true).create_new(true).open(dir.join("bodies.bin")) {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&dir);
-                return Err(e);
-            }
-        };
-        tracing::info!("spilling bodies to {}", dir.display());
-        Ok(SpillFile { dir, file: Mutex::new((file, 0)) })
+        let dir = PrivateDir::create_in(parent)?;
+        let path = dir.path().join("bodies.bin");
+        let file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+        tracing::info!("spilling bodies to {}", dir.path().display());
+        Ok(SpillFile { file: Mutex::new((file, 0)), _dir: dir })
     }
 
     /// Appends the chunks back to back; returns where they start and how long they are.
@@ -79,35 +75,46 @@ impl SpillFile {
 
     #[cfg(test)]
     pub(crate) fn dir(&self) -> &Path {
-        &self.dir
+        self._dir.path()
     }
 }
 
-impl Drop for SpillFile {
+/// A private directory of this run (`<temp>/traffic-police-<pid>-<suffix>/`, mode 0700 on Unix),
+/// removed with what is in it when this is dropped; before that by [`remove_all`], or by
+/// [`remove_stale`] if this process dies. (Until 0.5.3 only a spill file's went before the
+/// process ended: a recording's stayed.)
+#[derive(Debug)]
+pub struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    pub fn create() -> io::Result<PrivateDir> {
+        Self::create_in(&parent())
+    }
+
+    fn create_in(parent: &Path) -> io::Result<PrivateDir> {
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = parent.join(format!("{PREFIX}{}-{:x}{n:x}", std::process::id(), nanos & 0xffff_ffff_ffff));
+        #[cfg_attr(not(unix), allow(unused_mut))] // only Unix sets a mode
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir)?;
+        DIRS.lock().unwrap_or_else(|e| e.into_inner()).push(dir.clone());
+        Ok(PrivateDir(dir))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-        DIRS.lock().unwrap_or_else(|e| e.into_inner()).retain(|d| d != &self.dir);
+        let _ = fs::remove_dir_all(&self.0);
+        DIRS.lock().unwrap_or_else(|e| e.into_inner()).retain(|d| d != &self.0);
     }
-}
-
-/// A new private directory for this run (`<temp>/traffic-police-<pid>-<suffix>/`, mode 0700 on
-/// Unix), removed by [`remove_all`] or found by [`remove_stale`] if this process dies.
-pub fn private_dir() -> io::Result<PathBuf> {
-    private_dir_in(&parent())
-}
-
-fn private_dir_in(parent: &Path) -> io::Result<PathBuf> {
-    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = parent.join(format!("{PREFIX}{}-{:x}{n:x}", std::process::id(), nanos & 0xffff_ffff_ffff));
-    #[cfg_attr(not(unix), allow(unused_mut))] // only Unix sets a mode
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&dir)?;
-    DIRS.lock().unwrap_or_else(|e| e.into_inner()).push(dir.clone());
-    Ok(dir)
 }
 
 /// Removes every spill directory of this process, when it ends. Stores that are still alive lose

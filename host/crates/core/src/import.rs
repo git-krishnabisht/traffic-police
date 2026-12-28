@@ -135,6 +135,7 @@ fn source_info(id: SourceId, s: &Value, creator: &str, started: Ts, base_ms: f64
         package,
         pid: s["pid"].as_u64().map_or(0, |p| p as u32),
         instance: format!("har-{id}"),
+        part_of: None,
         mode: "har".into(),
         api: None,
         runtime_version: None,

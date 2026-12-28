@@ -78,6 +78,8 @@ pub struct TrafficSeries {
     fine_from: Ts,
     fine_limit: usize,
     app: Vec<AppInterval>,
+    /// What the whole app has received and sent since its first sample.
+    app_total: (u64, u64),
     last_sample: HashMap<SourceId, (Ts, u64, u64)>,
 }
 
@@ -102,6 +104,7 @@ impl TrafficSeries {
             fine_from: 0,
             fine_limit: fine_limit.max(2),
             app: Vec::new(),
+            app_total: (0, 0),
             last_sample: HashMap::new(),
         }
     }
@@ -144,6 +147,7 @@ impl TrafficSeries {
         {
             let from = since.filter(|s| *s >= prev_at && *s < at).unwrap_or(prev_at);
             let (drx, dtx) = (rx.saturating_sub(prev_rx), tx.saturating_sub(prev_tx));
+            self.app_total = (self.app_total.0.saturating_add(drx), self.app_total.1.saturating_add(dtx));
             if drx > 0 || dtx > 0 {
                 let iv = AppInterval { from, to: at, rx: drx, tx: dtx };
                 let pos = self.app.partition_point(|x| x.to <= iv.to);
@@ -155,6 +159,11 @@ impl TrafficSeries {
 
     pub fn has_app_data(&self) -> bool {
         !self.last_sample.is_empty()
+    }
+
+    /// The bytes the whole app has received and sent while it was watched, as Android counts them.
+    pub fn app_total(&self) -> (u64, u64) {
+        self.app_total
     }
 
     /// Rates over `[from, to)` in `n` buckets.

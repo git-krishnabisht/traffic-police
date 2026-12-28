@@ -1,8 +1,9 @@
 //! Terminal lifecycle and the event loop (ARCHITECTURE.md §5.2 and §5.8).
 //!
-//! One task owns the [`App`]: it applies event batches from the backend, handles input, and
-//! redraws with frame pacing: at most `[ui] fps` frames a second, whether input, data or the
-//! clock changed the picture, and none while it stands still.
+//! One task owns the sessions, an [`App`] for each attached app (`sessions.rs`): it applies event
+//! batches from the backends to all of them, handles input for the one on the screen, and
+//! redraws that one with frame pacing: at most `[ui] fps` frames a second, whether input, data or
+//! the clock changed the picture, and none while it stands still.
 
 use std::cell::Cell;
 use std::io::{self, Stdout};
@@ -26,11 +27,15 @@ use tokio_stream::StreamExt;
 use traffic_police_core::SessionEvent;
 use traffic_police_core::backend::ConnectionStatus;
 
-use crate::app::{App, FPS_RANGE, JqJob, JqResult};
+use crate::app::{App, FPS_RANGE, JqJob, JqResult, SearchResult};
+use crate::apps::Ask;
 use crate::bodycache::BodyJob;
 use crate::bodyview::BodyView;
 use crate::images::Images;
+use crate::picker::{Attach, InSession, Learned, Offer, Picked, pick_in_session, watch_apps};
 use crate::screen::Screen;
+pub use crate::sessions::Session;
+use crate::sessions::Sessions;
 use crate::ui;
 
 type Tty = Terminal<Screen<Stdout>>;
@@ -294,36 +299,33 @@ pub(crate) fn setup() -> io::Result<Term> {
     }
 }
 
-pub struct RunOptions {
+pub struct RunOptions<'a> {
     /// Probe the terminal for a graphics protocol (otherwise half-blocks).
     pub detect_images: bool,
-    /// Connection status from the backend, shown in the header.
-    pub status: Option<tokio::sync::watch::Receiver<ConnectionStatus>>,
-    /// Another app picked in the session (`A`); `None` where that cannot be (the demo, a file).
-    pub switch: Option<Switching>,
+    /// Other apps attached beside the first (`A`, `Ctrl+t l`); `None` where that cannot be (the
+    /// demo, a file).
+    pub others: Option<Others<'a>>,
 }
 
-/// What picking another app in a session needs: the device and app picker on the session's
-/// screen, and where the choice goes.
-pub struct Switching {
+/// What attaching other apps needs: adb for the device and app picker, on the session's screen,
+/// and for the list, which offers them too; and what makes a session of a choice.
+pub struct Others<'a> {
     pub adb: traffic_police_adb::Adb,
-    /// Whether a process without the capture runtime can be picked (the agent is then attached
-    /// to it), or why not.
-    pub attach: Result<(), String>,
-    /// Takes the choice: the session moves its capture and its log there.
-    pub to: Box<dyn Fn(crate::picker::Picked) + Send>,
+    /// How they are attached.
+    pub attach: Attach,
+    /// Starts watching the app: its session.
+    pub start: Box<dyn FnMut(Picked) -> Session + 'a>,
 }
 
-/// Run the UI until the user quits. `events` carries batches from the backend; when it closes
-/// the UI keeps showing what was captured.
-pub async fn run(mut app: App, mut events: mpsc::Receiver<Vec<SessionEvent>>, opts: RunOptions) -> anyhow::Result<()> {
+/// Run the UI until the user quits, starting with this session.
+pub async fn run(mut first: Session, opts: RunOptions<'_>) -> anyhow::Result<()> {
     install_panic_hook();
     // Under NO_COLOR crossterm turns color commands into a bare reset that also clears bold and
     // reverse video; the monochrome theme emits no colors, so crossterm's filter stays off.
     crossterm::style::force_color_output(true);
     let mut term = setup()?;
     // The probe reads the terminal's answer from stdin, so it runs before the input stream exists.
-    app.images = if opts.detect_images {
+    first.app.images = if opts.detect_images {
         let images = Images::detect();
         // a terminal without a graphics protocol may print the query as text (Terminal.app shows
         // `Gi=31,…`), and the first frame only paints the cells it changes. Not
@@ -334,13 +336,12 @@ pub async fn run(mut app: App, mut events: mpsc::Receiver<Vec<SessionEvent>>, op
     } else {
         Images::halfblocks()
     };
-    app.switch_apps = opts.switch.is_some();
+    first.app.others = opts.others.as_ref().map(|o| o.attach.clone());
+    let (status_tx, status) = mpsc::unbounded_channel();
+    let mut sessions = Sessions::new(first, status_tx);
     // dropping `term` puts the terminal back
-    let end = event_loop(&mut term, &mut app, &mut events, opts.status, opts.switch).await;
-    // what still runs on workers for the UI is not wanted any more: searches, and files that
-    // quitting did not wait for (a signal, a second quit, the terminal gone), which are removed
-    app.stop_searches();
-    app.stop_exports();
+    let end = event_loop(&mut term, &mut sessions, status, opts.others).await;
+    sessions.stop();
     end
 }
 
@@ -350,8 +351,8 @@ struct Editor {
     path: std::path::PathBuf,
 }
 
-/// Ends a background task with the loop.
-struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+/// Ends a background task with what needs it.
+pub(crate) struct AbortOnDrop(pub Option<tokio::task::JoinHandle<()>>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -361,41 +362,51 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Where workers send what they did, each with the id of the session it is for.
+struct Workers {
+    jq: mpsc::UnboundedSender<(u64, JqJob, JqResult)>,
+    bodies: mpsc::UnboundedSender<(u64, BodyJob, BodyView)>,
+    searches: mpsc::UnboundedSender<(u64, Vec<SearchResult>)>,
+    exports: mpsc::UnboundedSender<(u64, std::path::PathBuf, Result<String, String>)>,
+}
+
 async fn event_loop(
     term: &mut Term,
-    app: &mut App,
-    events: &mut mpsc::Receiver<Vec<SessionEvent>>,
-    mut status: Option<tokio::sync::watch::Receiver<ConnectionStatus>>,
-    switch: Option<Switching>,
+    sessions: &mut Sessions,
+    mut status: mpsc::UnboundedReceiver<(u64, ConnectionStatus)>,
+    mut others: Option<Others<'_>>,
 ) -> anyhow::Result<()> {
-    if let Some(s) = &status {
-        app.connection = Some(s.borrow().clone());
-    }
     // `None` while an editor owns the terminal: the stream's reader thread would compete with
     // the editor for keystrokes.
     let mut input = Some(EventStream::new());
     let mut editor: Option<Editor> = None;
     let mut editor_ended: Option<Instant> = None;
-    let (jq_tx, mut jq_rx) = mpsc::unbounded_channel::<(JqJob, JqResult)>();
-    let (body_tx, mut body_rx) = mpsc::unbounded_channel::<(BodyJob, BodyView)>();
-    let (search_tx, mut search_rx) = mpsc::unbounded_channel::<Vec<crate::app::SearchResult>>();
-    let (rules_tx, mut rules_rx) = mpsc::unbounded_channel::<traffic_police_core::rules::RulesFile>();
-    let (export_tx, mut export_rx) = mpsc::unbounded_channel::<(std::path::PathBuf, Result<String, String>)>();
+    let (jq, mut jq_rx) = mpsc::unbounded_channel();
+    let (bodies, mut body_rx) = mpsc::unbounded_channel();
+    let (searches, mut search_rx) = mpsc::unbounded_channel();
+    let (exports, mut export_rx) = mpsc::unbounded_channel();
+    let workers = Workers { jq, bodies, searches, exports };
     // started once there is a rules file to watch (r can create it while the UI runs)
     let mut watcher = AbortOnDrop(None);
-    let mut backend_open = true;
+    let (rules_tx, mut rules_rx) = mpsc::unbounded_channel();
+    // looks for apps that can be attached, while the list of the attached ones is open. What it
+    // found is shown at once when the list is opened again, until the devices answered
+    let mut looker = AbortOnDrop(None);
+    let (offer_tx, mut offer_rx) = mpsc::unbounded_channel::<Offer>();
+    let mut offer: Option<Offer> = None;
+    let learned = Learned::default();
     let mut stop = StopSignals::new()?;
-    let mut pacer = Pacer::new(app.fps);
+    let mut pacer = Pacer::new(sessions.app().fps);
     // input or data changed what the next frame shows (the clock does that without a flag)
     let mut dirty = true;
     loop {
         // Wake when the next frame is due. None is due with nothing to draw, and none while an
         // editor has the terminal: what changes meanwhile is drawn when the editor returns.
-        let pending = editor.is_none() && (dirty || app.is_time_dependent());
+        let pending = editor.is_none() && (dirty || sessions.app().is_time_dependent());
         let wake = pending.then(|| tokio::time::Instant::from_std(pacer.next()));
         tokio::select! {
             ev = async { input.as_mut().expect("guarded").next().await }, if input.is_some() => {
-                if let Some(end) = on_input(app, ev, &mut dirty) {
+                if let Some(end) = on_input(sessions.app(), ev, &mut dirty) {
                     return end;
                 }
             }
@@ -404,6 +415,7 @@ async fn event_loop(
                 editor_ended = Some(Instant::now());
                 resume_terminal(term)?;
                 input = Some(EventStream::new());
+                let app = sessions.app();
                 match status {
                     Ok(s) if s.success() => app.flash(format!("returned from the editor ({})", path.display())),
                     Ok(s) => app.flash(format!("the editor exited with {s}")),
@@ -412,41 +424,45 @@ async fn event_loop(
                 dirty = true;
                 pacer.reset();
             }
-            batch = events.recv(), if backend_open => match batch {
-                Some(b) => {
-                    app.ingest(b);
-                    dirty = true;
+            (id, batch) = sessions.next(), if sessions.any_live() => {
+                dirty |= batch.is_some() && sessions.shows(id);
+                sessions.take(id, batch);
+            }
+            Some((id, now)) = status.recv() => {
+                sessions.connection(id, now);
+                dirty |= sessions.shows(id);
+            }
+            // (a worker's session may be gone by now)
+            Some((id, job, result)) = jq_rx.recv() => {
+                if let Some(app) = sessions.get(id) {
+                    app.finish_jq(job, result);
                 }
-                None => backend_open = false,
-            },
-            changed = async { status.as_mut().expect("guarded").changed().await }, if status.is_some() => {
-                match changed {
-                    Ok(()) => {
-                        app.connection = Some(status.as_ref().expect("guarded").borrow().clone());
-                    }
-                    Err(_) => status = None, // the backend is gone; keep the last status
+                dirty |= sessions.shows(id);
+            }
+            Some((id, job, view)) = body_rx.recv() => {
+                if let Some(app) = sessions.get(id) {
+                    app.finish_body(job, view);
                 }
-                dirty = true;
+                dirty |= sessions.shows(id);
             }
-            Some((job, result)) = jq_rx.recv() => {
-                app.finish_jq(job, result);
-                dirty = true;
+            Some((id, results)) = search_rx.recv() => {
+                if let Some(app) = sessions.get(id) {
+                    app.finish_searches(&results);
+                }
+                dirty |= sessions.shows(id);
             }
-            Some((job, view)) = body_rx.recv() => {
-                app.finish_body(job, view);
-                dirty = true;
-            }
-            Some(results) = search_rx.recv() => {
-                app.finish_searches(&results);
+            Some((id, path, result)) = export_rx.recv() => {
+                sessions.finish_export(id, &path, result);
                 dirty = true;
             }
             Some(f) = rules_rx.recv() => {
-                app.rules_reloaded(f);
+                sessions.rules_reloaded(&f);
                 dirty = true;
             }
-            Some((path, result)) = export_rx.recv() => {
-                app.finish_export(&path, result);
-                dirty = true;
+            Some(now) = offer_rx.recv() => {
+                sessions.app().apps_offered(now.clone());
+                offer = Some(now);
+                dirty |= sessions.app().lists_apps();
             }
             signal = stop.recv() => {
                 let near_editor = editor.is_some() || editor_ended.is_some_and(|t| t.elapsed() < EDITOR_INTERRUPT);
@@ -467,64 +483,75 @@ async fn event_loop(
         // each turn draws a frame: keys taken only when their branch won would wait many frames
         // each.
         if let Some(stream) = input.as_mut()
-            && let Some(end) = take_waiting_input(stream, app, &mut dirty).await
+            && let Some(end) = take_waiting_input(stream, sessions.app(), &mut dirty).await
         {
             return end;
         }
-        if backend_open {
-            let taken = ingest_waiting(events, app, INGEST_PER_TURN);
-            dirty |= taken.batches > 0;
-            backend_open = !taken.closed;
-        }
+        dirty |= sessions.take_waiting(INGEST_PER_TURN);
         if let Some(what) = take_worker_panic() {
             let what = what.split_once(": ").map_or(what.as_str(), |(_, m)| m).to_string();
-            app.flash(format!("a background task failed (a bug; details in the log): {what}"));
+            sessions.app().flash(format!("a background task failed (a bug; details in the log): {what}"));
             dirty = true;
         }
-        if app.should_quit {
+        if sessions.quits() {
             return Ok(());
         }
         if watcher.0.is_none()
-            && app.rules_file.is_some()
-            && let Some(path) = app.rules_path()
+            && let Some(path) = sessions.rules_file()
         {
             watcher.0 = Some(tokio::spawn(crate::rules::watch(path, rules_tx.clone())));
         }
-        dispatch_jobs(app, &body_tx, &jq_tx, &search_tx);
-        for job in app.take_export_jobs() {
-            let tx = export_tx.clone();
-            tokio::task::spawn_blocking(move || {
-                let path = job.path.clone();
-                let result = contained(|| job.run()).unwrap_or_else(|| {
-                    Err(format!("{} could not be written: an internal error (details in the log)", path.display()))
-                });
-                let _ = tx.send((path, result));
-            });
-        }
-        if std::mem::take(&mut app.switch_request)
-            && let Some(sw) = &switch
-        {
-            // the picker reads the keys meanwhile, with its own stream, on this screen; what the
-            // backends send waits in the channel and goes in after
-            drop(input.take());
-            let serial = app.store.current_source().and_then(|s| s.serial.clone());
-            let (adb, theme, attach) = (sw.adb.clone(), app.theme.clone(), sw.attach.clone());
-            let picked = crate::picker::pick_in_session(term, adb, theme, &app.keymap, attach, serial).await;
-            input = Some(EventStream::new());
-            match picked {
-                Ok(Some(p)) if app.inspecting(&p.serial, &p.process) => {
-                    app.flash(format!("{} is the app inspected now", p.process));
+        dispatch_jobs(sessions, &workers);
+        if let Some(ask) = sessions.app().ask.take() {
+            match (ask, &mut others) {
+                (Ask::Show(id), _) => sessions.show(id),
+                (Ask::Detach(id), _) => sessions.detach(id),
+                (Ask::Attach(p), Some(o)) => sessions.picked(p, &mut o.start),
+                (Ask::Pick, Some(o)) => {
+                    // The picker reads the keys meanwhile, on this screen, and the apps are captured
+                    // on. (Until 0.5.3 what they sent waited in the channel, which a busy app and its
+                    // log filled in some seconds. And the picker read the keys with a stream of its
+                    // own: when the terminal was closed meanwhile, crossterm read its end again and
+                    // again, and the next stream here waited for that for good.)
+                    let keys = input.as_mut().expect("the key that asked came from there");
+                    let picked = {
+                        let app = sessions.app();
+                        let (adb, theme, attach) = (o.adb.clone(), app.theme.clone(), o.attach.clone());
+                        let keymap = app.keymap.clone();
+                        let session = InSession { serial: app.serial(), attached: app.attached.clone() };
+                        let picker = pick_in_session(term, keys, adb, theme, &keymap, attach, learned.clone(), session);
+                        let mut picker = std::pin::pin!(picker);
+                        loop {
+                            tokio::select! {
+                                picked = &mut picker => break picked,
+                                (id, batch) = sessions.next(), if sessions.any_live() => sessions.take(id, batch),
+                            }
+                        }
+                    };
+                    match picked {
+                        Ok(Some(p)) => sessions.picked(p, &mut o.start),
+                        Ok(None) => {}
+                        Err(e) => sessions.app().flash(format!("the device picker failed: {e:#}")),
+                    }
                 }
-                Ok(Some(p)) => {
-                    app.switched_to(&p.package, &p.serial);
-                    (sw.to)(p);
-                }
-                Ok(None) => {}
-                Err(e) => app.flash(format!("the device picker failed: {e:#}")),
+                (Ask::Attach(_) | Ask::Pick, None) => {}
             }
             dirty = true;
             pacer.reset();
         }
+        match &others {
+            Some(o) if sessions.app().lists_apps() => {
+                if looker.0.is_none() {
+                    if let Some(last) = &offer {
+                        sessions.app().apps_offered(last.clone());
+                    }
+                    let look = watch_apps(o.adb.clone(), o.attach.clone(), learned.clone(), offer_tx.clone());
+                    looker.0 = Some(tokio::spawn(look));
+                }
+            }
+            _ => drop(std::mem::replace(&mut looker, AbortOnDrop(None))),
+        }
+        let app = sessions.app();
         if let Some((path, line)) = app.editor_request.take()
             && editor.is_none()
         {
@@ -546,25 +573,28 @@ async fn event_loop(
         }
         let started = Instant::now();
         if (dirty || app.is_time_dependent()) && pacer.due(started) {
+            sessions.before_frame();
+            let app = sessions.app();
             term.draw(|f| ui::draw(f, app))?;
             app.frames.record(started, started.elapsed());
             pacer.drawn(started);
             dirty = false;
             // drawing refreshes the rows, which can ask for body searches
-            dispatch_jobs(app, &body_tx, &jq_tx, &search_tx);
+            dispatch_jobs(sessions, &workers);
         }
     }
 }
 
 /// Applies the input events already waiting, without waiting for more: at most
-/// [`WAITING_INPUT`], and none after one that quits or opens the editor (the editor gets the
-/// keys typed after it). `Some` ends the loop with that result, as [`on_input`].
+/// [`WAITING_INPUT`], and none after one that quits, opens the editor or asks for another app
+/// (the editor, the picker or that app gets the keys typed after it). `Some` ends the loop with
+/// that result, as [`on_input`].
 async fn take_waiting_input<S>(stream: &mut S, app: &mut App, dirty: &mut bool) -> Option<anyhow::Result<()>>
 where
     S: tokio_stream::Stream<Item = io::Result<Event>> + Unpin,
 {
     for _ in 0..WAITING_INPUT {
-        if app.should_quit || app.editor_request.is_some() {
+        if app.should_quit || app.editor_request.is_some() || app.ask.is_some() {
             break;
         }
         let ev = tokio::select! {
@@ -594,32 +624,40 @@ fn on_input(app: &mut App, ev: Option<io::Result<Event>>, dirty: &mut bool) -> O
     }
 }
 
-/// Starts queued work off the UI task: body decodes, jq filters, and body searches.
-fn dispatch_jobs(
-    app: &mut App,
-    body_tx: &mpsc::UnboundedSender<(BodyJob, BodyView)>,
-    jq_tx: &mpsc::UnboundedSender<(JqJob, JqResult)>,
-    search_tx: &mpsc::UnboundedSender<Vec<crate::app::SearchResult>>,
-) {
+/// Starts what the session on the screen has queued off the UI task: body decodes, jq filters,
+/// body searches, and files to write.
+fn dispatch_jobs(sessions: &mut Sessions, workers: &Workers) {
+    let id = sessions.id();
+    let app = sessions.app();
     for job in app.take_body_jobs() {
-        let tx = body_tx.clone();
+        let tx = workers.bodies.clone();
         tokio::task::spawn_blocking(move || {
             let view = contained(|| job.run()).unwrap_or_else(failed_view);
-            let _ = tx.send((job, view));
+            let _ = tx.send((id, job, view));
         });
     }
     for job in app.take_jq_jobs() {
         let runner = app.jq_runner;
-        let tx = jq_tx.clone();
+        let tx = workers.jq.clone();
         tokio::task::spawn_blocking(move || {
             let result = contained(|| runner(&job.filter, &job.bytes))
                 .unwrap_or_else(|| Err("the filter stopped with an internal error (details in the log)".into()));
-            let _ = tx.send((job, result));
+            let _ = tx.send((id, job, result));
         });
     }
     for batch in app.take_search_jobs() {
-        let tx = search_tx.clone();
-        tokio::task::spawn_blocking(move || batch.run(|results| tx.send(results).is_ok()));
+        let tx = workers.searches.clone();
+        tokio::task::spawn_blocking(move || batch.run(|results| tx.send((id, results)).is_ok()));
+    }
+    for job in app.take_export_jobs() {
+        let tx = workers.exports.clone();
+        tokio::task::spawn_blocking(move || {
+            let path = job.path.clone();
+            let result = contained(|| job.run()).unwrap_or_else(|| {
+                Err(format!("{} could not be written: an internal error (details in the log)", path.display()))
+            });
+            let _ = tx.send((id, path, result));
+        });
     }
 }
 

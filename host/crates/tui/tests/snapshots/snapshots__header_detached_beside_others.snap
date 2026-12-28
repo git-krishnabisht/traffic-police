@@ -1,0 +1,5 @@
+---
+source: crates/tui/tests/snapshots.rs
+expression: "header(&mut app, exited())"
+---
+ traffic-police  Pixel 8 [demo]  com.example.shop  +3 apps  ● DETACHED  the app exited · open it again, and capture goes on     26 requests

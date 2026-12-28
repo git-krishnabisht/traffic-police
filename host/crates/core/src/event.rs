@@ -70,6 +70,15 @@ pub enum SessionEvent {
         at: Ts,
         name: String,
     },
+    /// The headers as they went over the wire, known only after the request or the response was
+    /// there: they replace those (PROTOCOL.md §7.1 `headers`).
+    Headers {
+        key: TxnKey,
+        dir: BodyDir,
+        at: Ts,
+        status: Option<u16>,
+        headers: Headers,
+    },
     /// Trailers and a gRPC status, just before the transaction completes or fails.
     Trailers {
         key: TxnKey,
@@ -135,11 +144,53 @@ impl SessionEvent {
             | SessionEvent::BodyProgress { key, .. }
             | SessionEvent::BodyEnd { key, .. }
             | SessionEvent::Mark { key, .. }
+            | SessionEvent::Headers { key, .. }
             | SessionEvent::Trailers { key, .. }
             | SessionEvent::Completed { key, .. } => Some(*key),
             _ => None,
         }
     }
+
+    /// Moves every device time in it by `by` ([`moved`]).
+    pub fn move_by(&mut self, by: i64) {
+        let m = |t: &mut Ts| *t = moved(*t, by);
+        match self {
+            SessionEvent::SourceUp(s) => s.move_by(by),
+            SessionEvent::Request(r) => {
+                m(&mut r.at);
+                r.marks.iter_mut().for_each(|(_, t)| m(t));
+            }
+            SessionEvent::Response(r) => m(&mut r.at),
+            SessionEvent::Failed(f) => m(&mut f.at),
+            SessionEvent::RuleApplied(r) => m(&mut r.at),
+            SessionEvent::Traffic { at, since, .. } => {
+                m(at);
+                since.iter_mut().for_each(m);
+            }
+            SessionEvent::Logs(lines) => lines.iter_mut().for_each(|l| m(&mut l.ts)),
+            SessionEvent::Clock { ts: at, .. }
+            | SessionEvent::SourceDown { at, .. }
+            | SessionEvent::WsMessage { at, .. }
+            | SessionEvent::Body { at, .. }
+            | SessionEvent::BodyProgress { at, .. }
+            | SessionEvent::BodyEnd { at, .. }
+            | SessionEvent::Mark { at, .. }
+            | SessionEvent::Headers { at, .. }
+            | SessionEvent::Trailers { at, .. }
+            | SessionEvent::Completed { at, .. }
+            | SessionEvent::Dropped { at, .. }
+            | SessionEvent::Diagnostic { at, .. }
+            | SessionEvent::Marker { at, .. } => m(at),
+            SessionEvent::RulesAck { .. } | SessionEvent::LogInfo(_) => {}
+        }
+    }
+}
+
+/// A device time on its session's line, which goes on when the device is started again: its boot
+/// clock then begins again, and `by` is what the times it gives are moved by (ARCHITECTURE.md
+/// §5.5).
+pub fn moved(ts: Ts, by: i64) -> Ts {
+    ts.saturating_add_signed(by).min(msg::MAX_DEVICE_TS)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

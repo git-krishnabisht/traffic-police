@@ -30,8 +30,8 @@ where it is not encrypted, and brings it to your terminal over adb. The app's HT
 pinned certificates included, and each request comes with the thread and the call stack that made
 it, as in Android Studio's Network Inspector.
 
-- **Any debuggable app.** Attach to it as it is, or add a small library to its debug build. Flutter
-  apps too.
+- **Any debuggable app.** Attach to it as it is, or add a small library to its debug build. The
+  requests of Flutter code and of web pages (WebView) are in the list too.
 - **Bodies you can read.** Fold JSON or query it with jq, and see protobuf (no schema needed), HTML,
   forms and images decoded.
 - **Responses you can change.** Slow a request down, make it fail or rewrite what comes back,
@@ -80,9 +80,10 @@ Choose the device and the app, and its traffic appears. There are three ways int
 
 | | [Attach mode](docs/guide/attach-mode.md) | [Library mode](docs/guide/library-mode.md) | [Flutter mode](docs/guide/flutter-mode.md) |
 |---|---|---|---|
-| **For** | any debuggable app | your own app | Flutter apps |
+| **For** | any debuggable app | your own app | Flutter apps, with no agent |
 | **App changes** | none | a library in the debug build | none |
 | **Sees** | OkHttp, HttpURLConnection, WebSockets, gRPC | the same, in the clients you hook | `dart:io`: package:http, dio, … |
+| **Also sees** | [Flutter requests, web pages](docs/guide/attach-mode.md#flutter-apps-and-web-pages) | Flutter requests, web pages | web pages |
 | **Rules** | yes | yes | no |
 | **Needs** | Android 8.0 or newer | Android 8.0 or newer | Flutter 3.22 or newer |
 | **Option** | `--mode attach` | none, with `-p` | `--mode flutter` |
@@ -92,11 +93,11 @@ The picker attaches to an app that does not have the library. To skip the picker
 ```sh
 traffic-police --mode attach -p com.example.app            # attach to the running app
 traffic-police --mode attach -p com.example.app --launch   # restart it; start-up requests too
-traffic-police -p com.example.app --follow                 # library mode, across restarts
+traffic-police -p com.example.app                          # library mode
 traffic-police doctor -p com.example.app                   # what is wrong, and how to fix it
 ```
 
-WebView, Cronet and native sockets are not captured in any mode.
+Cronet and native sockets are not captured in any mode.
 
 ## A closer look
 
@@ -163,6 +164,7 @@ traffic-police open login.trafficpolice                    # in the UI; HAR file
 | `Esc` | go back | `v` | select a time range on the graph |
 | `Tab` | next panel | `r` | make a rule from the request |
 | `1` `2` `3` `4` | requests, threads, rules, log | `y` `e` | copy, export |
+| `Ctrl+T` `l` | go to another app, or attach one | `m` | pin a request |
 | `?` | show every key | `:q` | quit |
 
 `:` runs any command by its name, and the mouse works too. You can change every key.
