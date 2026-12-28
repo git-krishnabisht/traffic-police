@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** The capture runtime of one app process: wiring, configuration, diagnostics, {@code hello}. */
 public final class CaptureRuntime {
-    public static final String VERSION = "0.5.3";
+    public static final String VERSION = "0.6.0";
     public static final int PROTOCOL = 1;
 
     private static volatile CaptureRuntime current;

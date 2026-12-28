@@ -5,7 +5,7 @@ plugins {
 
 allprojects {
     group = "io.trafficpolice"
-    version = "0.5.3"
+    version = "0.6.0"
 }
 
 // `./gradlew publishAllPublicationsToBuildRepository` writes the artifacts to build/repo, to test
