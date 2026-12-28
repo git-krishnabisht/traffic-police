@@ -1,6 +1,6 @@
-//! Logdawg's reader: the device's log while the UI runs (ARCHITECTURE.md §5.17).
+//! Logdawg's reader: the device's log while an app's session runs (ARCHITECTURE.md §5.17).
 //!
-//! One stream per device, `exec:logcat -B` over every process, read in binary and filtered on
+//! One stream per session, `exec:logcat -B` over every process, read in binary and filtered on
 //! the host: the app's other processes, its restarts and its crash are its uid's lines, and the
 //! view can show everything without asking the device again. Lines are sent in batches (every
 //! 30 ms, or 2000 lines) on the session's event channel; each line's wall clock goes onto the
@@ -30,7 +30,7 @@ use traffic_police_adb::{Adb, AdbError, Device};
 use traffic_police_core::SessionEvent;
 use traffic_police_core::logdawg::{Level, LogInfo, LogLine};
 
-use crate::clock::{DeviceClock, JUMP, MOVED};
+use crate::clock::{DeviceClock, JUMP, MOVED, SessionTime};
 use crate::device::choose_device;
 
 /// What to read.
@@ -64,9 +64,8 @@ pub struct LogdawgControl {
     /// From the UI: while true the log is not read. When it turns false the reader goes on after
     /// the last line it read, so what the device logged meanwhile comes too, while it has it.
     pub paused: Option<watch::Receiver<bool>>,
-    /// From the session: another app picked in it (its device and package). On the same device
-    /// the reader goes on after its last line, with the new app's uid.
-    pub target: Option<watch::Receiver<LogdawgTarget>>,
+    /// The session's time, which its capture has too.
+    pub time: SessionTime,
 }
 
 impl LogdawgControl {
@@ -74,25 +73,13 @@ impl LogdawgControl {
         self.paused.as_ref().is_some_and(|p| *p.borrow())
     }
 
-    /// The app to read for now, when the session says.
-    fn target(&self) -> Option<LogdawgTarget> {
-        self.target.as_ref().map(|t| t.borrow().clone())
-    }
-
-    /// A change the reader acts on; none comes from a side that is gone.
+    /// A change the reader acts on; none comes once the UI is gone.
     async fn changed(&mut self) {
-        tokio::select! {
-            _ = changed(&mut self.paused) => {}
-            _ = changed(&mut self.target) => {}
+        let Some(paused) = self.paused.as_mut() else { return std::future::pending().await };
+        if paused.changed().await.is_err() {
+            self.paused = None;
+            std::future::pending::<()>().await
         }
-    }
-}
-
-async fn changed<T>(rx: &mut Option<watch::Receiver<T>>) {
-    let Some(r) = rx.as_mut() else { return std::future::pending().await };
-    if r.changed().await.is_err() {
-        *rx = None;
-        std::future::pending::<()>().await
     }
 }
 
@@ -181,7 +168,7 @@ enum Fact {
 enum Ended {
     /// The UI went: stop.
     Closed,
-    /// The UI paused the log, or the session picked another app.
+    /// The UI paused the log, or the device's clock was set back.
     Changed,
     /// The device or the stream went: try again.
     Lost(String),
@@ -194,7 +181,6 @@ pub async fn run_logdawg(
     mut control: LogdawgControl,
     events: mpsc::Sender<Vec<SessionEvent>>,
 ) {
-    let mut target = target;
     let mut devices = adb.watch_devices();
     // where to go on, and the device it was read on (another device's log starts with its own
     // history)
@@ -204,9 +190,6 @@ pub async fn run_logdawg(
     loop {
         if events.is_closed() {
             return;
-        }
-        if let Some(t) = control.target() {
-            target = t;
         }
         if control.paused() {
             if !status(&events, &mut said, "paused".into()).await {
@@ -304,6 +287,8 @@ async fn read(
         Err(e) => return Ended::Lost(format!("the app's uid: {e}")),
     };
     let mut read_at = Instant::now();
+    // the lines' times on the session's line, once per boot of the device
+    let by = control.time.shows(&device.serial, now.ts());
     let next = position.next(&now);
     // a stream that goes on at a count of lines begins before the last one that was read, and
     // may begin before the first: what comes before one that was read is older than the session
@@ -381,7 +366,7 @@ async fn read(
                     if known.insert(r.pid) {
                         unnamed.push(r.pid);
                     }
-                    older.as_mut().unwrap_or(&mut batch).push(line_of(r, now.offset));
+                    older.as_mut().unwrap_or(&mut batch).push(line_of(r, now.moved(by).offset));
                 };
                 if let Some(e) = broken {
                     break Ended::Lost(e);
@@ -462,6 +447,7 @@ async fn read(
                             }
                             // the next lines use the new offset
                             (now, read_at) = (c, Instant::now());
+                            control.time.has_shown(by, now.ts());
                             position.offset = c.offset;
                         }
                         continue;
@@ -475,7 +461,7 @@ async fn read(
             }
             _ = control.changed() => {
                 // the stream closes when it is dropped
-                if control.paused() || control.target().is_some_and(|t| t != *target) {
+                if control.paused() {
                     break Ended::Changed;
                 }
             }

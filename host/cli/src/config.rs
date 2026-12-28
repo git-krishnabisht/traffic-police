@@ -42,18 +42,21 @@
 //! stack_depth = 64
 //! request_bodies = true
 //! response_bodies = true
+//! dart = true                 # with the library or the agent: what the app's Flutter code sends too (dart:io)
+//! webview = true              # what its web pages load too, where the app lets them be read
 //!
 //! [logdawg]                   # the device's log, in view 4 (ARCHITECTURE.md §5.17)
 //! enabled = true              # false: the log is not read
 //! buffers = ["main", "system", "crash"]  # logcat's buffers: main, system, crash, radio, kernel
 //! history = "all"             # lines from before the session started: all the device has, or a number (0-100000)
-//! keep = "64mb"               # memory the lines may use; the oldest go first
+//! keep = "64mb"               # memory the lines of each attached app may use; the oldest go first
 //! filter = "package:mine"     # the view's filter at start ("" for every line)
 //! requests = true             # the requests among the lines (R shows or hides them)
 //!
 //! [keymap]
 //! pause = "p"                 # an action's name, then one key or a list of keys
 //! copy = ["y", "ctrl+c"]
+//! switch-app = ["A", "ctrl+t a"]  # two keys, one after the other: Ctrl+T, then a
 //! quit = ":q"                 # what quits: ":q" (the default), keys ("q", "ctrl+c"), or both: ["q", ":q"]
 //!
 //! [adb]
@@ -61,7 +64,7 @@
 //! path = "/opt/android/platform-tools/adb"  # starts the server when none runs; doctor compares with it
 //!
 //! [storage]
-//! memory = "256mb"            # body bytes kept in memory before spilling to disk
+//! memory = "256mb"            # body bytes kept in memory, of all attached apps, before spilling to disk
 //! spill_dir = "/var/tmp"      # where spilled bodies and temporary recordings go
 //! ```
 
@@ -156,6 +159,8 @@ pub struct Capture {
     pub stack_depth: Option<Spanned<u32>>,
     pub request_bodies: Option<bool>,
     pub response_bodies: Option<bool>,
+    pub dart: Option<bool>,
+    pub webview: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -734,6 +739,13 @@ impl Loaded {
         out
     }
 
+    /// What is read of an app beside its Java and Kotlin code (`[capture] dart` and `webview`):
+    /// all there is, unless it is switched off.
+    pub fn beside(&self) -> traffic_police_backends::Beside {
+        let c = &self.config.capture;
+        traffic_police_backends::Beside { dart: c.dart != Some(false), webview: c.webview != Some(false) }
+    }
+
     /// The adb server (`[adb] server`, else the environment, else 127.0.0.1:5037), started with
     /// `[adb] path` when it is not running.
     pub fn adb(&self) -> Adb {
@@ -806,6 +818,7 @@ fps = 120
 body_cap = "1mb"
 stack_depth = 16
 response_bodies = false
+webview = false
 
 [keymap]
 pause = "p"
@@ -823,6 +836,7 @@ memory = 1048576
         assert!(!l.images());
         let c = l.capture();
         assert_eq!((c.body_cap, c.stack_depth, c.capture_response_bodies), (1 << 20, 16, false));
+        assert_eq!(l.beside(), traffic_police_backends::Beside { dart: true, webview: false });
         assert_eq!(l.adb().address(), "127.0.0.1:5038");
         let mut app = App::new(traffic_police_core::SessionStore::new(), traffic_police_tui::Theme::default());
         l.apply_ui(&mut app);

@@ -130,4 +130,7 @@ fn device_times_past_the_limit_are_refused() {
     assert!(msg::parse_device(at(msg::MAX_DEVICE_TS).as_bytes()).is_ok());
     let e = msg::parse_device(at(msg::MAX_DEVICE_TS + 1).as_bytes()).unwrap_err();
     assert!(e.to_string().contains("out of range"), "{e}");
+    let own = |since: u64| format!(r#"{{"t":"own_traffic","seq":1,"ts":5,"since":{since},"rx":1,"tx":1}}"#);
+    assert!(msg::parse_device(own(9).as_bytes()).is_ok());
+    assert!(msg::parse_device(own(msg::MAX_DEVICE_TS + 1).as_bytes()).is_err());
 }

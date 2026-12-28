@@ -20,13 +20,15 @@ use traffic_police_proto::msg::RuleSet;
 use tui_input::Input;
 use tui_input::backend::crossterm::EventHandler;
 
-use crate::actions::{Action, Keymap};
+use crate::actions::{Action, Key, Keymap};
+use crate::apps::{AppList, Ask, Attached, Watched};
 use crate::bodycache::{BodyCache, BodyJob, Lookup};
 use crate::bodyview::BodyView;
 use crate::cells::cols;
 use crate::detail::{self, DocRow};
 use crate::images::Images;
 use crate::input;
+use crate::picker::Attach;
 use crate::scroll::Scroll;
 use crate::theme::Theme;
 use crate::wrap;
@@ -130,6 +132,10 @@ pub enum Overlay {
     LogFilter,
     /// Clear the log (in Logdawg; the requests stay)?
     ConfirmClearLogs,
+    /// The attached apps (`Ctrl+t l`): `App::apps`.
+    Apps,
+    /// Detach the app chosen there, and discard its requests?
+    ConfirmDetach,
 }
 
 impl Overlay {
@@ -173,7 +179,8 @@ pub struct DetailSearch {
 struct Searched {
     txn: TxnIdx,
     tab: Tab,
-    parsed: bool,
+    /// The view: parsed, and messages in pretty format.
+    parsed: (bool, bool),
     head: usize,
     len: usize,
     rev: (u64, u64),
@@ -278,7 +285,14 @@ pub struct DetailState {
     pub scroll: usize,
     pub scroll_part: usize,
     pub hscroll: u16,
+    /// The cursor stays where it is when a WebSocket has new messages: it was moved off the last
+    /// one, or put there with a click.
+    pub held: bool,
     pub parsed: bool,
+    /// A WebSocket's messages are listed in pretty format, here and in the body box.
+    pub pretty: bool,
+    /// One that is opened shows as it was sent, not in pretty format: as the last one was left.
+    pub as_sent: bool,
     pub original: bool,
     pub expanded_runs: HashSet<usize>,
 }
@@ -291,7 +305,10 @@ impl Default for DetailState {
             scroll: 0,
             scroll_part: 0,
             hscroll: 0,
+            held: false,
             parsed: true,
+            pretty: false,
+            as_sent: false,
             original: false,
             expanded_runs: HashSet::new(),
         }
@@ -557,6 +574,7 @@ pub struct App {
     /// the pane has room for it.
     pub body_box_shown: bool,
     pub detail: DetailState,
+    pub(crate) formatted: crate::messages::Formatted,
     pub detail_height: usize,
     /// The detail tabs' width when last drawn, for wrapping.
     pub detail_width: usize,
@@ -639,11 +657,20 @@ pub struct App {
     pub log_pause: Option<tokio::sync::watch::Sender<bool>>,
     /// The log is paused: no new lines are read.
     pub log_paused: bool,
-    /// Another app can be picked in this session (`A`): a session on a device, not the demo or
-    /// an opened file.
-    pub switch_apps: bool,
-    /// The picker is to open; the event loop runs it on this screen.
-    pub switch_request: bool,
+    /// The app the session watches, as it was asked for.
+    pub target: Option<Watched>,
+    /// How another app is attached beside this one (`A`, their list); none in the demo and an
+    /// opened file, where that cannot be.
+    pub others: Option<Attach>,
+    /// The sessions of the run, this one (`session`) among them, as the event loop has them.
+    pub attached: Vec<Attached>,
+    pub session: u64,
+    /// Their list, while it is open.
+    pub apps: Option<AppList>,
+    /// What the event loop is to do with the sessions.
+    pub ask: Option<Ask>,
+    /// The first of two keys was pressed (`Ctrl+t`): the next one says what they do.
+    pub begun: Option<Key>,
     pub hits: HitMap,
     pub should_quit: bool,
     /// Fixed "now" for tests and single-frame renders.
@@ -688,6 +715,7 @@ impl App {
             detail_open: false,
             body_box_shown: true,
             detail: DetailState::default(),
+            formatted: crate::messages::Formatted::default(),
             detail_height: 10,
             detail_width: 0,
             explorer: crate::explorer::Explorer::default(),
@@ -743,8 +771,13 @@ impl App {
             recording: true,
             log_pause: None,
             log_paused: false,
-            switch_apps: false,
-            switch_request: false,
+            target: None,
+            others: None,
+            attached: Vec::new(),
+            session: 0,
+            apps: None,
+            ask: None,
+            begun: None,
             caps: Capabilities::default(),
             commands: None,
             hits: HitMap::default(),
@@ -1037,7 +1070,7 @@ impl App {
 
     /// Another request in the detail pane starts at its top.
     fn reset_detail_position(&mut self) {
-        self.detail.cursor = 0;
+        (self.detail.cursor, self.detail.held) = (0, false);
         self.set_detail_top(wrap::Top::default());
         self.detail.hscroll = 0;
         self.detail.expanded_runs.clear();
@@ -1227,20 +1260,37 @@ impl App {
         });
     }
 
-    /// Whether the session watches this process now.
-    pub fn inspecting(&self, serial: &str, process: &str) -> bool {
-        self.store
-            .current_source()
-            .is_some_and(|s| s.ended.is_none() && s.process == process && s.serial.as_deref() == Some(serial))
+    // --- beside other sessions -----------------------------------------------------------------
+
+    /// Looks like `other`, whose app this one's is attached beside: the layout, the graph, the
+    /// columns, also as changed since the start. What it shows of its own app (the view, the
+    /// filter, the place in the list) begins as `config.toml` says.
+    pub(crate) fn look_like(&mut self, other: &App) {
+        self.theme = other.theme.clone();
+        self.keymap = other.keymap.clone();
+        self.prefs = other.prefs.clone();
+        self.columns = other.columns.clone();
+        self.split_pct = other.split_pct;
+        self.wall_labels = other.wall_labels;
+        self.graph_style = other.graph_style;
+        self.graph_layout = other.graph_layout;
+        self.graph_source = other.graph_source;
+        self.graph_smoothing = other.graph_smoothing;
+        self.fps = other.fps;
+        self.frames.visible = other.frames.visible;
+        self.clipboard = other.clipboard;
+        self.images = other.images.like();
+        self.others = other.others.clone();
+        self.area = other.area;
     }
 
-    /// Another app was picked in the session: a mark on the timeline where it happened. The
-    /// session moves the capture and the log; the requests and lines so far stay.
-    pub fn switched_to(&mut self, package: &str, serial: &str) {
-        let now = self.now();
-        let label = format!("switched to {package}");
-        self.store.apply(SessionEvent::Marker { source: None, at: now, kind: MarkerKind::Note, label });
-        self.flash(format!("inspecting {package} on {serial}; what came before stays"));
+    /// Another session comes to the screen. What was over this one closes, and the rest is as it
+    /// was when this one comes back.
+    pub(crate) fn leave(&mut self) {
+        if self.overlay.is_dialog() {
+            self.close_dialog();
+        }
+        (self.begun, self.drag, self.last_click, self.message) = (None, None, None, None);
     }
 
     pub(crate) fn clear_session(&mut self) {
@@ -1310,6 +1360,7 @@ impl App {
 
     /// A paste goes into the text being typed, as if typed at once; when none is, nowhere.
     fn paste(&mut self, text: &str) {
+        self.begun = None;
         match self.overlay {
             Overlay::Jq => input::insert(&mut self.jq_input, text),
             Overlay::Search => {
@@ -1373,6 +1424,12 @@ impl App {
     pub fn handle_key(&mut self, k: KeyEvent) {
         // keys can arrive faster than frames; act on the rows as they are now
         self.refresh();
+        let begun = self.begun.take();
+        if let Some(first) = begun
+            && let Some(a) = self.keymap.after(first, &k)
+        {
+            return self.second_key(a);
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         // as in Neovim, Ctrl+C does not quit, and says what does; unless `[keymap]` binds it: to
         // quit, it quits from anywhere, as in other terminal programs
@@ -1382,12 +1439,21 @@ impl App {
                     self.quit();
                     return;
                 }
-                Some(_) => {}
-                None => {
+                None if self.keymap.begins(&k).is_none() => {
                     self.flash(self.keymap.quit_hint());
                     return;
                 }
+                _ => {}
             }
+        }
+        // a key that does nothing after the first one says so, and does not do what it is for
+        // alone either: it was pressed for something else. Esc takes the first one back, and the
+        // first one again (held a little too long, it comes twice) begins again.
+        if let Some(first) = begun {
+            if !self.begin(&k) && self.keymap.action(&k) != Some(Action::Back) {
+                self.flash(format!("{first} {} does nothing", Key::of(&k)));
+            }
+            return;
         }
         match self.overlay {
             Overlay::Help => {
@@ -1406,8 +1472,14 @@ impl App {
                 self.palette_key(k);
                 return;
             }
-            Overlay::ConfirmClear | Overlay::ConfirmDiscard | Overlay::ConfirmClearLogs => {
+            Overlay::ConfirmClear | Overlay::ConfirmDiscard | Overlay::ConfirmClearLogs | Overlay::ConfirmDetach => {
                 self.answer(matches!(k.code, KeyCode::Char('y' | 'Y')));
+                return;
+            }
+            Overlay::Apps => {
+                if !self.begin(&k) {
+                    self.apps_key(k);
+                }
                 return;
             }
             Overlay::LogFilter => {
@@ -1562,6 +1634,11 @@ impl App {
             Overlay::None => {}
         }
 
+        // a text being typed in the rule form takes every key
+        let typing = self.form_has_keys() && self.form.as_ref().is_some_and(|f| f.editing.is_some());
+        if !typing && self.begin(&k) {
+            return;
+        }
         // the rule form takes the keys of the Rules view while it is open
         if self.form_has_keys() && self.form_key(k) {
             return;
@@ -1574,20 +1651,42 @@ impl App {
         }
     }
 
+    /// The first of two keys: the footer shows how they go on. False for any other key.
+    fn begin(&mut self, k: &KeyEvent) -> bool {
+        self.begun = self.keymap.begins(k);
+        self.begun.is_some()
+    }
+
+    /// The second of two keys: runs their action, as one key alone does.
+    fn second_key(&mut self, a: Action) {
+        if self.lists_apps() {
+            // the keys that opened the list close it
+            self.close_dialog();
+            if a == Action::Apps {
+                return;
+            }
+        }
+        if self.form_has_keys() { self.form_action(a) } else { self.run(a) }
+    }
+
     /// Quits, unless files are being written: then the first quit says so and waits for them to
     /// end, and a second one stops them (their files are removed) and quits at once.
     fn quit(&mut self) {
         if !self.exports.is_empty() && !self.quit_when_written {
-            self.quit_when_written = true;
-            let what = match self.exports.as_slice() {
-                [one] => format!("{} is written · quit again to stop it", one.path.display()),
-                more => format!("the {} files are written · quit again to stop them", more.len()),
-            };
-            self.flash(format!("quitting once {what} and quit now"));
-            return;
+            return self.quit_once_written(self.exports.iter().map(|e| e.path.clone()).collect());
         }
         self.stop_exports();
         self.should_quit = true;
+    }
+
+    /// Waits with quitting for these files, and says so.
+    pub(crate) fn quit_once_written(&mut self, files: Vec<PathBuf>) {
+        self.quit_when_written = true;
+        let what = match files.as_slice() {
+            [one] => format!("{} is written · quit again to stop it", one.display()),
+            more => format!("the {} files are written · quit again to stop them", more.len()),
+        };
+        self.flash(format!("quitting once {what} and quit now"));
     }
 
     /// Lists what a filter keeps, all without one; the bar shows its source (what was typed, or
@@ -1735,9 +1834,10 @@ impl App {
                 let opens = self.keymap.note(Action::ViewLogdawg, "opens it");
                 self.flash(format!("this shows or hides the requests in Logdawg{opens}"));
             }
-            Action::SwitchApp if self.switch_apps => self.switch_request = true,
+            Action::Apps => self.open_apps(),
+            Action::SwitchApp if self.others.is_some() => self.ask = Some(Ask::Pick),
             Action::SwitchApp => {
-                self.flash("another app can be picked in a session on a device, not in the demo or an opened file");
+                self.flash("another app can be attached in a session on a device, not in the demo or an opened file");
             }
             Action::SelectRange if not_detail => {
                 self.focus = Focus::Graph;
@@ -1868,7 +1968,7 @@ impl App {
         if self.search.query.is_empty() {
             return;
         }
-        let (tab, parsed) = (self.detail.tab, self.detail.parsed);
+        let (tab, parsed) = (self.detail.tab, (self.detail.parsed, self.detail.pretty));
         let now = Searched { txn, tab, parsed, head: doc.head.len(), len: doc.len(), rev: doc.rev };
         let before = self.search.searched;
         if before == Some((now, now.len)) {
@@ -1958,20 +2058,16 @@ impl App {
         let Some(m) = self.search.matches.get(k).copied() else { return };
         self.search.current = Some(k);
         self.focus = Focus::Detail;
-        self.detail.cursor = m.row;
+        (self.detail.cursor, self.detail.held) = (m.row, true);
         let Some(txn) = self.selected else { return };
         let doc = detail::build_doc(self);
-        if self.prefs.wrap {
-            // the row of a wrapped line the match is on
-            let part = detail::row_part_at(self, &doc, m.row, txn, self.detail_width.max(1), m.start);
-            self.show_detail_row(&doc, txn, part);
-            return;
-        }
-        self.show_detail_row(&doc, txn, 0);
+        // the row that the match is on, of a line that wraps or a message of several
+        let (part, start) = detail::row_part_at(self, &doc, m.row, txn, self.detail_width.max(1), m.start);
+        self.show_detail_row(&doc, txn, part);
         // keep a match on a long line in view
-        let hs = usize::from(self.detail.hscroll);
-        if m.start < hs || m.end > hs + self.detail_width.max(20) {
-            self.detail.hscroll = m.start.saturating_sub(10).min(u16::MAX as usize) as u16;
+        let (hs, end) = (usize::from(self.detail.hscroll), start + (m.end - m.start));
+        if !self.prefs.wrap && (start < hs || end > hs + self.detail_width.max(20)) {
+            self.detail.hscroll = start.saturating_sub(10).min(u16::MAX as usize) as u16;
         }
     }
 
@@ -2336,6 +2432,7 @@ impl App {
                 return self.set_tab(Tab::ALL[(self.detail.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()]);
             }
             Action::Right => return self.set_tab(Tab::ALL[(self.detail.tab.index() + 1) % Tab::ALL.len()]),
+            Action::Parsed if self.detail_lists_messages() => return self.toggle_pretty(),
             Action::Parsed => {
                 self.detail.parsed = !self.detail.parsed;
                 self.flash(if self.detail.parsed { "parsed view" } else { "source view" });
@@ -2381,9 +2478,15 @@ impl App {
         let len = doc.len();
         let cur = self.detail.cursor.min(len.saturating_sub(1));
         let page = self.detail_height.max(2) - 1;
+        // down from a WebSocket's newest message goes on with the ones that came since that was drawn
+        let follows = self.detail_follows(&doc);
         match a {
-            Action::Up => self.detail.cursor = cur.saturating_sub(1),
-            Action::Down => self.detail.cursor = (cur + 1).min(len.saturating_sub(1)),
+            Action::Up | Action::Down => {
+                let (top, down) = (self.detail_top(), a == Action::Down);
+                let (top, cursor) = self.with_detail_lines(&doc, txn, |l| l.step(top, cur, down));
+                self.set_detail_top(top);
+                (self.detail.cursor, self.detail.held) = (cursor, !(follows && down) && cursor + 1 < len);
+            }
             // the view moves by rows (a page, or half the box), and the cursor with it
             Action::PageUp | Action::PageDown | Action::HalfPageUp | Action::HalfPageDown => {
                 let n = if matches!(a, Action::PageUp | Action::PageDown) {
@@ -2395,11 +2498,13 @@ impl App {
                 let top = self.detail_top();
                 let (top, cursor) = self.with_detail_lines(&doc, txn, |l| l.half_page(top, cur, n, down));
                 self.set_detail_top(top);
-                self.detail.cursor = cursor;
-                return;
+                (self.detail.cursor, self.detail.held) = (cursor, !(follows && down) && cursor + 1 < len);
             }
-            Action::Top => self.detail.cursor = 0,
-            Action::Bottom => self.detail.cursor = len.saturating_sub(1),
+            Action::Top | Action::Bottom => {
+                let cursor = if a == Action::Top { 0 } else { len.saturating_sub(1) };
+                (self.detail.cursor, self.detail.held) = (cursor, cursor + 1 < len);
+                self.show_detail_row(&doc, txn, 0);
+            }
             Action::FoldAll | Action::UnfoldAll => {
                 if let Some(dir) = doc.body_dir {
                     let fold = a == Action::FoldAll;
@@ -2438,10 +2543,29 @@ impl App {
             },
             _ => {}
         }
-        // what changed the rows (a fold) is shown as drawn; a move brings the cursor into view
-        if matches!(a, Action::Up | Action::Down | Action::Top | Action::Bottom) {
+    }
+
+    /// The tab lists messages now: the Response tab of a WebSocket.
+    pub(crate) fn detail_lists_messages(&self) -> bool {
+        self.detail.tab == Tab::Response && self.selected.is_some_and(|txn| self.view_store().txn(txn).upgraded())
+    }
+
+    /// The tab goes on to a WebSocket's new messages as they come.
+    pub(crate) fn detail_follows(&self, doc: &detail::Doc) -> bool {
+        doc.messages && doc.body_len > 0 && self.prefs.follow && !self.detail.held
+    }
+
+    /// `p` where a WebSocket's messages are listed: each in pretty format, or on a row.
+    pub(crate) fn toggle_pretty(&mut self) {
+        self.detail.pretty = !self.detail.pretty;
+        self.flash(if self.detail.pretty { "messages in pretty format" } else { "messages on one row each" });
+        // each now has more rows, or fewer: the view begins with the same one
+        (self.detail.scroll_part, self.explorer.scroll_part) = (0, 0);
+        if let (true, Some(txn)) = (self.detail_lists_messages(), self.selected) {
+            let doc = detail::build_doc(self);
             self.show_detail_row(&doc, txn, 0);
         }
+        self.show_explorer_cursor();
     }
 
     /// The detail pane's top: a row, and how many of its rows are above the pane.
@@ -2478,7 +2602,7 @@ impl App {
     fn set_tab(&mut self, t: Tab) {
         if self.detail.tab != t {
             self.detail.tab = t;
-            self.detail.cursor = 0;
+            (self.detail.cursor, self.detail.held) = (0, false);
             self.set_detail_top(wrap::Top::default());
             self.detail.hscroll = 0;
         }
@@ -2663,21 +2787,31 @@ impl App {
         }
     }
 
-    /// The detail tab's view moves `by` rows; the cursor stays on it.
+    /// The detail tab's view moves `by` rows; the cursor stays on it. In a WebSocket's messages the
+    /// wheel up stays there, and one more turn at their end goes on to new ones, as in the log.
     fn detail_scroll(&mut self, by: isize) {
         let Some(txn) = self.selected else { return };
         let doc = detail::build_doc(self);
         let (top, cursor) = (self.detail_top(), self.detail.cursor);
-        let (top, cursor) = self.with_detail_lines(&doc, txn, |l| {
-            let (top, _) = l.scroll(top, by);
-            (top, l.keep_cursor(top, cursor))
+        let (top, cursor, moved) = self.with_detail_lines(&doc, txn, |l| {
+            let (top, moved) = l.scroll(top, by);
+            (top, l.keep_cursor(top, cursor), moved)
         });
         self.set_detail_top(top);
         self.detail.cursor = cursor;
+        if by < 0 && moved > 0 {
+            self.detail.held = true;
+        } else if by > 0 && moved == 0 && doc.messages {
+            (self.detail.cursor, self.detail.held) = (doc.len().saturating_sub(1), false);
+        }
     }
 
     pub fn handle_mouse(&mut self, m: MouseEvent) {
         self.refresh();
+        // a click or the wheel after the first of two keys takes that back; moving does not
+        if m.kind != MouseEventKind::Moved {
+            self.begun = None;
+        }
         let (x, y) = (m.column, m.row);
         // a box over the screen takes the mouse
         if self.overlay.is_dialog() {
@@ -2722,7 +2856,7 @@ impl App {
                     Some(Target::ExplorerLine(i)) => self.explorer_click(i, double),
                     Some(Target::DetailLine(i)) => {
                         self.focus = Focus::Detail;
-                        self.detail.cursor = i;
+                        (self.detail.cursor, self.detail.held) = (i, true);
                         if double {
                             self.run(Action::Activate);
                         }

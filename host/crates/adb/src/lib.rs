@@ -295,6 +295,13 @@ impl Adb {
         self.timed(command, read_shell_packets(&mut s)).await
     }
 
+    /// Runs `command` for as long as its output is read ([`ShellLines`]). When the reader drops,
+    /// adbd ends the command, one that `exec`s its last program too.
+    pub async fn shell_lines(&self, id: TransportId, command: &str) -> Result<ShellLines> {
+        let stream = self.open_service(id, &format!("shell,v2,raw:{command}")).await?;
+        Ok(ShellLines { stream, line: Vec::new(), rest: Vec::new() })
+    }
+
     /// `adb forward tcp:0 <remote>`: returns the local port the server bound on 127.0.0.1.
     pub async fn forward(&self, id: TransportId, remote: &str) -> Result<u16> {
         let req = format!("host-transport-id:{id}:forward:tcp:0;{remote}");
@@ -477,6 +484,24 @@ impl Adb {
         let out = self.shell(id, &cmd).await?;
         Ok(out.stdout_text().lines().filter_map(|l| l.trim().parse().ok()).collect())
     }
+
+    /// Which of the packages are Flutter apps: the engine's library is in the index at the end of
+    /// one of their APKs (a split one for the device's kind of processor, mostly). About 30 ms
+    /// each.
+    pub async fn flutter_packages(&self, id: TransportId, packages: &[&str]) -> Result<Vec<String>> {
+        if packages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let list: Vec<String> = packages.iter().map(|p| quote(p)).collect();
+        // (Android 12's grep stops at a line's first NUL, so there are none)
+        let cmd = format!(
+            "for p in {}; do for a in $(pm path \"$p\"); do tail -c 2097152 \"${{a#package:}}\" | \
+             tr '\\0' '\\n' | grep -q -F /libflutter.so && echo \"$p\" && break; done; done; true",
+            list.join(" ")
+        );
+        let out = self.shell(id, &cmd).await?;
+        Ok(out.stdout_text().lines().map(|l| l.trim().to_string()).collect())
+    }
 }
 
 /// The adb binary to start a server with: the SDK's platform-tools, then `PATH`.
@@ -594,20 +619,25 @@ pub(crate) async fn read_exact(s: &mut TcpStream, buf: &mut [u8]) -> Result<()> 
 /// No packet of the shell protocol is longer (adb's own limit is 1 MiB).
 const MAX_PACKET: usize = 16 << 20;
 
-/// Shell protocol v2: `[u8 id][u32 LE length][payload]`; 1 stdout, 2 stderr, 3 exit.
+/// Shell protocol v2: `[u8 id][u32 LE length][payload]`; 1 stdout, 2 stderr, 3 exit. The next
+/// packet's payload goes into `payload`; its id is returned.
+async fn read_shell_packet(s: &mut TcpStream, payload: &mut Vec<u8>) -> Result<u8> {
+    let mut head = [0u8; 5];
+    read_or_cut(s, &mut head).await?;
+    let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    if len > MAX_PACKET {
+        return Err(AdbError::Protocol(format!("a shell packet of {len} bytes")));
+    }
+    payload.resize(len, 0);
+    read_or_cut(s, payload).await?;
+    Ok(head[0])
+}
+
 async fn read_shell_packets(s: &mut TcpStream) -> Result<ShellOutput> {
     let mut out = ShellOutput { stdout: Vec::new(), stderr: Vec::new(), exit: 0 };
     let mut payload = Vec::new();
     loop {
-        let mut head = [0u8; 5];
-        read_or_cut(s, &mut head).await?;
-        let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
-        if len > MAX_PACKET {
-            return Err(AdbError::Protocol(format!("a shell packet of {len} bytes")));
-        }
-        payload.resize(len, 0);
-        read_or_cut(s, &mut payload).await?;
-        match head[0] {
+        match read_shell_packet(s, &mut payload).await? {
             1 => out.stdout.extend_from_slice(&payload),
             2 => out.stderr.extend_from_slice(&payload),
             3 => {
@@ -615,6 +645,37 @@ async fn read_shell_packets(s: &mut TcpStream) -> Result<ShellOutput> {
                 return Ok(out);
             }
             _ => {}
+        }
+    }
+}
+
+/// What a command that runs on prints, line by line ([`Adb::shell_lines`]).
+pub struct ShellLines {
+    stream: TcpStream,
+    /// A line that has not ended yet.
+    line: Vec<u8>,
+    /// Output after the last line returned.
+    rest: Vec<u8>,
+}
+
+impl ShellLines {
+    /// The next line of its output, without its end; `None` once the command ended (what it wrote
+    /// after its last line's end is left out). Not cancel-safe: what a packet had may be lost.
+    pub async fn next(&mut self) -> Result<Option<String>> {
+        let mut payload = Vec::new();
+        loop {
+            if let Some(i) = self.rest.iter().position(|b| *b == b'\n') {
+                self.line.extend(self.rest.drain(..=i));
+                let line = String::from_utf8_lossy(&self.line).trim_end().to_string();
+                self.line.clear();
+                return Ok(Some(line));
+            }
+            self.line.append(&mut self.rest);
+            match read_shell_packet(&mut self.stream, &mut payload).await? {
+                1 => std::mem::swap(&mut self.rest, &mut payload),
+                3 => return Ok(None),
+                _ => {}
+            }
         }
     }
 }
@@ -722,6 +783,25 @@ mod tests {
             let e = adb.shell(9, "echo hello").await.unwrap_err();
             assert!(matches!(e, AdbError::Cut), "{stream:?}: {e}");
         }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_running_commands_lines_come_one_by_one() {
+        // two lines in one packet, one cut between two, stderr between them, and the exit
+        let stream = b"\x01\x09\0\0\0one\r\ntwo\n\x01\x03\0\0\0thr\x02\x03\0\0\0err\x01\x04\0\0\0ee\n!\x03\x01\0\0\0\0";
+        let (adb, server) = fake_server(vec![echo_hello(stream), echo_hello(b"\x01\x04\0\0\0one\n")]).await;
+        let mut lines = adb.shell_lines(9, "echo hello").await.unwrap();
+        for want in ["one", "two", "three"] {
+            assert_eq!(lines.next().await.unwrap().as_deref(), Some(want));
+        }
+        assert_eq!(lines.next().await.unwrap(), None);
+        drop(lines);
+        // the device went away
+        let mut lines = adb.shell_lines(9, "echo hello").await.unwrap();
+        assert_eq!(lines.next().await.unwrap().as_deref(), Some("one"));
+        assert!(matches!(lines.next().await, Err(AdbError::Cut)));
+        drop(lines);
         server.await.unwrap();
     }
 

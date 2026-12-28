@@ -1,0 +1,5 @@
+---
+source: crates/tui/tests/snapshots.rs
+expression: "header_at(&mut app, SMALL, exited())"
+---
+ traffic-police  com.example.shop  ● DETACHED  the app exited · open it again, and capture goes on

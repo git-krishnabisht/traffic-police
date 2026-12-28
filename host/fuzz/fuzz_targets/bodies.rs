@@ -5,7 +5,7 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use traffic_police_core::decode::{self, decode_body, json, kind, markup, multipart, protobuf};
+use traffic_police_core::decode::{self, decode_body, json, kind, markup, message, multipart, protobuf};
 
 const TYPES: &[&str] = &[
     "application/json",
@@ -33,6 +33,9 @@ fuzz_target!(|data: &[u8]| {
     let bytes = decoded.bytes.clone();
     let _ = kind::detect(Some(content_type), &bytes);
     let _ = json::parse(&bytes);
+    // (as a WebSocket's message, all of it and as the list shows it)
+    let _ = message::pretty(&bytes, false, &mut decode::doc::Budget::default());
+    let _ = message::pretty(&bytes, true, &mut decode::doc::Budget::new(200, 1 << 20));
     let text = String::from_utf8_lossy(&bytes);
     let _ = markup::pretty(&text, markup::Dialect::Html);
     let _ = markup::pretty(&text, markup::Dialect::Xml);

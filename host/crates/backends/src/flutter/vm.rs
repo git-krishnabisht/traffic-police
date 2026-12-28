@@ -1,4 +1,4 @@
-//! The Dart VM service's JSON-RPC 2.0 over [`super::ws`]: calls with string ids, their replies in
+//! The Dart VM service's JSON-RPC 2.0 over [`crate::ws`]: calls with string ids, their replies in
 //! whatever order they come (an isolate paused in a debugger answers when it runs again, the
 //! others at once), and the `streamNotify` events between them.
 //!
@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
-use super::ws::{Connected, WebSocket};
+use crate::ws::{self, Connected, Moved, WebSocket};
 
 /// Why a call did not return a result.
 #[derive(Debug)]
@@ -132,7 +132,7 @@ pub fn ws_target(uri: &str) -> Option<(String, u16, String)> {
 impl Vm {
     /// Opens the VM service that `stream` reaches, with its auth-code path (`/<token>/ws`).
     pub async fn open(stream: TcpStream, authority: &str, path: &str) -> Result<Open, RpcError> {
-        let attempt = tokio::time::timeout(Duration::from_secs(5), super::ws::connect(stream, authority, path)).await;
+        let attempt = tokio::time::timeout(Duration::from_secs(5), ws::connect(stream, authority, path)).await;
         match attempt {
             Err(_) => Err(RpcError::Timeout),
             Ok(Err(e)) => Err(RpcError::Io(e.to_string())),
@@ -191,6 +191,11 @@ impl Vm {
                 Ok(Ok(m)) => self.queue.push_back(m),
             }
         }
+    }
+
+    /// What went over the connection since the last call ([`WebSocket::take_moved`]).
+    pub fn take_moved(&mut self) -> Option<Moved> {
+        self.ws.take_moved()
     }
 
     pub async fn close(mut self) {

@@ -427,6 +427,7 @@ impl DemoDevice {
                         mode: "library".into(),
                     },
                     instance: self.proc.instance.clone(),
+                    part_of: None,
                     app: AppInfo {
                         package: PACKAGE.into(),
                         process: PACKAGE.into(),
@@ -1701,7 +1702,7 @@ impl DemoSession {
                             label: "Pixel 8 [demo]".into(),
                             serial: Some("demo".into()),
                         };
-                        log.source(id, &device, raw, false);
+                        log.source(id, &device, raw, false, 0);
                     }
                     out.push(SessionEvent::SourceUp(Box::new(info)));
                 }

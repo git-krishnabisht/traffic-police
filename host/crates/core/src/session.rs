@@ -24,6 +24,7 @@ use crate::fmt::Ts;
 use crate::logdawg::{Level, LogInfo, LogLine};
 use crate::model::{SourceId, SourceInfo, TxnKey};
 use crate::normalize::{Control, Normalizer};
+use crate::store::spill::PrivateDir;
 use crate::store::{SessionStore, SourceIds};
 
 pub const MAGIC: &[u8; 7] = b"TPSESS\0";
@@ -49,10 +50,12 @@ pub struct DeviceRecord {
 }
 
 enum Sink {
-    /// Plain frames in a private temporary file, for exporting later.
+    /// Plain frames in a private temporary file, for exporting later. The directory is last, so
+    /// that the file in it is closed when it goes.
     Temp {
         out: BufWriter<File>,
         path: PathBuf,
+        _dir: PrivateDir,
     },
     /// A session file being written as the capture happens.
     File(GzEncoder<BufWriter<File>>),
@@ -71,8 +74,10 @@ struct Inner {
 /// Something that wants the captured stream as it arrives: backends hand it each source's hello,
 /// every device frame with the source it came from, and when sources end.
 pub trait StreamSink: Send + Sync {
-    /// A source starts (or, `resumed`, reconnects): its device and the `hello` as received.
-    fn source(&self, source: SourceId, device: &DeviceRecord, hello: &[u8], resumed: bool);
+    /// A source starts (or, `resumed`, reconnects): its device and the `hello` as received. The
+    /// times in it, in the frames and of the end are the device's; `ts_offset` is what they are
+    /// moved by on the session's line ([`crate::event::moved`]).
+    fn source(&self, source: SourceId, device: &DeviceRecord, hello: &[u8], resumed: bool, ts_offset: i64);
     /// A device frame from `source`.
     fn frame(&self, source: SourceId, f: &Frame);
     fn source_end(&self, source: SourceId, at: Ts, reason: &str);
@@ -111,12 +116,13 @@ fn annotations(store: &SessionStore) -> Value {
 }
 
 impl SessionLog {
-    /// A log in a private temporary directory (removed at exit), for exporting on request.
+    /// A log in a private temporary directory, for exporting on request. The directory goes with
+    /// the log: when an app is detached, or at exit.
     pub fn temporary() -> io::Result<SessionLog> {
-        let dir = crate::store::spill::private_dir()?;
-        let path = dir.join("stream.bin");
+        let dir = PrivateDir::create()?;
+        let path = dir.path().join("stream.bin");
         let out = BufWriter::new(File::create(&path)?);
-        Ok(SessionLog::with(Sink::Temp { out, path }))
+        Ok(SessionLog::with(Sink::Temp { out, path, _dir: dir }))
     }
 
     /// A session file written as the capture happens (`traffic-police record`).
@@ -181,16 +187,20 @@ impl SessionLog {
         }
     }
 
-    /// A source starts (or, `resumed`, reconnects): its device and the `hello` as received.
-    pub fn record_source(&self, source: SourceId, device: &DeviceRecord, hello: &[u8], resumed: bool) {
+    /// A source starts (or, `resumed`, reconnects): its device, the `hello` as received, and what
+    /// its times are moved by.
+    pub fn record_source(&self, source: SourceId, device: &DeviceRecord, hello: &[u8], resumed: bool, ts_offset: i64) {
         let hello: Value = serde_json::from_slice(hello).unwrap_or(Value::Null);
-        let v = json!({
+        let mut v = json!({
             "t": "source",
             "source": source,
             "device": { "label": device.label, "serial": device.serial },
             "hello": hello,
             "resumed": resumed,
         });
+        if ts_offset != 0 {
+            v["ts_offset"] = json!(ts_offset);
+        }
         self.record(kind::SOURCE, &v);
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).current = Some(source);
     }
@@ -272,7 +282,7 @@ impl SessionLog {
         let path = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             match &mut inner.sink {
-                Sink::Temp { out, path } => {
+                Sink::Temp { out, path, .. } => {
                     out.flush()?;
                     path.clone()
                 }
@@ -409,8 +419,8 @@ fn log_line(v: &Value) -> Option<LogLine> {
 }
 
 impl StreamSink for SessionLog {
-    fn source(&self, source: SourceId, device: &DeviceRecord, hello: &[u8], resumed: bool) {
-        self.record_source(source, device, hello, resumed);
+    fn source(&self, source: SourceId, device: &DeviceRecord, hello: &[u8], resumed: bool, ts_offset: i64) {
+        self.record_source(source, device, hello, resumed, ts_offset);
     }
     fn frame(&self, source: SourceId, f: &Frame) {
         self.record_frame(source, f);
@@ -466,6 +476,9 @@ struct SourceRecord {
     hello: Option<msg::Hello>,
     #[serde(default)]
     resumed: bool,
+    /// What the source's times are moved by: the device was started again before it.
+    #[serde(default)]
+    ts_offset: i64,
 }
 
 #[derive(Deserialize)]
@@ -663,14 +676,19 @@ impl Reader<'_> {
                     if r.resumed {
                         info.started = info.clock.map_or(info.started, |(ts, _)| ts);
                     }
+                    info.move_by(r.ts_offset);
+                    if let Some(n) = self.normalizers.get_mut(&r.source) {
+                        n.move_by(r.ts_offset);
+                    }
                     self.events.push(SessionEvent::SourceUp(Box::new(info)));
                 }
             }
             Frame::Other { kind: kind::SOURCE_END, payload } => {
                 if let Ok(r) = serde_json::from_slice::<EndRecord>(&payload)
-                    && let Some(&id) = self.map.get(&r.source)
+                    && let Some(n) = self.normalizers.get(&r.source)
                 {
-                    self.events.push(SessionEvent::SourceDown { source: id, at: r.ts, reason: r.reason });
+                    let at = n.moved(r.ts);
+                    self.events.push(SessionEvent::SourceDown { source: n.source(), at, reason: r.reason });
                 }
             }
             Frame::Other { kind: kind::ANNOTATIONS, payload } => {
@@ -791,17 +809,58 @@ mod tests {
         s
     }
 
+    /// The device was started again between two processes of the app, and its clock with it: the
+    /// file says what the times after it are moved by, and they come after the ones before.
+    #[test]
+    fn times_from_after_a_restart_of_the_device_come_later() {
+        let dir = scratch("restart");
+        let path = dir.join("a.trafficpolice");
+        let device = DeviceRecord { label: "Pixel 8 [emulator-5554]".into(), serial: Some("emulator-5554".into()) };
+        let log = SessionLog::file(&path).unwrap();
+        log.source(1, &device, &hello(4242, 500), false, 0);
+        request(&log, 1, 1, 1);
+        log.source_end(1, 600, "the device was disconnected");
+        log.source(2, &device, &hello(2050, 7), false, 1_000);
+        request(&log, 2, 1, 1);
+        // the connection was lost for a moment
+        log.source(2, &device, &hello(2050, 40), true, 1_000);
+        request(&log, 2, 2, 5);
+        log.source_end(2, 90, "the app exited");
+        // not from us: no offset makes a time that cannot be
+        log.source(3, &device, &hello(1, 7), false, i64::MIN);
+        log.source(4, &device, &hello(2, 7), false, i64::MAX);
+        log.finish(&SessionStore::new()).unwrap();
+
+        let s = store_of(&open(&path, &SourceIds::default()).unwrap());
+        let of = |pid: u32| s.sources().find(|x| x.pid == pid).unwrap();
+        let (first, second) = (of(4242), of(2050));
+        assert_eq!((first.started, first.ended.as_ref().unwrap().0), (500, 600));
+        assert_eq!((second.started, second.clock.unwrap().0), (1_040, 1_040), "since it went on");
+        assert_eq!(second.ended.as_ref().unwrap().0, 1_090);
+        let times: Vec<(u64, u64)> =
+            s.txns().iter().filter(|t| t.key.source == second.id).map(|t| (t.req_at, t.end.unwrap())).collect();
+        assert!(times.len() == 2 && times.iter().all(|&(a, b)| 1_000 < a && a < b && b < 1_090), "{times:?}");
+        assert_eq!((of(1).started, of(2).started), (0, msg::MAX_DEVICE_TS));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_recording_reopens_with_sources_requests_bodies_and_markers() {
         let dir = scratch("rec");
         let path = dir.join("a.trafficpolice");
         let device = DeviceRecord { label: "Pixel 8 [emulator-5554]".into(), serial: Some("emulator-5554".into()) };
         let log = SessionLog::file(&path).unwrap();
-        log.source(1, &device, &hello(4242, 5), false);
+        log.source(1, &device, &hello(4242, 5), false, 0);
         request(&log, 1, 1, 1);
-        log.source(2, &device, &hello(5151, 50), false);
+        log.source(2, &device, &hello(5151, 50), false, 0);
         request(&log, 2, 1, 1);
         request(&log, 1, 2, 5);
+        // the app's counters, which have what traffic-police moved over one of its sockets
+        let counters = |seq, ts, rx, tx| json!({ "t": "traffic", "seq": seq, "ts": ts, "rx": rx, "tx": tx });
+        log.frame(1, &json_frame(counters(9, 60, 7_000, 3_000)));
+        let own = json!({ "t": "own_traffic", "seq": 5, "ts": 70, "since": 65, "rx": 158, "tx": 106, "messages": 2 });
+        log.frame(2, &json_frame(own));
+        log.frame(1, &json_frame(counters(10, 90, 7_000 + 900 + 262, 3_000 + 210)));
         log.source_end(1, 100, "the app exited");
         // the recorder's own store, with a pin
         let mut live = SessionStore::new();
@@ -825,7 +884,27 @@ mod tests {
         assert_eq!(t.resp.as_ref().unwrap().status, 200);
         assert_eq!(&s.body_bytes(&t.resp_body)[..], b"{\"ok\":true}");
         assert!(s.markers().iter().any(|m| m.label == "recording paused"));
+        assert_eq!(s.traffic().app_total(), (900, 0));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The recording of an app that is detached goes at once; a file that is being written from
+    /// it holds it until then.
+    #[test]
+    fn a_temporary_recording_goes_with_its_log() {
+        let log = std::sync::Arc::new(SessionLog::temporary().unwrap());
+        let device = DeviceRecord { label: "demo".into(), serial: None };
+        log.source(1, &device, &hello(7, 5), false, 0);
+        let dir = match &log.inner.lock().unwrap().sink {
+            Sink::Temp { path, .. } => path.parent().unwrap().to_path_buf(),
+            _ => unreachable!(),
+        };
+        assert!(dir.join("stream.bin").exists());
+        let export = log.clone();
+        drop(log);
+        assert!(dir.exists());
+        drop(export);
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -836,7 +915,7 @@ mod tests {
         // the UI's store and the log share source ids, as with a live backend
         let mut store = SessionStore::new();
         let src = store.source_ids().next();
-        log.source(src, &device, &hello(7, 5), false);
+        log.source(src, &device, &hello(7, 5), false, 0);
         request(&log, src, 1, 1);
         request(&log, src, 2, 5);
         let everything = dir.join("everything.trafficpolice");
@@ -874,7 +953,7 @@ mod tests {
         let path = dir.join("long.trafficpolice");
         let device = DeviceRecord { label: "demo".into(), serial: None };
         let log = SessionLog::file(&path).unwrap();
-        log.source(1, &device, &hello(7, 5), false);
+        log.source(1, &device, &hello(7, 5), false, 0);
         for txn in 1..=2000 {
             request(&log, 1, txn, txn * 5);
             let chunk = BodyChunk {
@@ -946,7 +1025,7 @@ mod tests {
         let log = SessionLog::temporary().unwrap();
         let mut store = SessionStore::new();
         let src = store.source_ids().next();
-        log.source(src, &device, &hello(7, 5), false);
+        log.source(src, &device, &hello(7, 5), false, 0);
         request(&log, src, 1, 1);
         let line = |ts: Ts, uid: Option<u32>, level: Level, tag: &str, message: &str| LogLine {
             ts,
@@ -1020,7 +1099,7 @@ mod tests {
         let log = SessionLog::temporary().unwrap();
         let mut store = SessionStore::new();
         let src = store.source_ids().next();
-        log.source(src, &device, &hello(7, 5), false);
+        log.source(src, &device, &hello(7, 5), false, 0);
         // a control character is escaped as \u0001: 9 KB a line, 18 MB for the 2,000
         let message = "\u{1}".repeat(1500);
         let lines: Vec<LogLine> = (0..2000)

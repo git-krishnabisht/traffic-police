@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod app;
+pub mod apps;
 pub mod bodycache;
 pub mod bodyview;
 pub mod cells;
@@ -13,12 +14,14 @@ pub mod graph;
 pub mod images;
 pub mod input;
 pub mod logdawg;
+pub mod messages;
 pub mod palette;
 pub mod picker;
 pub mod ruleform;
 pub mod rules;
 mod screen;
 pub mod scroll;
+mod sessions;
 pub mod share;
 pub mod terminal;
 pub mod theme;
@@ -101,6 +104,7 @@ pub fn parse_keys(script: &str) -> Result<Vec<crossterm::event::KeyEvent>, Strin
             "Home" => KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
             "End" => KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
             "BS" => KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            "Del" => KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
             "lt" => KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE),
             other => match other.strip_prefix("C-").and_then(|k| {
                 let mut it = k.chars();

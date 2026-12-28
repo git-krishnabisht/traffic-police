@@ -99,6 +99,10 @@ impl Default for LogdawgView {
     }
 }
 
+/// Lines and requests with their times.
+type Lines = Vec<(Ts, u64)>;
+type Requests = Vec<(Ts, TxnIdx)>;
+
 /// When a row happened: a line's time, a request's start.
 fn time_of(row: Row, store: &SessionStore) -> Ts {
     match row {
@@ -212,18 +216,7 @@ impl LogdawgView {
     fn rebuild(&mut self, store: &SessionStore, app_pids: &HashSet<u32>, now: Ts, range: Option<(Ts, Ts)>) {
         let logs = store.logs();
         let lines = self.passing(logs.first_id()..logs.end_id(), store, app_pids, now, range);
-        let mut requests: Vec<(Ts, TxnIdx)> = if self.requests {
-            store
-                .txns()
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| in_range(t, range, now))
-                .map(|(i, t)| (t.start, i as TxnIdx))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        requests.sort_unstable();
+        let requests = self.starting(0, store, now, range);
         self.rows.clear();
         self.lines = 0;
         self.append(lines, requests);
@@ -240,7 +233,7 @@ impl LogdawgView {
         app_pids: &HashSet<u32>,
         now: Ts,
         range: Option<(Ts, Ts)>,
-    ) -> Vec<(Ts, u64)> {
+    ) -> Lines {
         let logs = store.logs();
         let cx = Context { app_pids, now };
         logs.iter_from(ids.start.max(logs.first_id()))
@@ -251,8 +244,19 @@ impl LogdawgView {
             .collect()
     }
 
+    /// The requests from `from` on that show, by when they start.
+    fn starting(&self, from: usize, store: &SessionStore, now: Ts, range: Option<(Ts, Ts)>) -> Requests {
+        if !self.requests {
+            return Vec::new();
+        }
+        let shown = store.txns().iter().enumerate().skip(from).filter(|(_, t)| in_range(t, range, now));
+        let mut requests: Requests = shown.map(|(i, t)| (t.start, i as TxnIdx)).collect();
+        requests.sort_unstable();
+        requests
+    }
+
     /// Lines and requests onto the end of the list, merged by time.
-    fn append(&mut self, lines: Vec<(Ts, u64)>, requests: Vec<(Ts, TxnIdx)>) {
+    fn append(&mut self, lines: Lines, requests: Requests) {
         self.lines += lines.len();
         let mut r = requests.into_iter().peekable();
         for (ts, id) in lines {
@@ -268,17 +272,69 @@ impl LogdawgView {
     /// cursor and the view's top stay on their rows (or their times, where a line went).
     fn retest(&mut self, from: u64, store: &SessionStore, app_pids: &HashSet<u32>, now: Ts, range: Option<(Ts, Ts)>) {
         let at = self.rows.iter().rposition(|r| matches!(r, Row::Line(id) if *id < from)).map_or(0, |i| i + 1);
+        self.merge(at, store, |view, _, requests| {
+            (view.passing(from..view.scanned, store, app_pids, now, range), requests)
+        });
+    }
+
+    /// The lines and requests that came since, merged into the rows by time. (Until 0.5.3 each was
+    /// put in by itself, walking back over the ones that had just been added: a list that had not
+    /// been on the screen for some hours took seconds to come back.)
+    fn scan(&mut self, store: &SessionStore, app_pids: &HashSet<u32>, now: Ts, range: Option<(Ts, Ts)>) {
+        let end = store.logs().end_id();
+        let mut lines = self.passing(self.scanned..end, store, app_pids, now, range);
+        let mut requests = self.starting(self.placed, store, now, range);
+        (self.scanned, self.placed) = (end, store.len());
+        if lines.is_empty() && requests.is_empty() {
+            return self.settle();
+        }
+        // which rows they go among, near the end: a request among the ones that are not earlier (it
+        // comes before a line of its own time), a line only before requests that start later (their
+        // start came in first)
+        let last = self.rows.len();
+        let mut at = last;
+        if let Some((start, _)) = requests.first() {
+            while at > 0 && time_of(self.rows[at - 1], store) >= *start {
+                at -= 1;
+            }
+        }
+        if let Some((ts, _)) = lines.first() {
+            let mut before = last;
+            while before > 0
+                && matches!(self.rows[before - 1], Row::Request(_))
+                && time_of(self.rows[before - 1], store) > *ts
+            {
+                before -= 1;
+            }
+            at = at.min(before);
+        }
+        self.merge(at, store, |_, mut l, mut r| {
+            l.append(&mut lines);
+            r.append(&mut requests);
+            r.sort_unstable();
+            (l, r)
+        });
+    }
+
+    /// The rows from `at` on anew: `with` makes what they are of the lines and requests they
+    /// were. The cursor and the view's top stay on their rows (or their times, where a line went).
+    fn merge(
+        &mut self,
+        at: usize,
+        store: &SessionStore,
+        with: impl FnOnce(&Self, Lines, Requests) -> (Lines, Requests),
+    ) {
         let (cursor, top) = (self.row(self.cursor), self.row(self.top.line));
-        let again = self.rows.split_off(at);
-        let requests: Vec<(Ts, TxnIdx)> = again
-            .iter()
-            .filter_map(|r| match r {
-                Row::Request(i) => Some((time_of(*r, store), *i)),
-                Row::Line(_) => None,
-            })
-            .collect();
-        self.lines -= again.len() - requests.len();
-        self.append(self.passing(from..self.scanned, store, app_pids, now, range), requests);
+        let (mut lines, mut requests) = (Lines::new(), Requests::new());
+        for row in self.rows.split_off(at) {
+            match row {
+                Row::Line(id) => lines.push((time_of(row, store), id)),
+                Row::Request(i) => requests.push((time_of(row, store), i)),
+            }
+        }
+        self.lines -= lines.len();
+        let (lines, requests) = with(self, lines, requests);
+        self.append(lines, requests);
         let find = |row: Option<Row>, was: usize| match row {
             Some(row) if was >= at => {
                 let mut after = self.rows.range(at..);
@@ -294,55 +350,6 @@ impl LogdawgView {
         }
         self.cursor = cursor;
         self.settle();
-    }
-
-    /// The lines and requests that came since: each goes in by its time, near the end.
-    fn scan(&mut self, store: &SessionStore, app_pids: &HashSet<u32>, now: Ts, range: Option<(Ts, Ts)>) {
-        let logs = store.logs();
-        let from = self.scanned.max(logs.first_id());
-        let cx = Context { app_pids, now };
-        for line in logs.iter_from(from) {
-            if range.is_none_or(|(a, b)| line.ts >= a && line.ts <= b)
-                && self.filter.as_ref().is_none_or(|f| f.matches(&line, logs, &cx))
-            {
-                // before requests that start later (their start came in first)
-                let mut at = self.rows.len();
-                while at > 0
-                    && matches!(self.rows[at - 1], Row::Request(i) if time_of(Row::Request(i), store) > line.ts)
-                {
-                    at -= 1;
-                }
-                self.insert(at, Row::Line(line.id));
-                self.lines += 1;
-            }
-        }
-        self.scanned = logs.end_id();
-        if self.requests {
-            for (i, t) in store.txns().iter().enumerate().skip(self.placed) {
-                if !in_range(t, range, now) {
-                    continue;
-                }
-                let mut at = self.rows.len();
-                while at > 0 && time_of(self.rows[at - 1], store) > t.start {
-                    at -= 1;
-                }
-                self.insert(at, Row::Request(i as TxnIdx));
-            }
-        }
-        self.placed = store.len();
-        self.settle();
-    }
-
-    /// A row in at `at`: the cursor and the view's top stay on theirs.
-    fn insert(&mut self, at: usize, row: Row) {
-        let before_cursor = !self.rows.is_empty() && at <= self.cursor;
-        self.rows.insert(at, row);
-        if !self.follow && before_cursor {
-            self.cursor += 1;
-        }
-        if at < self.top.line {
-            self.top.line += 1;
-        }
     }
 
     fn settle(&mut self) {
@@ -736,7 +743,75 @@ pub fn draw(app: &mut App, r: Rect, buf: &mut Buffer) -> Range<f64> {
 
 #[cfg(test)]
 mod tests {
+    use traffic_police_backends::demo::{DemoConfig, DemoSession};
+
     use super::*;
+
+    /// The list is the same however much comes between two frames: a second's worth, or ten
+    /// minutes' (its app was not on the screen). The cursor and the top stay on their rows.
+    #[test]
+    fn the_list_is_the_same_however_much_comes_at_once() {
+        let list = |draws: fn(u64) -> bool| {
+            let mut store = SessionStore::new();
+            let mut demo = DemoSession::new(DemoConfig::default(), store.source_ids());
+            let mut view = LogdawgView { follow: false, cursor: 30, ..LogdawgView::default() };
+            let mut at: Option<(Option<Row>, Option<Row>)> = None;
+            for s in 1..=600 {
+                store.apply_all(demo.advance(s * NS_PER_SEC));
+                if !draws(s) {
+                    continue;
+                }
+                let pids = store.sources().map(|s| s.pid).collect();
+                view.sync(&store, &pids, store.latest(), None);
+                if at.is_none() {
+                    view.top = Top { line: 12, part: 0 };
+                }
+                let now = (view.row(view.cursor), view.row(view.top.line));
+                assert_eq!(*at.get_or_insert(now), now, "after {s} s");
+            }
+            assert_eq!(view.lines, view.rows.iter().filter(|r| matches!(r, Row::Line(_))).count());
+            (view.rows, store)
+        };
+        let (bit_by_bit, store) = list(|s| s >= 20);
+        let requests = bit_by_bit.iter().filter(|r| matches!(r, Row::Request(_))).count();
+        assert!(requests > 500 && bit_by_bit.len() - requests > 1000, "{requests} of {}", bit_by_bit.len());
+        assert!(bit_by_bit.iter().map(|r| time_of(*r, &store)).is_sorted(), "by time");
+        assert!(list(|s| s == 20 || s == 600).0 == bit_by_bit, "all at once");
+        let mut new = LogdawgView::default();
+        new.sync(&store, &store.sources().map(|s| s.pid).collect(), store.latest(), None);
+        assert!(new.rows == bit_by_bit, "from the start");
+    }
+
+    /// A request comes before a line of its own time, whichever came in first.
+    #[test]
+    fn a_request_comes_before_a_line_of_its_time() {
+        use traffic_police_core::SessionEvent;
+        use traffic_police_core::logdawg::{Level, LogLine};
+        use traffic_police_core::model::TxnKey;
+        let text = String::new;
+        let line = |ts: Ts| {
+            let level = Level::Info;
+            let line =
+                LogLine { ts, wall_ms: 0, pid: 1, tid: 1, uid: None, level, buffer: 0, tag: text(), message: text() };
+            SessionEvent::Logs(vec![line])
+        };
+        let request = |txn: u64, at: Ts| SessionEvent::Completed { key: TxnKey { source: 0, txn }, at };
+        let rows = [Row::Line(0), Row::Request(0), Row::Line(1), Row::Request(1), Row::Line(2)];
+        for order in [[0, 1, 2, 3, 4], [0, 2, 1, 4, 3], [0, 2, 4, 1, 3], [1, 3, 0, 2, 4]] {
+            let (mut store, mut view) = (SessionStore::new(), LogdawgView::default());
+            for i in order {
+                store.apply(match i {
+                    0 => line(5),
+                    1 => request(1, 10),
+                    2 => line(10),
+                    3 => request(2, 20),
+                    _ => line(20),
+                });
+                view.sync(&store, &HashSet::new(), store.latest(), None);
+            }
+            assert_eq!(view.rows, rows, "{order:?}");
+        }
+    }
 
     #[test]
     fn rows_of_a_message_of_several_lines_and_a_long_one() {

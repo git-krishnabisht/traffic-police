@@ -52,6 +52,21 @@ pub struct Diagnostic {
     pub message: String,
 }
 
+impl Diagnostic {
+    /// It says why requests of the app are not listed (PROTOCOL.md §7.1, `diag`).
+    pub fn hides_requests(&self) -> bool {
+        const CODES: [&str; 6] = [
+            "okhttp_unsupported_version",
+            "hook_failed",
+            "webview_not_debuggable",
+            "webview_too_old",
+            "flutter_not_read",
+            "flutter_logging_off",
+        ];
+        CODES.contains(&self.code.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stats {
     pub requests: u64,
@@ -123,6 +138,7 @@ impl SessionStore {
         let acks = self.rules_acks.iter().filter(|(id, _)| live(**id)).map(|(id, a)| (*id, a.clone())).collect();
         let diagnostics = self.diagnostics.iter().filter(|d| live(d.source)).cloned().collect();
         (out.rules_acks, out.diagnostics) = (acks, diagnostics);
+        out.bodies.set_budget(self.bodies.budget());
         out.logs = self.logs.emptied();
         out
     }
@@ -174,9 +190,18 @@ impl SessionStore {
         self.sources.get(&id)
     }
 
-    /// The most recently started source.
+    /// The source that came last, not counting those that are a part of another
+    /// ([`SessionStore::parts`]). (Until 0.5.3 the one that started last by its device's clock,
+    /// which begins again when the device is started again: an app that was captured from then on
+    /// was said to be detached.)
     pub fn current_source(&self) -> Option<&SourceInfo> {
-        self.sources.values().max_by_key(|s| s.started)
+        let newest = || self.sources.values().rev();
+        newest().find(|s| s.part_of.is_none()).or_else(|| newest().next())
+    }
+
+    /// What is read of the source's process beside it now: its Dart side, its web pages.
+    pub fn parts<'a>(&'a self, of: &'a SourceInfo) -> impl Iterator<Item = &'a SourceInfo> {
+        self.sources.values().filter(|s| s.ended.is_none() && s.part_of.as_ref() == Some(&of.instance))
     }
 
     pub fn lanes(&self) -> &[Lane] {
@@ -191,6 +216,18 @@ impl SessionStore {
         &self.diagnostics
     }
 
+    /// Why requests of the apps that run now are not listed: the newest word of each kind.
+    pub fn hidden_because(&self) -> Vec<&Diagnostic> {
+        let runs = |d: &Diagnostic| self.source(d.source).is_some_and(|s| s.ended.is_none());
+        let mut why: Vec<&Diagnostic> = Vec::new();
+        for d in self.diagnostics.iter().rev().filter(|d| d.hides_requests() && runs(d)) {
+            if !why.iter().any(|w| w.code == d.code) {
+                why.push(d);
+            }
+        }
+        why
+    }
+
     pub fn stats(&self) -> &Stats {
         &self.stats
     }
@@ -201,6 +238,11 @@ impl SessionStore {
 
     pub fn bodies(&self) -> &BodyStore {
         &self.bodies
+    }
+
+    /// How much of the memory the bodies may use ([`BodyStore::set_budget`]).
+    pub fn set_body_memory(&mut self, bytes: u64) {
+        self.bodies.set_budget(bytes);
     }
 
     /// Captured bytes of a body.
@@ -376,18 +418,24 @@ impl SessionStore {
                 if let Some((ts, _)) = info.clock {
                     self.see(ts);
                 }
-                self.markers.push(Marker {
-                    at: info.started,
-                    source: Some(info.id),
-                    kind: if self.sources.is_empty() { MarkerKind::Attach } else { MarkerKind::Reattach },
-                    label: format!("{} pid {}", info.process, info.pid),
-                });
+                // (the timeline marks when the app was attached to; what is read of it besides
+                // comes and goes with its pages)
+                if info.part_of.is_none() {
+                    self.markers.push(Marker {
+                        at: info.started,
+                        source: Some(info.id),
+                        kind: if self.sources.is_empty() { MarkerKind::Attach } else { MarkerKind::Reattach },
+                        label: format!("{} pid {}", info.process, info.pid),
+                    });
+                }
                 self.sources.insert(info.id, *info);
             }
             SessionEvent::SourceDown { source, at, reason } => {
                 self.see(at);
+                let mut part = false;
                 if let Some(s) = self.sources.get_mut(&source) {
                     s.ended = Some((at, reason.clone()));
+                    part = s.part_of.is_some();
                 }
                 let open: Vec<TxnIdx> = self
                     .txns
@@ -401,7 +449,9 @@ impl SessionStore {
                     t.state = TxnState::Detached;
                     t.end = Some(at);
                 }
-                self.markers.push(Marker { at, source: Some(source), kind: MarkerKind::Detach, label: reason });
+                if !part {
+                    self.markers.push(Marker { at, source: Some(source), kind: MarkerKind::Detach, label: reason });
+                }
             }
             SessionEvent::Clock { source, ts, wall_ms } => {
                 if let Some(s) = self.sources.get_mut(&source) {
@@ -572,6 +622,22 @@ impl SessionStore {
                 let pos = t.marks.partition_point(|&(_, ts)| ts <= at);
                 t.marks.insert(pos, (name, at));
             }
+            SessionEvent::Headers { key, dir, at, status, headers } => {
+                self.see(at);
+                let idx = self.idx_or_placeholder(key, at);
+                let t = self.touch(idx);
+                let before = match dir {
+                    BodyDir::Request => std::mem::replace(&mut t.req_headers, headers.clone()),
+                    // (a rule's changes are told by their own message)
+                    BodyDir::Delivered => return,
+                    BodyDir::Response => {
+                        let Some(resp) = &mut t.resp else { return };
+                        resp.status = status.unwrap_or(resp.status);
+                        std::mem::replace(&mut resp.headers, headers.clone())
+                    }
+                };
+                self.account(dir, at, header_bytes(&headers).saturating_sub(header_bytes(&before)));
+            }
             SessionEvent::Trailers { key, at, trailers, grpc } => {
                 self.see(at);
                 let idx = self.idx_or_placeholder(key, at);
@@ -632,6 +698,10 @@ impl SessionStore {
                 self.see(at);
                 self.traffic.add_app_sample(source, at, since, rx, tx);
             }
+            SessionEvent::OwnTraffic { source: _, at, since, rx, tx, messages } => {
+                self.see(at);
+                self.traffic.add_own(since, at, rx, tx, messages);
+            }
             SessionEvent::Dropped { source, at, events, bytes: _, txns } => {
                 self.see(at);
                 self.stats.dropped_events = self.stats.dropped_events.saturating_add(events);
@@ -682,6 +752,7 @@ mod tests {
             process: "com.example".into(),
             pid: 4242,
             instance: "i".into(),
+            part_of: None,
             mode: "library".into(),
             api: Some(37),
             runtime_version: None,
@@ -692,6 +763,80 @@ mod tests {
             started,
             ended: None,
         }
+    }
+
+    /// What comes last is what the header speaks of, whatever its clock says. (Until 0.5.3 an app
+    /// on a device that was started again was said to be detached while it was captured.)
+    #[test]
+    fn the_current_source_is_the_one_that_came_last() {
+        let mut s = SessionStore::new();
+        s.apply(SessionEvent::SourceUp(Box::new(source(1, 9_000, 9_000))));
+        s.apply(SessionEvent::SourceDown { source: 1, at: 9_500, reason: "the app exited".into() });
+        s.apply(SessionEvent::SourceUp(Box::new(source(2, 20, 20))));
+        assert_eq!(s.current_source().map(|s| (s.id, s.ended.is_none())), Some((2, true)));
+        assert_eq!(s.restarted().current_source().map(|s| s.id), Some(2));
+    }
+
+    /// The Dart side and the web pages of an app are sources of their own, whose requests are the
+    /// app's. What the header, the rules and the timeline speak of is the capture they are beside.
+    #[test]
+    fn a_part_of_a_source_is_not_the_app() {
+        let part = |id, mode: &str| SourceInfo {
+            instance: format!("{mode}-{id}"),
+            part_of: Some("i".into()),
+            mode: mode.into(),
+            ..source(id, 1_500, 1_500)
+        };
+        let mut s = SessionStore::new();
+        s.apply(SessionEvent::SourceUp(Box::new(source(1, 1_000, 1_000))));
+        s.apply(SessionEvent::SourceUp(Box::new(part(2, "flutter"))));
+        s.apply(SessionEvent::SourceUp(Box::new(part(3, "webview"))));
+        let parts = |s: &SessionStore| -> Vec<String> {
+            s.current_source().map(|c| s.parts(c).map(|p| p.mode.clone()).collect()).unwrap_or_default()
+        };
+        assert_eq!(s.current_source().map(|s| s.id), Some(1));
+        assert_eq!(parts(&s), ["flutter", "webview"]);
+        // its pages closed: only what is read now counts, and a request it had open ends with it
+        s.apply(SessionEvent::Mark { key: TxnKey { source: 3, txn: 1 }, at: 1_600, name: "call_start".into() });
+        s.apply(SessionEvent::SourceDown { source: 3, at: 2_000, reason: "gone".into() });
+        assert_eq!(parts(&s), ["flutter"]);
+        assert_eq!((s.txn(0).state, s.markers().len()), (TxnState::Detached, 1));
+        // cleared: what is connected stays, and the app is still what it was
+        let new = s.restarted();
+        assert_eq!((new.current_source().map(|s| s.id), parts(&new)), (Some(1), vec!["flutter".to_string()]));
+        // the file of a part alone (its capture was cut out of it) still has a source to name
+        let mut alone = SessionStore::new();
+        alone.apply(SessionEvent::SourceUp(Box::new(part(2, "flutter"))));
+        assert_eq!(alone.current_source().map(|s| s.id), Some(2));
+    }
+
+    /// A web page's request is listed when it starts; what the network stack added to it (its
+    /// cookies) is told later. Only what is more is counted.
+    #[test]
+    fn headers_that_come_later_replace_those_of_the_request() {
+        let mut s = SessionStore::new();
+        let key = TxnKey { source: 1, txn: 1 };
+        let headers = |h: &[(&str, &str)]| h.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
+        let mut n = crate::normalize::Normalizer::new(1);
+        let mut out = Vec::new();
+        for m in [
+            r#"{"t":"req","seq":1,"ts":10,"txn":1,"method":"GET","url":"https://a.example/","headers":[["Accept","*/*"]]}"#,
+            r#"{"t":"headers","seq":2,"ts":12,"txn":1,"dir":"request","headers":[["Accept","*/*"],["Cookie","a=1"]]}"#,
+            // before there is a response there is nothing of it to replace
+            r#"{"t":"headers","seq":3,"ts":13,"txn":1,"dir":"response","status":500,"headers":[["x","y"]]}"#,
+            r#"{"t":"resp","seq":4,"ts":20,"txn":1,"status":200,"headers":[]}"#,
+            r#"{"t":"headers","seq":5,"ts":21,"txn":1,"dir":"response","status":304,"headers":[["etag","1"]]}"#,
+        ] {
+            let m = traffic_police_proto::msg::parse_device(m.as_bytes()).unwrap();
+            n.message(m, &mut out);
+            s.apply_all(out.drain(..));
+        }
+        let t = s.txn(s.find(key).unwrap());
+        assert_eq!(t.req_headers, headers(&[("Accept", "*/*"), ("Cookie", "a=1")]));
+        let resp = t.resp.as_ref().unwrap();
+        assert_eq!((resp.status, &resp.headers), (304, &headers(&[("etag", "1")])));
+        let sent = header_bytes(&t.req_headers) + ("GET".len() + "https://a.example/".len() + 12) as u64;
+        assert_eq!((s.stats().bytes_out, s.stats().bytes_in), (sent, header_bytes(&resp.headers) + 16));
     }
 
     /// `x` clears what was captured. The app is still connected, still runs its rules and still

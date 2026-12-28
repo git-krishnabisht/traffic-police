@@ -81,6 +81,20 @@ impl BodyStore {
         BodyStore { bodies: Vec::new(), free: Vec::new(), mem_bytes: 0, budget, spill: None, spilled_bytes: 0 }
     }
 
+    /// Bytes that may be in memory.
+    pub fn budget(&self) -> u64 {
+        self.budget
+    }
+
+    /// Changes the budget: it is shared with the other stores of a run, which come and go. What
+    /// is over it goes to the spill file with the next bytes that come in.
+    pub fn set_budget(&mut self, bytes: u64) {
+        // one whose bodies could not be spilled keeps them all in memory
+        if self.budget != u64::MAX {
+            self.budget = bytes;
+        }
+    }
+
     pub fn alloc(&mut self) -> BodyId {
         if let Some(id) = self.free.pop() {
             return id;

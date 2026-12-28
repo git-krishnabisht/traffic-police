@@ -2,12 +2,16 @@
 //! attach mode), all producing the same [`traffic_police_core::SessionEvent`] batches.
 
 pub mod attach;
+mod beside;
 mod clock;
 pub mod demo;
 pub mod device;
 pub mod flutter;
 pub mod logdawg;
+mod made;
 pub mod session;
+pub mod webview;
+pub mod ws;
 
 use std::time::{Duration, Instant};
 
@@ -17,6 +21,8 @@ use traffic_police_core::backend::BackendCommand;
 use traffic_police_core::store::SourceIds;
 
 pub use attach::AgentKit;
+pub use beside::Beside;
+pub use clock::SessionTime;
 pub use demo::{DemoConfig, DemoSession};
 pub use device::{DeviceTarget, Launch, peek_hello, run_device};
 pub use flutter::run_flutter;

@@ -662,6 +662,36 @@ fn draw_once(app: &mut App) -> Duration {
     t.elapsed()
 }
 
+/// Going back to an app that was busy while another one was on the screen: the first frame places
+/// all that came, in each view. Until 0.5.3 Logdawg put every request in by itself, walking back
+/// over the new lines: five hours of the demo's traffic took 1.6 s.
+#[test]
+#[ignore = "run in release: cargo test --release -p traffic-police-tui --test perf -- --ignored --nocapture"]
+fn coming_back_to_an_app_that_was_busy() {
+    let _alone = alone();
+    let mut first = Vec::new();
+    for (view, keys) in
+        [("Connection View", "1"), ("its filter", "1/method:GET<CR>"), ("Thread", "2"), ("Logdawg", "4")]
+    {
+        let mut app = App::new(Default::default(), Default::default());
+        let mut demo = DemoSession::new(Default::default(), app.store.source_ids());
+        app.ingest(demo.advance(12 * NS_PER_SEC));
+        parse_keys(keys).unwrap().into_iter().for_each(|k| app.handle_key(k));
+        render_text(&mut app, 200, 50);
+        for minute in 1..=12 * 60 {
+            app.ingest(demo.advance((12 + minute * 60) * NS_PER_SEC));
+        }
+        let took = draw_once(&mut app);
+        let (requests, lines) = (app.store.len(), app.store.logs().len());
+        println!("back in {view:<36} {took:>8.2?}  ({requests} requests and {lines} log lines later)");
+        assert!(requests > 40_000 && lines > 100_000);
+        first.push((view, took));
+    }
+    for (view, took) in first {
+        assert!(took < WORST_FRAME, "{view}: the first frame took {took:?}");
+    }
+}
+
 /// Bodies that are large, or small and decode large (ARCHITECTURE.md §5.9): the frame that
 /// opens one (the UI task's part), the build (a worker's), what the view holds, and frames with
 /// it open. Up to 0.5.1 a body of up to 256 KB as captured was built on the UI task however
@@ -784,9 +814,9 @@ fn searching_in_a_large_body() {
 
 /// A busy WebSocket: 200,000 messages, then a new one every frame, with the Response tab of its
 /// handshake open, where the messages are listed (and the list's Size column adds up what it
-/// received), and with a search in them. Up to 0.5.1 every message's row was made for every
-/// frame, and the Size cell added up every message; until 0.5.2 a search went through every
-/// message for every frame.
+/// received), and with a search in them; then in pretty format, and with messages that are long.
+/// Up to 0.5.1 every message's row was made for every frame, and the Size cell added up every
+/// message; until 0.5.2 a search went through every message for every frame.
 #[test]
 #[ignore = "run in release: cargo test --release -p traffic-police-tui --test perf -- --ignored --nocapture"]
 fn a_busy_websocket() {
@@ -801,8 +831,11 @@ fn a_busy_websocket() {
     let mut normalizer = Normalizer::new(source);
     let start = app.store.latest();
     // the messages as the runtime sends them (PROTOCOL.md §7.1 `ws`)
-    let mut message = |i: u64| {
-        let text = format!(r#"{{"type":"order","id":"o_{i}","state":"delivered","eta":{}}}"#, i % 600);
+    let mut message = |i: u64, picture: usize| {
+        let mut text = format!(r#"{{"type":"order","id":"o_{i}","state":"delivered","eta":{}}}"#, i % 600);
+        if picture > 0 {
+            text = format!(r#"42/chat,["PICTURE",{{"jpeg":"{}","of":{text}}}]"#, "/9j/4AAQ".repeat(picture / 8));
+        }
         let ws = msg::Ws {
             seq: 1 + i,
             ts: start + i * NS_PER_MS,
@@ -822,7 +855,7 @@ fn a_busy_websocket() {
     };
     let t = Instant::now();
     for batch in 0..MESSAGES / 5000 {
-        app.ingest((batch * 5000..(batch + 1) * 5000).flat_map(&mut message).collect());
+        app.ingest((batch * 5000..(batch + 1) * 5000).flat_map(|i| message(i, 0)).collect());
     }
     let took = t.elapsed();
     println!("{:<44} {:>8.2?}", "WebSocket: 200,000 messages into the store", took);
@@ -833,15 +866,24 @@ fn a_busy_websocket() {
     app.focus = Focus::Detail;
     app.detail.tab = Tab::Response;
     let mut i = MESSAGES;
-    let mut another = |app: &mut App, _| {
-        app.ingest(message(i));
+    let mut another = |app: &mut App, picture: usize| {
+        app.ingest(message(i, picture));
         app.now_override = Some(app.store.latest());
         i += 1;
     };
-    let frames = time_frames("  its messages open, a new one every frame", &mut app, 200, &mut another);
+    let frames = time_frames("  its messages open, a new one every frame", &mut app, 200, |app, _| another(app, 0));
     let typed = time_search("  a search typed in them", &mut app, "/delivered<Enter>");
-    let searched = time_frames("  a new one every frame, with the search", &mut app, 200, &mut another);
+    let searched = time_frames("  a new one every frame, with the search", &mut app, 200, |app, _| another(app, 0));
+    let found = app.search.matches.len();
+    assert_eq!(found, app.view_store().txn(txn).ws.len(), "each message has it once");
+    // and in pretty format: the search goes through all of them again, some in each frame
+    let pretty = time_search("  all of them in pretty format, searched again", &mut app, "p");
+    let below = time_frames("  a new one every frame, with the search", &mut app, 200, |app, _| another(app, 0));
+    assert_eq!(app.search.matches.len(), app.view_store().txn(txn).ws.len(), "each has it once below its row");
+    app.search = Default::default();
+    let long = time_frames("  a new one with a picture every frame", &mut app, 60, |app, _| another(app, 300_000));
+    let text = render_text(&mut app, 200, 50);
+    assert!(text.contains("42/chat,") && text.contains(r#""jpeg": "/9j/4AAQ"#), "{text}");
     assert_eq!(app.view_store().txn(txn).ws.len() as u64, i);
-    assert_eq!(app.search.matches.len() as u64, i, "each message has it once");
-    [frames, typed, searched].iter().for_each(Frames::check);
+    [frames, typed, searched, pretty, below, long].iter().for_each(Frames::check);
 }

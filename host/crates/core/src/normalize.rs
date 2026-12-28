@@ -7,7 +7,8 @@
 use traffic_police_proto::Frame;
 use traffic_police_proto::msg::{self, DeviceMsg};
 
-use crate::event::{self, SessionEvent};
+use crate::event::{self, SessionEvent, moved};
+use crate::fmt::Ts;
 use crate::model::{SourceId, TxnKey};
 
 /// Connection-level messages the backend must handle itself.
@@ -34,16 +35,29 @@ pub struct Normalizer {
     source: SourceId,
     last_seq: u64,
     duplicates: u64,
+    /// What the device's times are moved by ([`moved`]).
+    by: i64,
 }
 
 impl Normalizer {
     pub fn new(source: SourceId) -> Self {
-        Normalizer { source, last_seq: 0, duplicates: 0 }
+        Self::resume_after(source, 0)
     }
 
     /// Resume after reconnecting to the same instance: skip everything up to `seq`.
     pub fn resume_after(source: SourceId, seq: u64) -> Self {
-        Normalizer { source, last_seq: seq, duplicates: 0 }
+        Normalizer { source, last_seq: seq, duplicates: 0, by: 0 }
+    }
+
+    /// Every time from here on is moved by `by`: the device was started again since the session
+    /// began.
+    pub fn move_by(&mut self, by: i64) {
+        self.by = by;
+    }
+
+    /// A time of the device as the events have it.
+    pub fn moved(&self, ts: Ts) -> Ts {
+        moved(ts, self.by)
     }
 
     pub fn source(&self) -> SourceId {
@@ -106,7 +120,7 @@ impl Normalizer {
                     out.push(SessionEvent::Body {
                         key: self.key(c.txn),
                         dir: c.dir,
-                        at: c.ts,
+                        at: self.moved(c.ts),
                         offset: c.offset,
                         bytes: c.data,
                     });
@@ -119,6 +133,15 @@ impl Normalizer {
 
     /// Feed one already-parsed message.
     pub fn message(&mut self, msg: DeviceMsg, out: &mut Vec<SessionEvent>) -> Option<Control> {
+        let before = out.len();
+        let control = self.translate(msg, out);
+        if self.by != 0 {
+            out[before..].iter_mut().for_each(|e| e.move_by(self.by));
+        }
+        control
+    }
+
+    fn translate(&mut self, msg: DeviceMsg, out: &mut Vec<SessionEvent>) -> Option<Control> {
         if let Some(seq) = msg.seq()
             && !self.fresh(seq)
         {
@@ -180,6 +203,13 @@ impl Normalizer {
                     conn: m.conn,
                 })))
             }
+            DeviceMsg::Headers(m) => out.push(SessionEvent::Headers {
+                key: self.key(m.txn),
+                dir: m.dir,
+                at: m.ts,
+                status: m.status,
+                headers: m.headers,
+            }),
             DeviceMsg::Rule(m) => out.push(SessionEvent::RuleApplied(Box::new(event::RuleApplied {
                 key: self.key(m.txn),
                 at: m.ts,
@@ -217,6 +247,14 @@ impl Normalizer {
             DeviceMsg::Traffic(m) => {
                 out.push(SessionEvent::Traffic { source, at: m.ts, since: m.since, rx: m.rx, tx: m.tx })
             }
+            DeviceMsg::OwnTraffic(m) => out.push(SessionEvent::OwnTraffic {
+                source,
+                at: m.ts,
+                since: m.since,
+                rx: m.rx,
+                tx: m.tx,
+                messages: m.messages,
+            }),
             DeviceMsg::Diag(m) => out.push(SessionEvent::Diagnostic {
                 source,
                 at: m.ts,
@@ -253,6 +291,7 @@ impl crate::model::SourceInfo {
             process: h.app.process.clone(),
             pid: h.app.pid,
             instance: h.instance.clone(),
+            part_of: h.part_of.clone(),
             mode: h.runtime.mode.clone(),
             api: Some(h.device.api),
             runtime_version: Some(h.runtime.version.clone()),
@@ -271,6 +310,30 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use traffic_police_proto::{BodyChunk, BodyDir};
+
+    /// The device was started again since the session began: every time of an event is moved.
+    #[test]
+    fn times_go_on_when_the_device_was_started_again() {
+        let mut n = Normalizer::new(3);
+        n.move_by(1_000);
+        let mut out = Vec::new();
+        for json in [
+            r#"{"t":"req","seq":1,"ts":20,"txn":9,"method":"GET","url":"http://a/","marks":[["dns_start",15]]}"#,
+            r#"{"t":"traffic","seq":2,"ts":30,"since":10,"rx":1,"tx":2}"#,
+            r#"{"t":"pong","id":1,"clock":{"ts":40,"wall_ms":2000}}"#,
+        ] {
+            n.frame(Frame::Json(Bytes::from(json)), &mut out).unwrap();
+        }
+        let chunk =
+            BodyChunk { seq: 3, txn: 9, dir: BodyDir::Response, ts: 50, offset: 0, data: Bytes::from_static(b"x") };
+        n.frame(Frame::Body(chunk), &mut out).unwrap();
+        let SessionEvent::Request(r) = &out[0] else { panic!("{:?}", out[0]) };
+        assert_eq!((r.at, &r.marks[..]), (1_020, &[("dns_start".to_string(), 1_015)][..]));
+        assert_eq!(out[1], SessionEvent::Traffic { source: 3, at: 1_030, since: Some(1_010), rx: 1, tx: 2 });
+        assert_eq!(out[2], SessionEvent::Clock { source: 3, ts: 1_040, wall_ms: 2000 });
+        assert!(matches!(out[3], SessionEvent::Body { at: 1_050, .. }), "{:?}", out[3]);
+        assert_eq!((n.moved(60), n.last_seq()), (1_060, 3));
+    }
 
     #[test]
     fn duplicates_by_seq_are_dropped() {

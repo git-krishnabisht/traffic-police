@@ -1,5 +1,6 @@
-//! One connection to an app's VM service: HTTP logging turned on in every isolate, each one's
-//! profile read every second, and the bodies of the requests that ended fetched.
+//! The Dart side of one process: for each connection to its VM service, HTTP logging turned on in
+//! every isolate, each one's profile read every second, and the bodies of the requests that ended
+//! fetched.
 //!
 //! No call waits for its answer here: it is sent, and its reply is acted on when it comes. An
 //! isolate that is busy or paused in a debugger answers late, and the other isolates, the UI's
@@ -7,28 +8,28 @@
 //! isolate held everything up for 5 s a round, and one that took more than 2 s to answer when
 //! traffic-police came, as a debug build does while it starts, was never read.)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio::time::Instant;
-use traffic_police_adb::Device;
-use traffic_police_core::SessionEvent;
+use traffic_police_adb::Adb;
 use traffic_police_core::backend::{BackendCommand, ConnectionStatus};
-use traffic_police_core::model::SourceInfo;
-use traffic_police_core::normalize::Normalizer;
-use traffic_police_core::session::DeviceRecord;
 use traffic_police_proto::frame::Frame;
-use traffic_police_proto::msg::{self, DeviceMsg};
 
+use super::find::{Trouble, Why};
 use super::profile::{self, Full, Translator};
 use super::vm::{Message, Reply, RpcError, Vm};
-use super::{Commands, Run, Session, Trouble, device_facts};
-use crate::clock::{DeviceClock, Timeline};
-use crate::device::{frozen_text, is_frozen, set_status};
+use crate::beside::{Commands, Ctx, WebSide};
+use crate::clock::DeviceClock;
+use crate::device::{frozen_text, frozen_while_captured, is_frozen, set_status};
+use crate::made::{Made, Out, Process};
 
 /// How often each isolate's profile is read (DevTools reads it every 2 s).
 const POLL: Duration = Duration::from_secs(1);
+/// Every so many reads it is asked whether HTTP logging is still on.
+const LOOK: u32 = 5;
 const CALL: Duration = Duration::from_secs(5);
 /// After this long without a word, Android may have frozen the process.
 const QUIET: Duration = Duration::from_secs(3);
@@ -44,6 +45,7 @@ const BODIES: &str = "ext.dart.io.getHttpProfileRequest";
 pub(super) fn too_old(version: &Value) -> Option<Trouble> {
     let major = version["major"].as_u64().unwrap_or(0);
     (major < MIN_DART_IO).then(|| Trouble {
+        why: Why::NoService,
         what: format!("this app's dart:io profiling is version {major}; traffic-police reads {MIN_DART_IO} and newer"),
         fix: "build it with Flutter 3.22 (Dart 3.4) or newer, or use library or attach mode for its OkHttp and java.net.URL requests",
     })
@@ -66,6 +68,28 @@ pub(super) struct Ended {
     cut: u8,
 }
 
+/// Reads one process's Dart side into its source, over one connection after another.
+pub(crate) struct Reader {
+    pub(super) adb: Adb,
+    pub(super) out: Out,
+    pub process: Process,
+    /// New requests are recorded.
+    pub(super) recording: bool,
+    /// Where to say how it goes. Beside another capture there is none: that says how it goes.
+    pub(super) status: Option<watch::Sender<ConnectionStatus>>,
+    /// The app's web pages, read beside this (in Flutter mode).
+    pub(super) web: Option<WebSide>,
+    pub(super) made: Made,
+    translator: Translator,
+    /// Per isolate, the profile's `timestamp` of the last read (the next `updatedSince`).
+    cursors: HashMap<String, i64>,
+    /// Per isolate, the requests that ended and whose bodies have not come yet. The profile does
+    /// not list them again, so they outlast the connection.
+    ended: HashMap<String, VecDeque<Ended>>,
+    /// Isolates whose HTTP logging was off when traffic-police came: off again when it leaves.
+    found_off: Vec<String>,
+}
+
 struct Isolate {
     name: String,
     number: i64,
@@ -73,6 +97,10 @@ struct Isolate {
     ready: bool,
     /// Its profile was asked for and has not come.
     polling: bool,
+    /// How often it was asked for.
+    polls: u32,
+    /// Its logging was found turned off while requests were recorded, which was said.
+    turned_off: bool,
     /// The request whose bodies were asked for. One at a time: the app holds a body once more,
     /// as JSON, while it answers.
     fetching: Option<Ended>,
@@ -83,19 +111,17 @@ enum Asked {
     Version(String),
     /// Whether its logging was on before.
     Logging(String),
+    /// Whether it still is.
+    StillOn(String),
     Profile(String),
     Bodies(String),
 }
 
 struct Connection<'a> {
     vm: &'a mut Vm,
-    device: &'a Device,
-    pid: u32,
-    /// The app's Dart version.
-    dart: Option<String>,
     isolates: HashMap<String, Isolate>,
-    /// The calls whose replies matter, by number.
-    asked: HashMap<u64, Asked>,
+    /// The calls whose replies matter, by number, and when they were made.
+    asked: HashMap<u64, (Asked, Instant)>,
     frames: Vec<Frame>,
     opened: Instant,
     /// When something last came.
@@ -107,8 +133,9 @@ struct Connection<'a> {
 
 impl Connection<'_> {
     async fn ask(&mut self, method: &str, params: Value, what: Asked) -> Result<(), RpcError> {
+        let at = Instant::now();
         let n = self.vm.send(method, params).await?;
-        self.asked.insert(n, what);
+        self.asked.insert(n, (what, at));
         Ok(())
     }
 
@@ -123,6 +150,8 @@ impl Connection<'_> {
             number: isolate["number"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0),
             ready: false,
             polling: false,
+            polls: 0,
+            turned_off: false,
             fetching: None,
         };
         self.isolates.insert(id.to_string(), new);
@@ -134,15 +163,58 @@ impl Connection<'_> {
     }
 }
 
-impl Run {
+impl Reader {
+    /// A reader of the process, whose source begins when an isolate has answered.
+    pub fn new(ctx: &Ctx, process: Process, recording: bool) -> Reader {
+        let mut translator = Translator::new(process.clock.clone(), ctx.capture.clone());
+        if process.beside.is_some() {
+            // its requests are OkHttp's, which the app's capture has
+            translator.leave_out("package:ok_http");
+        }
+        Reader {
+            adb: ctx.adb.clone(),
+            out: ctx.out.clone(),
+            made: Made::new(&ctx.ids, &process, "flutter", &ctx.capture),
+            translator,
+            process,
+            recording,
+            status: None,
+            web: None,
+            cursors: HashMap::new(),
+            ended: HashMap::new(),
+            found_off: Vec::new(),
+        }
+    }
+
+    /// The source's end on the timeline. A request that ended and whose bodies had not come did
+    /// end: it is not left open.
+    pub async fn end(&mut self, reason: &str) {
+        if let Some(web) = &mut self.web {
+            web.end(reason).await;
+        }
+        let mut frames = Vec::new();
+        for e in std::mem::take(&mut self.ended).into_values().flatten() {
+            self.translator.finish(&Full::without_bodies(&e.entry), &mut frames);
+        }
+        let mut events = Vec::new();
+        self.made.events(&self.out, frames, &mut events);
+        events.extend(self.made.end(&self.out, self.translator.clock.now(), reason));
+        if !events.is_empty() {
+            let _ = self.out.events.send(events).await;
+        }
+    }
+
+    fn says(&self, s: ConnectionStatus) {
+        if let Some(status) = &self.status {
+            set_status(status, s);
+        }
+    }
+
     /// Reads the app until the connection ends.
-    pub(super) async fn read(&mut self, vm: &mut Vm, device: &Device, pid: u32, commands: &mut Commands) -> End {
+    pub(super) async fn read(&mut self, vm: &mut Vm, commands: &mut Commands) -> End {
         let now = Instant::now();
         let mut c = Connection {
             vm,
-            device,
-            pid,
-            dart: None,
             isolates: HashMap::new(),
             asked: HashMap::new(),
             frames: Vec::new(),
@@ -154,27 +226,29 @@ impl Run {
         let end = self.serve(&mut c, commands).await.unwrap_or_else(|e| End::Lost(e.to_string()));
         // bodies that were on their way: once more over the next connection. Twice in a row they
         // may be why it ended (more than one message holds): the request ends without them
-        if let Some(s) = &mut self.session {
-            for (id, isolate) in std::mem::take(&mut c.isolates) {
-                let Some(mut e) = isolate.fetching else { continue };
-                e.cut += 1;
-                if e.cut < 2 {
-                    s.ended.entry(id).or_default().push_front(e);
-                } else {
-                    s.translator.finish(&Full::without_bodies(&e.entry), &mut c.frames);
-                }
+        for (id, isolate) in std::mem::take(&mut c.isolates) {
+            let Some(mut e) = isolate.fetching else { continue };
+            e.cut += 1;
+            if e.cut < 2 {
+                self.ended.entry(id).or_default().push_front(e);
+            } else {
+                self.translator.finish(&Full::without_bodies(&e.entry), &mut c.frames);
             }
         }
+        self.own(&mut c, None);
         self.flush(&mut c).await;
         end
     }
 
     async fn serve(&mut self, c: &mut Connection<'_>, commands: &mut Commands) -> Result<End, RpcError> {
         let info = c.vm.call("getVM", json!({}), CALL).await?;
-        c.dart = info["version"].as_str().and_then(|v| v.split_whitespace().next()).map(str::to_string);
-        for stream in ["Isolate", "Extension"] {
-            c.vm.send("streamListen", json!({ "streamId": stream })).await?;
-        }
+        let dart = info["version"].as_str().and_then(|v| v.split_whitespace().next());
+        self.made.reads("dart:io", dart);
+        self.translator.dart = dart.map(str::to_string);
+        // Not `Extension` too, which tells at once when logging is turned off: Flutter posts an event
+        // there for each frame that it draws, if someone listens. Until 2026-12-29 this did, and an
+        // app with nothing but a spinner sent 25 KB a second
+        c.vm.send("streamListen", json!({ "streamId": "Isolate" })).await?;
         for isolate in info["isolates"].as_array().map(Vec::as_slice).unwrap_or_default() {
             c.begin(isolate).await?;
         }
@@ -185,8 +259,14 @@ impl Run {
                 m = c.vm.recv() => {
                     let m = m?;
                     c.heard = Instant::now();
+                    // before the next calls: a call and its reply are said as one
+                    let began = match &m {
+                        Message::Reply(n, _) => c.asked.get(n).map(|(_, at)| *at),
+                        Message::Event(_) => None,
+                    };
+                    self.own(c, began);
                     if std::mem::take(&mut c.frozen) {
-                        self.live(c);
+                        self.live();
                     }
                     let end = match m {
                         Message::Event(e) => self.event(c, &e).await?,
@@ -196,14 +276,23 @@ impl Run {
                         return Ok(end);
                     }
                 }
-                _ = tick.tick() => self.tick(c).await?,
+                _ = tick.tick() => {
+                    // (a long reply that is still coming is said bit by bit)
+                    self.own(c, None);
+                    self.tick(c).await?;
+                }
                 cmd = commands.recv() => match cmd {
                     None | Some(BackendCommand::Shutdown) => {
-                        self.restore(c).await;
+                        if !commands.handed_over() {
+                            self.restore(c).await;
+                        }
                         return Ok(End::Quit);
                     }
                     Some(BackendCommand::SetRecording(on)) => {
                         self.recording = on;
+                        if let Some(web) = &self.web {
+                            web.record(on);
+                        }
                         for id in c.ready() {
                             c.vm.send(LOGGING, json!({ "isolateId": id, "enabled": on })).await?;
                         }
@@ -218,6 +307,21 @@ impl Run {
         }
     }
 
+    /// What went over the connection itself, for a call that was made at `began`. It ends in a
+    /// socket of the app, so the counters that the capture samples have it as the app's: an app
+    /// that did nothing was drawn with a few hundred bytes a second, and each body that was
+    /// fetched as if the app had sent it.
+    fn own(&mut self, c: &mut Connection<'_>, began: Option<Instant>) {
+        if self.process.beside.is_none() || !self.made.is_up() {
+            return;
+        }
+        if let Some(mut moved) = c.vm.take_moved() {
+            // over a slow connection the app had sent it well before it was here
+            moved.since = began.map_or(moved.since, |at| at.min(moved.since));
+            c.frames.push(self.translator.own(&moved));
+        }
+    }
+
     /// Every second: each isolate's profile, unless the last one has not come yet.
     async fn tick(&mut self, c: &mut Connection<'_>) -> Result<(), RpcError> {
         for id in c.ready() {
@@ -227,15 +331,17 @@ impl Run {
             return Ok(());
         }
         c.checked = Instant::now();
-        if is_frozen(&self.adb, c.device, c.pid).await {
+        let name = &self.process.name;
+        if is_frozen(&self.adb, &self.process.device, self.process.pid).await {
             c.frozen = true;
-            set_status(&self.status, ConnectionStatus::Waiting(frozen_text(self.name(), c.pid)));
-        } else if self.session.is_none() {
-            let (name, waited) = (self.name(), c.opened.elapsed().as_secs());
+            let what = if self.made.is_up() { frozen_while_captured() } else { frozen_text(name) };
+            self.says(ConnectionStatus::Waiting(what));
+        } else if !self.made.is_up() {
+            let waited = c.opened.elapsed().as_secs();
             let what = format!(
                 "connected to {name}'s Dart VM service, but its isolates have not answered for {waited} s: they are busy, or paused in a debugger"
             );
-            set_status(&self.status, ConnectionStatus::Waiting(what));
+            self.says(ConnectionStatus::Waiting(what));
         }
         Ok(())
     }
@@ -243,18 +349,23 @@ impl Run {
     async fn poll(&mut self, c: &mut Connection<'_>, id: &str) -> Result<(), RpcError> {
         let Some(isolate) = c.isolates.get_mut(id).filter(|i| !i.polling) else { return Ok(()) };
         isolate.polling = true;
+        isolate.polls = isolate.polls.wrapping_add(1);
+        let look = self.recording && isolate.polls.is_multiple_of(LOOK);
         let mut params = json!({ "isolateId": id });
-        if let Some(t) = self.session.as_ref().and_then(|s| s.cursors.get(id)) {
+        if let Some(t) = self.cursors.get(id) {
             params["updatedSince"] = json!(t);
         }
-        c.ask(PROFILE, params, Asked::Profile(id.to_string())).await
+        c.ask(PROFILE, params, Asked::Profile(id.to_string())).await?;
+        if look {
+            c.ask(LOGGING, json!({ "isolateId": id }), Asked::StillOn(id.to_string())).await?;
+        }
+        Ok(())
     }
 
     /// Asks for the bodies of the isolate's next request that ended.
     async fn fetch(&mut self, c: &mut Connection<'_>, id: &str) -> Result<(), RpcError> {
         let Some(isolate) = c.isolates.get_mut(id).filter(|i| i.fetching.is_none()) else { return Ok(()) };
-        let queue = self.session.as_mut().and_then(|s| s.ended.get_mut(id));
-        let Some(next) = queue.and_then(std::collections::VecDeque::pop_front) else { return Ok(()) };
+        let Some(next) = self.ended.get_mut(id).and_then(VecDeque::pop_front) else { return Ok(()) };
         let params = json!({ "isolateId": id, "id": next.entry["id"] });
         isolate.fetching = Some(next);
         c.ask(BODIES, params, Asked::Bodies(id.to_string())).await
@@ -262,7 +373,7 @@ impl Run {
 
     async fn reply(&mut self, c: &mut Connection<'_>, n: u64, reply: &Reply) -> Result<Option<End>, RpcError> {
         // replies that say nothing of interest (logging set, a stream listened to) are not awaited
-        let Some(asked) = c.asked.remove(&n) else { return Ok(None) };
+        let Some((asked, _)) = c.asked.remove(&n) else { return Ok(None) };
         match asked {
             Asked::Version(id) => {
                 let Ok(version) = reply.json() else {
@@ -274,12 +385,10 @@ impl Run {
                 if let Some(trouble) = too_old(&version) {
                     return Ok(Some(End::Fatal(trouble.to_string())));
                 }
-                if self.session.is_none()
-                    && let Err(end) = self.start(c).await
-                {
-                    return Ok(Some(end));
+                if !self.begin().await {
+                    return Ok(Some(End::Quit));
                 }
-                self.live(c);
+                self.live();
                 c.ask(LOGGING, json!({ "isolateId": id }), Asked::Logging(id)).await?;
             }
             Asked::Logging(id) => {
@@ -287,19 +396,33 @@ impl Run {
                     c.isolates.remove(&id);
                     return Ok(None);
                 };
-                let (Some(isolate), Some(s)) = (c.isolates.get_mut(&id), &mut self.session) else { return Ok(None) };
+                let Some(isolate) = c.isolates.get_mut(&id) else { return Ok(None) };
                 // a reconnection finds it on (it was turned on): what was off stays known
-                if state["enabled"] == false && !s.found_off.contains(&id) {
-                    s.found_off.push(id.clone());
+                if state["enabled"] == false && !self.found_off.contains(&id) {
+                    self.found_off.push(id.clone());
                 }
                 isolate.ready = true;
-                s.translator.isolate(&id, &isolate.name, isolate.number);
+                self.translator.isolate(&id, &isolate.name, isolate.number);
                 c.vm.send(LOGGING, json!({ "isolateId": id, "enabled": self.recording })).await?;
                 self.poll(c, &id).await?;
                 self.fetch(c, &id).await?;
             }
+            Asked::StillOn(id) => {
+                let (Ok(state), Some(isolate)) = (reply.json(), c.isolates.get_mut(&id)) else { return Ok(None) };
+                let off = state["enabled"] == false;
+                // said once, until it was on again
+                if off && !isolate.turned_off && self.recording && self.made.is_up() {
+                    c.frames.push(self.translator.diag(
+                        self.translator.clock.now(),
+                        "warn",
+                        "flutter_logging_off",
+                        "another tool (or the app) turned dart:io's HTTP logging off: new requests are not recorded until it is on again",
+                    ));
+                }
+                isolate.turned_off = off;
+            }
             Asked::Profile(id) => {
-                let (Some(isolate), Some(s)) = (c.isolates.get_mut(&id), &mut self.session) else { return Ok(None) };
+                let Some(isolate) = c.isolates.get_mut(&id) else { return Ok(None) };
                 isolate.polling = false;
                 // an error: its turn comes again, unless it exits
                 let Ok(mut profile) = reply.json() else { return Ok(None) };
@@ -310,20 +433,20 @@ impl Run {
                 if let Some(t) = profile["timestamp"].as_i64() {
                     // earlier than the last read: the clock was set back, and what changed since
                     // then was not listed for being older. The next read lists everything
-                    if s.cursors.insert(id.clone(), t).is_some_and(|last| t < last) {
-                        s.cursors.remove(&id);
+                    if self.cursors.insert(id.clone(), t).is_some_and(|last| t < last) {
+                        self.cursors.remove(&id);
                     }
-                    if !s.translator.clock.agrees(i128::from(t) * 1000)
-                        && let Ok(now) = DeviceClock::read(&self.adb, c.device, None).await
-                        && s.translator.clock.reset(&now)
+                    if !self.translator.clock.agrees(i128::from(t) * 1000)
+                        && let Ok(now) = DeviceClock::read(&self.adb, &self.process.device, None).await
+                        && self.translator.clock.reset(&now.moved(self.process.by))
                     {
                         tracing::info!("the device's clock was set");
                     }
                 }
                 if let Value::Array(entries) = profile["requests"].take() {
                     for entry in entries {
-                        if s.translator.update(&entry, &mut c.frames) {
-                            s.ended.entry(id.clone()).or_default().push_back(Ended { entry, cut: 0 });
+                        if self.translator.update(&entry, &mut c.frames) {
+                            self.ended.entry(id.clone()).or_default().push_back(Ended { entry, cut: 0 });
                         }
                     }
                 }
@@ -331,21 +454,20 @@ impl Run {
             }
             Asked::Bodies(id) => {
                 let fetched = c.isolates.get_mut(&id).and_then(|i| i.fetching.take());
-                let (Some(e), Some(s)) = (fetched, &mut self.session) else { return Ok(None) };
-                let caps = s.translator.body_caps();
+                let Some(e) = fetched else { return Ok(None) };
+                let caps = self.translator.body_caps();
                 // read straight into bytes; the request ends without them when they are gone
                 // (another tool cleared the profile)
                 let full = reply.read(|text| profile::read_full(text, caps)).ok().flatten();
-                s.translator.finish(&full.unwrap_or_else(|| Full::without_bodies(&e.entry)), &mut c.frames);
+                self.translator.finish(&full.unwrap_or_else(|| Full::without_bodies(&e.entry)), &mut c.frames);
                 self.fetch(c, &id).await?;
             }
         }
         Ok(None)
     }
 
-    /// One `streamNotify`: a new isolate gets profiling, one that exits is dropped, DDS taking
-    /// over ends this connection (the next one goes through DDS), and logging turned off
-    /// elsewhere is said.
+    /// One `streamNotify`: a new isolate gets profiling, one that exits is dropped, and DDS taking
+    /// over ends this connection (the next one goes through DDS).
     async fn event(&mut self, c: &mut Connection<'_>, e: &Value) -> Result<Option<End>, RpcError> {
         let e = &e["params"]["event"];
         match e["kind"].as_str().unwrap_or_default() {
@@ -356,21 +478,6 @@ impl Run {
                 let uri = e["uri"].as_str().unwrap_or_default();
                 return Ok(Some(End::Lost(format!("a Flutter tool's DDS took over the VM service ({uri})"))));
             }
-            "Extension"
-                if e["extensionKind"] == "HttpTimelineLoggingStateChange"
-                    && self.recording
-                    && e["extensionData"]["enabled"] == false =>
-            {
-                if let Some(s) = &mut self.session {
-                    let at = s.translator.clock.now();
-                    c.frames.push(s.translator.diag(
-                        at,
-                        "warn",
-                        "flutter_logging_off",
-                        "another tool (or the app) turned dart:io's HTTP logging off: new requests are not recorded until it is on again",
-                    ));
-                }
-            }
             _ => {}
         }
         Ok(None)
@@ -379,9 +486,8 @@ impl Run {
     /// An isolate that is no more: its last requests end without their bodies.
     fn gone(&mut self, c: &mut Connection<'_>, id: &str) {
         let fetching = c.isolates.remove(id).and_then(|i| i.fetching);
-        let Some(s) = &mut self.session else { return };
-        for e in fetching.into_iter().chain(s.ended.remove(id).unwrap_or_default()) {
-            s.translator.finish(&Full::without_bodies(&e.entry), &mut c.frames);
+        for e in fetching.into_iter().chain(self.ended.remove(id).unwrap_or_default()) {
+            self.translator.finish(&Full::without_bodies(&e.entry), &mut c.frames);
         }
     }
 
@@ -389,9 +495,8 @@ impl Run {
     /// every request and body it records in the app's memory). An isolate that is paused does it
     /// when it goes on.
     async fn restore(&mut self, c: &mut Connection<'_>) {
-        let Some(s) = &self.session else { return };
         let mut waiting = HashSet::new();
-        for id in &s.found_off {
+        for id in &self.found_off {
             match c.vm.send(LOGGING, json!({ "isolateId": id, "enabled": false })).await {
                 Ok(n) => waiting.insert(n),
                 Err(_) => return,
@@ -409,79 +514,35 @@ impl Run {
         let _ = tokio::time::timeout(Duration::from_secs(1), answers).await;
     }
 
-    /// The process's source on the timeline: once per process, kept across reconnections.
-    async fn start(&mut self, c: &Connection<'_>) -> Result<(), End> {
-        let facts = device_facts(&self.adb, c.device)
-            .await
-            .map_err(|e| End::Lost(format!("cannot read the device's clock: {e}")))?;
-        let boot = facts.clock.boot().max(0) as u64;
-        let source = self.ids.next();
-        let hello = msg::Hello {
-            protocol: traffic_police_proto::PROTOCOL_VERSION,
-            runtime: msg::RuntimeInfo {
-                version: c.dart.clone().unwrap_or_else(|| "?".into()),
-                build: None,
-                mode: "flutter".into(),
-            },
-            instance: format!("flutter-{}-{boot}", c.pid),
-            app: msg::AppInfo {
-                package: self.target.package.clone(),
-                process: self.name().to_string(),
-                pid: c.pid,
-                uid: None,
-                debuggable: Some(true),
-            },
-            device: msg::DeviceInfo {
-                api: facts.api,
-                release: facts.release,
-                manufacturer: facts.manufacturer,
-                model: facts.model,
-                abi: facts.abi,
-                abis: Vec::new(),
-            },
-            clock: msg::Clock { ts: boot, wall_ms: (facts.clock.wall / 1_000_000) as i64 },
-            started_ts: None,
-            capabilities: Vec::new(),
-            clients: [("dart:io".to_string(), c.dart.clone())].into_iter().collect(),
-            hooks: Vec::new(),
-            buffer: None,
-            config: Some(self.target.capture.clone()),
-        };
-        let raw = serde_json::to_vec(&DeviceMsg::Hello(hello.clone())).expect("hello serializes");
-        let label = c.device.label();
-        let serial = Some(c.device.serial.clone());
-        if let Some(log) = &self.out.log {
-            log.source(source, &DeviceRecord { label: label.clone(), serial: serial.clone() }, &raw, false);
+    /// The process's source on the timeline: once, and again when its capture had ended. False
+    /// when the UI is gone.
+    async fn begin(&mut self) -> bool {
+        if let Some(up) = self.made.begin(&self.out, &self.translator.clock)
+            && self.out.events.send(vec![up]).await.is_err()
+        {
+            return false;
         }
-        let info = SourceInfo::from_hello(source, &hello, label, serial);
-        if self.out.events.send(vec![SessionEvent::SourceUp(Box::new(info))]).await.is_err() {
-            return Err(End::Quit);
+        if let Some(web) = &mut self.web {
+            let (beside, clock) = (Some(self.made.beside()), self.translator.clock.clone());
+            web.begin(Process { beside, clock, ..self.process.clone() }, self.recording).await;
         }
-        self.session = Some(Session {
-            source,
-            pid: c.pid,
-            translator: Translator::new(Timeline::new(&facts.clock), self.target.capture.clone(), c.dart.clone()),
-            normalizer: Normalizer::new(source),
-            cursors: HashMap::new(),
-            ended: HashMap::new(),
-            found_off: Vec::new(),
-        });
-        Ok(())
+        true
     }
 
-    fn live(&self, c: &Connection<'_>) {
-        if self.session.is_some() {
-            let what = format!("{} · {} · Dart VM service", c.device.label(), self.target.package);
-            set_status(&self.status, ConnectionStatus::Live(what));
+    fn live(&self) {
+        if self.made.is_up() {
+            let what = format!("{} · {} · Dart VM service", self.process.device.label(), self.process.package);
+            self.says(ConnectionStatus::Live(what));
         }
     }
 
     /// Sends what was read on; false when the UI is gone.
     async fn flush(&mut self, c: &mut Connection<'_>) -> bool {
-        let frames = std::mem::take(&mut c.frames);
-        match &mut self.session {
-            Some(s) => self.out.frames(s, frames).await,
-            None => true,
+        if c.frames.is_empty() {
+            return true;
         }
+        let mut events = Vec::new();
+        self.made.events(&self.out, std::mem::take(&mut c.frames), &mut events);
+        self.out.events.send(events).await.is_ok()
     }
 }

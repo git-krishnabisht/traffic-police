@@ -67,7 +67,7 @@ In `[ui]`:
 | `columns` | none | Columns shown besides the default ones: `method`, `host`, `path`, `thread`, `start`, `req-size`, `protocol`, `client` |
 | `sort` | `"timeline"` | The order at start: [a column's name](#the-lists-order), with `desc` for the reverse |
 | `collapse` | `false` | Starts with repeated calls collapsed |
-| `follow` | `true` | Follows new requests while the cursor is on the newest |
+| `follow` | `true` | Follows new requests, log lines and WebSocket messages while the cursor is on the newest |
 
 ### An open request
 
@@ -78,7 +78,7 @@ In `[ui]`:
 | `side_by_side` | `140` | From this width on, the detail pane sits beside the list, 100 to 500 |
 | `divider` | `55` | The list's share of the width, in percent, 25 to 80 |
 | `tab` | `"overview"` | The tab a request opens on: `overview`, `response`, `request`, `call-stack` or `logs` |
-| `body_box` | `true` | The body box above the tabs, with the response and request bodies; `false` hides it (`B` shows or hides it) |
+| `body_box` | `true` | The body box above the tabs, with the response and request bodies, or a WebSocket's messages; `false` hides it (`B` shows or hides it) |
 | `body` | `"response"` | The body box's tab at start: `response` or `request` (`b` switches) |
 | `body_height` | `40` | The body box's share of the detail pane, in percent, 15 to 85 |
 
@@ -122,14 +122,19 @@ the blocks every font has.
 
 ### Keys
 
-`[keymap]` takes an action's name (see `:` or `?`), then a key or a list of keys:
+`[keymap]` takes an action's name (see `:` or `?`), then a key or a list of keys. A key can also be
+two, pressed one after the other, with a space between them:
 
 ```toml
 [keymap]
 pause = "p"
 copy = ["y", "ctrl+y"]
-quit = ":q"            # the default; or keys ("q", "ctrl+c"), or both: ["q", ":q"]
+switch-app = ["A", "ctrl+t a"]   # Ctrl+T, then a
+quit = ":q"                      # the default; or keys ("q", "ctrl+c"), or both: ["q", ":q"]
 ```
+
+After the first of two keys, the footer shows which ones can follow. A key that begins such a pair
+does nothing by itself.
 
 The [key guide](keys.md) has what each key does.
 
@@ -143,6 +148,8 @@ In `[capture]`:
 | `stack_depth` | `64` | Frames kept of each call stack |
 | `request_bodies` | `true` | Captures request bodies |
 | `response_bodies` | `true` | Captures response bodies |
+| `dart` | `true` | Lists what a Flutter app's Dart code requests, in [attach](attach-mode.md#flutter-apps-and-web-pages) and library mode too |
+| `webview` | `true` | Lists what the app's [web pages](attach-mode.md#flutter-apps-and-web-pages) request |
 
 ### The log
 
@@ -153,7 +160,7 @@ In `[logdawg]`, for [the device's log](logdawg.md):
 | `enabled` | `true` | `false`: the log is not read |
 | `buffers` | `["main", "system", "crash"]` | logcat's buffers: `main`, `system`, `crash`, `radio`, `kernel` |
 | `history` | `"all"` | Lines from before the session started: `"all"` the device has (as Android Studio), or 0 to 100000 |
-| `keep` | `"64mb"` | Memory the lines may use, `1mb` or more; the oldest go first |
+| `keep` | `"64mb"` | Memory the lines of each attached app may use, `1mb` or more; the oldest go first |
 | `filter` | `"package:mine"` | [The filter](logdawg.md#the-filter) at start; `""` shows every line |
 | `requests` | `true` | The requests among the lines (`R` shows or hides them) |
 
@@ -172,7 +179,7 @@ In `[storage]`:
 
 | Setting | Default | What it does |
 |---|---|---|
-| `memory` | `"256mb"` | Body bytes kept in memory before the rest goes to disk |
+| `memory` | `"256mb"` | Body bytes kept in memory, of all attached apps together, before the rest goes to disk |
 | `spill_dir` | the system's temporary directory | Where that goes (a private directory, removed on exit) |
 
 ### The gap between boxes

@@ -10,6 +10,7 @@ mod embedded {
     include!(concat!(env!("OUT_DIR"), "/embedded_agent.rs"));
 }
 
+use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
@@ -26,7 +27,9 @@ use traffic_police_core::fmt::{NS_PER_MS, NS_PER_SEC};
 use traffic_police_core::store::SessionStore;
 use traffic_police_core::store::spill;
 use traffic_police_tui::app::{App, JqResult};
-use traffic_police_tui::terminal::{self, RunOptions};
+use traffic_police_tui::apps::Watched;
+use traffic_police_tui::picker::{Attach, Picked};
+use traffic_police_tui::terminal::{self, RunOptions, Session};
 use traffic_police_tui::theme::{Depth, Palette, Theme};
 
 /// How long a jq filter may run before it is stopped.
@@ -91,7 +94,8 @@ struct TargetArgs {
     /// it starts (Android 8.1 and newer), so its start-up requests are captured.
     #[arg(long)]
     launch: bool,
-    /// Keep watching when the app restarts; each run appears as a new segment.
+    /// Keep watching when the app exits and starts again; each run is a segment of its own. For
+    /// tail, record and export: the UI always does.
     #[arg(long)]
     follow: bool,
 }
@@ -398,22 +402,24 @@ async fn headless_source(
     if let Some(s) = rules.summary() {
         headless::note(s);
     }
-    let agent_kit = if args.mode.or(outer.mode) == Some(Mode::Attach) {
-        Some(load_agent_kit(args.agent_dir.as_deref().or(outer.agent_dir.as_deref()))?)
-    } else {
-        None
-    };
+    let mode = args.mode.or(outer.mode);
+    let agent_dir = args.agent_dir.as_deref().or(outer.agent_dir.as_deref());
+    let agent_kit = if mode == Some(Mode::Attach) { Some(load_agent_kit(agent_dir)?) } else { None };
+    let follow = args.follow || outer.follow;
     let target = DeviceTarget {
         serial: args.serial.clone().or_else(|| outer.serial.clone()),
         package,
         process: args.process.clone().or_else(|| outer.process.clone()),
         pid: args.pid.or(outer.pid),
-        follow: args.follow || outer.follow,
+        follow,
         capture: settings.capture(),
         rules: rules.active(),
         attach: agent_kit,
+        // (without --mode; attach mode has it above)
+        reattach: (follow && mode.is_none()).then(|| load_agent_kit(agent_dir).ok()).flatten(),
         launch: (args.launch || outer.launch).then(Launch::default),
-        flutter: args.mode.or(outer.mode) == Some(Mode::Flutter),
+        flutter: mode == Some(Mode::Flutter),
+        beside: settings.beside(),
     };
     let adb = settings.adb();
     tracing::info!(command, package = %target.package, serial = ?target.serial, follow = target.follow, attach = target.attach.is_some(), "headless session");
@@ -644,23 +650,23 @@ async fn run_device_mode(
 ) -> anyhow::Result<()> {
     let adb = settings.adb();
     adb.ensure_server().await.context("traffic-police talks to devices through the adb server")?;
-    let rules = ProjectRules::find(project);
     let launch = args.launch.then(Launch::default);
-    let target = match args.package.clone().or_else(|| project_package(project)) {
+    let mut target = match args.package.clone().or_else(|| project_package(project)) {
         Some(package) => DeviceTarget {
             serial: args.serial.clone(),
             package,
             process: args.process.clone(),
             pid: args.pid,
-            follow: args.follow,
+            follow: true,
             capture: settings.capture(),
-            rules: rules.active(),
+            beside: settings.beside(),
             attach: match args.mode {
                 Some(Mode::Attach) => Some(load_agent_kit(args.agent_dir.as_deref())?),
                 _ => None,
             },
             launch,
             flutter: args.mode == Some(Mode::Flutter),
+            ..DeviceTarget::default()
         },
         None if args.mode == Some(Mode::Flutter) => bail!(
             "--mode flutter needs the app: --package com.example.app (or package in .traffic-police/project.toml)"
@@ -680,88 +686,139 @@ async fn run_device_mode(
                         .to_string()
                 }),
             };
-            let offer = agent_kit.as_ref().map(|_| ()).map_err(Clone::clone);
-            match traffic_police_tui::picker::pick(adb.clone(), theme.clone(), &settings.keymap(), offer).await? {
+            let attach = attach_with(&agent_kit);
+            match traffic_police_tui::picker::pick(adb.clone(), theme.clone(), &settings.keymap(), attach).await? {
                 Some(p) => DeviceTarget {
                     serial: Some(p.serial),
                     package: p.package,
                     process: Some(p.process),
-                    pid: None,
-                    follow: args.follow,
+                    follow: true,
                     capture: settings.capture(),
-                    rules: rules.active(),
+                    beside: settings.beside(),
                     // a process that runs capture already is watched as it is, unless attach
-                    // mode was asked for (then --follow attaches to its restarts)
+                    // mode was asked for
                     attach: agent_kit.ok().filter(|_| !p.capturing || args.mode == Some(Mode::Attach)),
                     launch,
-                    flutter: false,
+                    ..DeviceTarget::default()
                 },
                 None => return Ok(()),
             }
         }
     };
-    tracing::info!(package = %target.package, serial = ?target.serial, follow = target.follow, attach = target.attach.is_some(), "device session");
-
-    let mut app = App::new(SessionStore::new(), theme);
-    // the VM service cannot change a response: no rules in Flutter mode
-    app.caps = Capabilities { pause: true, rules: !target.flutter, live: true };
-    settings.apply_ui(&mut app);
-    load_project(&mut app, project);
-    rules.apply(&mut app);
-    app.jq_runner = jq_in_child;
-    let ids = app.store.source_ids();
-    let (event_tx, event_rx) = mpsc::channel(256);
-    let (command_tx, command_rx) = mpsc::unbounded_channel();
-    app.commands = Some(command_tx);
-    let (status_tx, status_rx) = watch::channel(ConnectionStatus::Waiting("looking for the device…".into()));
-    let log = session_log();
-    app.session_log = log.clone();
-    let sink = log.map(|l| l as std::sync::Arc<dyn traffic_police_core::session::StreamSink>);
-    // Logdawg: the device's log, read beside the app's capture, for the UI only; `Space` in
-    // view 4 pauses it, and it follows the app picked in the session
-    let mut logdawg_apps = None;
-    let reader = settings.logdawg(target.serial.clone(), Some(target.package.clone())).map(|t| {
-        let (pause, paused) = watch::channel(false);
-        app.log_pause = Some(pause);
-        let (to, apps) = watch::channel(t.clone());
-        logdawg_apps = Some(to);
-        let control = traffic_police_backends::LogdawgControl { paused: Some(paused), target: Some(apps) };
-        tokio::spawn(traffic_police_backends::run_logdawg(adb.clone(), t, control, event_tx.clone()))
-    });
-    // `A` in the session: another app, picked as at the start; one without the library gets the
-    // agent (Flutter mode takes any debuggable app: it reads the Dart VM service)
     let agent = match &target.attach {
         Some(kit) => Ok(kit.clone()),
         None => agent_for_picking(args.mode, args.agent_dir.as_deref()),
     };
-    let offer = if target.flutter { Ok(()) } else { agent.as_ref().map(|_| ()).map_err(Clone::clone) };
-    let attach_always = args.mode == Some(Mode::Attach);
-    let (switch_tx, switches) = mpsc::unbounded_channel();
-    let base = target.clone();
-    let to = Box::new(move |p: traffic_police_tui::picker::Picked| {
-        let _ = switch_tx.send(target_for(&base, &p, agent.as_ref().ok(), attach_always));
-    });
-    let switch = terminal::Switching { adb: adb.clone(), attach: offer, to };
-    let session = tokio::spawn(traffic_police_backends::run_session(
+    target.reattach = agent.as_ref().ok().cloned();
+    let watcher = Watcher {
+        adb: adb.clone(),
+        settings,
+        project,
+        theme,
+        base: target.clone(),
+        agent,
+        attach_always: args.mode == Some(Mode::Attach),
+        captures: RefCell::default(),
+    };
+    let others = terminal::Others {
         adb,
-        target,
-        ids,
-        event_tx,
-        command_rx,
-        switches,
-        status_tx,
-        sink,
-        logdawg_apps,
-    ));
-    let options = RunOptions { detect_images, status: Some(status_rx), switch: Some(switch) };
-    let ui = catch_unwind(terminal::run(app, event_rx, options)).await;
-    if let Some(r) = reader {
-        r.abort();
-    }
-    // the UI dropped its command sender (a panic too): the capture says goodbye and removes its
-    // forward
-    let _ = tokio::time::timeout(Duration::from_secs(3), session).await;
+        attach: if target.flutter { Attach::Flutter } else { attach_with(&watcher.agent) },
+        start: Box::new(|p| watcher.watch(watcher.target_for(&p))),
+    };
+    let first = watcher.watch(target);
+    let ui = catch_unwind(terminal::run(first, RunOptions { detect_images, others: Some(others) })).await;
+    // the UI dropped its sessions (a panic too): their captures say goodbye and remove their
+    // forwards
+    let captures = watcher.captures.take();
+    let goodbyes = async {
+        for c in captures {
+            let _ = c.await;
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(3), goodbyes).await;
     ui.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// Makes the sessions of a run on devices (ARCHITECTURE.md §5.5): the first app's, and one for each
+/// app picked in it (`A`, `Ctrl+t l`), all with the same settings.
+struct Watcher<'a> {
+    adb: traffic_police_adb::Adb,
+    settings: &'a config::Loaded,
+    project: Option<&'a Path>,
+    theme: Theme,
+    /// What the first app is watched with.
+    base: DeviceTarget,
+    /// The agent for apps without the library, or why there is none.
+    agent: Result<Arc<AgentKit>, String>,
+    /// `--mode attach`: the agent for apps that run the library too.
+    attach_always: bool,
+    /// The captures, for their goodbyes at the end.
+    captures: RefCell<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl Watcher<'_> {
+    /// Starts an app's capture and the reader of its device's log: its session, for the UI. Both
+    /// end when the UI drops it.
+    fn watch(&self, mut target: DeviceTarget) -> Session {
+        tracing::info!(package = %target.package, serial = ?target.serial, attach = target.attach.is_some(), "device session");
+        let mut app = App::new(SessionStore::new(), self.theme.clone());
+        // the VM service cannot change a response: no rules in Flutter mode
+        app.caps = Capabilities { pause: true, rules: !target.flutter, live: true };
+        app.target = Some(Watched {
+            serial: target.serial.clone(),
+            process: target.process.clone().unwrap_or_else(|| target.package.clone()),
+        });
+        self.settings.apply_ui(&mut app);
+        load_project(&mut app, self.project);
+        // as they are now: the file may have changed since the first app's session began
+        let rules = ProjectRules::find(self.project);
+        target.rules = rules.active();
+        rules.apply(&mut app);
+        app.jq_runner = jq_in_child;
+        let ids = app.store.source_ids();
+        let (event_tx, events) = mpsc::channel(256);
+        let (command_tx, commands) = mpsc::unbounded_channel();
+        app.commands = Some(command_tx);
+        let (status_tx, status) = watch::channel(ConnectionStatus::Waiting("looking for the device…".into()));
+        let log = session_log();
+        app.session_log = log.clone();
+        let sink = log.map(|l| l as Arc<dyn traffic_police_core::session::StreamSink>);
+        // Logdawg: the device's log, read beside the app's capture, for the UI only; `Space` in
+        // view 4 pauses it
+        let time = traffic_police_backends::SessionTime::default();
+        if let Some(t) = self.settings.logdawg(target.serial.clone(), Some(target.package.clone())) {
+            let (pause, paused) = watch::channel(false);
+            app.log_pause = Some(pause);
+            let control = traffic_police_backends::LogdawgControl { paused: Some(paused), time: time.clone() };
+            tokio::spawn(traffic_police_backends::run_logdawg(self.adb.clone(), t, control, event_tx.clone()));
+        }
+        // its app picked once more: the capture starts over
+        let (again_tx, again) = mpsc::unbounded_channel();
+        let capture = traffic_police_backends::run_session(
+            self.adb.clone(),
+            target,
+            ids,
+            event_tx,
+            commands,
+            again,
+            status_tx,
+            sink,
+            time,
+        );
+        let mut captures = self.captures.borrow_mut();
+        // (those of detached apps ended long ago)
+        captures.retain(|c| !c.is_finished());
+        captures.push(tokio::spawn(capture));
+        let (base, agent, attach_always) = (self.base.clone(), self.agent.clone().ok(), self.attach_always);
+        let again = move |p: Picked| {
+            let _ = again_tx.send(target_for(&base, &p, agent.as_ref(), attach_always));
+        };
+        Session { app, events, status: Some(status), again: Some(Box::new(again)) }
+    }
+
+    fn target_for(&self, p: &Picked) -> DeviceTarget {
+        target_for(&self.base, p, self.agent.as_ref().ok(), self.attach_always)
+    }
 }
 
 /// The agent for apps without the library (attach mode), or why there is none, for the picker in
@@ -780,14 +837,18 @@ fn agent_for_picking(mode: Option<Mode>, dir: Option<&Path>) -> Result<Arc<Agent
     })
 }
 
-/// The session's target for an app picked in it (`A`): the same settings, that app, and the
+/// What becomes of an app that is picked and does not run the library, given the agent or why there
+/// is none.
+fn attach_with(agent: &Result<Arc<AgentKit>, String>) -> Attach {
+    match agent {
+        Ok(_) => Attach::Agent,
+        Err(why) => Attach::Not(why.clone()),
+    }
+}
+
+/// What to watch for an app picked in a session (`A`): the same settings, that app, and the
 /// agent when the app does not run the library (or attach mode was asked for).
-fn target_for(
-    base: &DeviceTarget,
-    p: &traffic_police_tui::picker::Picked,
-    agent: Option<&Arc<AgentKit>>,
-    attach_always: bool,
-) -> DeviceTarget {
+fn target_for(base: &DeviceTarget, p: &Picked, agent: Option<&Arc<AgentKit>>, attach_always: bool) -> DeviceTarget {
     DeviceTarget {
         serial: Some(p.serial.clone()),
         package: p.package.clone(),
@@ -834,7 +895,8 @@ async fn run_demo(
     app.session_log = log.clone();
     let sink = log.map(|l| l as std::sync::Arc<dyn traffic_police_core::session::StreamSink>);
     let backend = tokio::spawn(traffic_police_backends::run_demo(cfg, args.speed, ids, event_tx, command_rx, sink));
-    let result = terminal::run(app, event_rx, RunOptions { detect_images, status: None, switch: None }).await;
+    let session = Session { app, events: event_rx, status: None, again: None };
+    let result = terminal::run(session, RunOptions { detect_images, others: None }).await;
     backend.abort();
     result
 }
@@ -874,7 +936,8 @@ async fn run_open(
     // time stands still at the end of the recording
     app.now_override = Some(app.store.latest());
     let (_event_tx, event_rx) = mpsc::channel(1);
-    terminal::run(app, event_rx, RunOptions { detect_images, status: None, switch: None }).await
+    let session = Session { app, events: event_rx, status: None, again: None };
+    terminal::run(session, RunOptions { detect_images, others: None }).await
 }
 
 /// A recording of the captured stream in a private temporary directory, so the session can be

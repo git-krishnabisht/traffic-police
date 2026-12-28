@@ -17,20 +17,18 @@ use traffic_police_core::phases::Segments;
 use crate::actions::{Action, Keymap};
 use crate::app::{App, Focus, Tab, Target};
 use crate::cells::{cols, draw_line, line_cols};
+use crate::messages::{Message, Rows};
 use crate::theme::Theme;
-use crate::wrap::{self, Part, Text};
+use crate::wrap::{self, Text};
 use traffic_police_proto::msg::StackFrame;
 
-/// A WebSocket's messages after its handshake's headers: one row each (see [`ws_line`]), made
-/// only when it is drawn (a busy socket has hundreds of thousands; up to 0.5.1 every one was made
-/// for every frame).
+/// A WebSocket's messages after its handshake's headers ([`Message`]).
 fn ws_rows(theme: &Theme, keymap: &Keymap, t: &Transaction, doc: &mut Doc) {
     let ws = &t.ws;
     let opens = keymap.note(Action::Activate, "opens one");
     doc.head.push(title(theme, format!("Messages ({} · {} sent, {} received{opens})", ws.len(), ws.sent, ws.received)));
     if ws.is_empty() {
-        let what = if t.state.is_open() { "none yet" } else { "none" };
-        doc.head.push(DocRow::Line(Line::styled(what.to_string(), theme.dim())));
+        doc.head.push(DocRow::Line(Line::styled(no_messages(t), theme.dim())));
     }
     doc.messages = true;
     doc.body_len = ws.len();
@@ -38,43 +36,21 @@ fn ws_rows(theme: &Theme, keymap: &Keymap, t: &Transaction, doc: &mut Doc) {
     doc.rev = (0, 0);
 }
 
-/// `↑ +1.204 s  text    27 B  {"type":"subscribe"}`
-pub fn ws_line(
-    theme: &Theme,
-    store: &traffic_police_core::SessionStore,
-    t: &Transaction,
-    m: &traffic_police_core::model::WsMessage,
-) -> Line<'static> {
-    let arrow = if m.out {
-        Span::styled("↑ ", Style::default().fg(theme.send()))
+/// What stands in the place of a WebSocket's messages while there are none.
+pub(crate) fn no_messages(t: &Transaction) -> &'static str {
+    if handshake_only(t) {
+        "messages not captured: Dart tells only of a socket's handshake"
+    } else if t.state.is_open() {
+        "no messages yet"
     } else {
-        Span::styled("↓ ", Style::default().fg(theme.recv()))
-    };
-    let since = m.at.saturating_sub(t.start);
-    let preview = match m.op.as_str() {
-        "close" => {
-            format!("{} {}", m.code.map(|c| c.to_string()).unwrap_or_default(), m.reason.clone().unwrap_or_default())
-        }
-        // the payload's start only: what the row shows
-        "text" => {
-            let start = store.ws_payload_start(t, m, 1024);
-            let s = String::from_utf8_lossy(&start);
-            s.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).take(240).collect()
-        }
-        _ => store.ws_payload_start(t, m, 24).iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "),
-    };
-    let size = if m.op == "close" { String::new() } else { fmt::bytes(m.size) };
-    let mut spans = vec![
-        arrow,
-        Span::styled(format!("+{:<9}", fmt::duration(since)), theme.dim()),
-        Span::styled(format!("{:<7}", m.op), theme.title()),
-        Span::styled(format!("{size:>8}  "), theme.dim()),
-        Span::styled(preview, theme.text()),
-    ];
-    if m.truncated {
-        spans.push(Span::styled(" (truncated)".to_string(), theme.warn()));
+        "no messages"
     }
-    Line::from(spans)
+}
+
+/// A WebSocket of the app's Dart code: dart:io lists its handshake, which is over once the socket
+/// is open, and nothing of what then goes over it.
+fn handshake_only(t: &Transaction) -> bool {
+    t.ws.is_empty() && t.client.as_ref().is_some_and(|c| c.kind == "dart:io")
 }
 
 #[derive(Debug, Clone)]
@@ -199,7 +175,20 @@ fn http_version(t: &Transaction) -> String {
     }
 }
 
-fn body_state_note(meta: &BodyMeta, dir: BodyDir, t: &Transaction) -> Option<String> {
+/// A failure's class, and its message when it has one.
+pub(crate) fn with_message(class: &str, message: Option<&str>) -> String {
+    message.map_or_else(|| class.to_string(), |m| format!("{class}: {m}"))
+}
+
+/// Why a web page's body is not there: Chrome keeps the bodies of a page up to a limit, and those
+/// of a page that was left no longer.
+fn gone(meta: &BodyMeta) -> String {
+    let size = if meta.total > 0 { format!(", {}", fmt::bytes(meta.total)) } else { String::new() };
+    format!("the page no longer had this body when it was read (too large, or the page was left){size}")
+}
+
+/// What there is to know about a body that is not here whole, or not at all.
+pub(crate) fn body_state_note(meta: &BodyMeta, dir: BodyDir, t: &Transaction) -> Option<String> {
     let what = if dir == BodyDir::Request { "request body" } else { "response body" };
     let s = match meta.state {
         BodyState::Truncated => {
@@ -210,6 +199,7 @@ fn body_state_note(meta: &BodyMeta, dir: BodyDir, t: &Transaction) -> Option<Str
         BodyState::NotCaptured => {
             format!("{what} not captured (capture disabled), {} passed through", fmt::bytes(meta.total))
         }
+        BodyState::Gone => gone(meta),
         BodyState::Streaming => format!("streaming… {} so far", fmt::bytes(meta.total)),
         BodyState::Error => format!("{what} ended with an error after {}", fmt::bytes(meta.total)),
         BodyState::Pending if t.state.is_open() => "waiting for the body…".into(),
@@ -358,10 +348,10 @@ pub fn build_doc(app: &mut App) -> Doc {
             if !has_resp {
                 let failure = app.view_store().txn(txn).failure.clone();
                 match failure {
-                    Some(f) => doc.head.push(DocRow::Line(Line::styled(
-                        format!("No response: {}: {}", f.class, f.message.unwrap_or_default()),
-                        theme.error(),
-                    ))),
+                    Some(f) => {
+                        let text = format!("No response: {}", with_message(&f.class, f.message.as_deref()));
+                        doc.head.push(DocRow::Line(Line::styled(text, theme.error())));
+                    }
                     None => doc.head.push(DocRow::Line(Line::styled("Waiting for the response…", theme.dim()))),
                 }
                 return doc;
@@ -376,7 +366,7 @@ pub fn build_doc(app: &mut App) -> Doc {
             headers_rows(&theme, &mut doc.head, &headers);
             doc.head.push(blank());
             let t = app.view_store().txn(txn);
-            if t.is_websocket() {
+            if t.upgraded() {
                 ws_rows(&theme, &app.keymap, t, &mut doc);
                 return doc;
             }
@@ -440,6 +430,8 @@ pub fn build_doc(app: &mut App) -> Doc {
                             "captured in the network interceptor (no event listener installed; for enqueue() this is an OkHttp thread)"
                         }
                         Some("huc") => "captured on the thread that opened the HttpURLConnection",
+                        Some("isolate") => "made by the app's Dart code: dart:io tells its isolate, and no call stack",
+                        Some("page") => "made by a web page in the app's WebView: the script calls that led to it",
                         _ => "origin unknown",
                     };
                     doc.head.push(DocRow::Line(Line::styled(origin.to_string(), theme.faint())));
@@ -598,10 +590,11 @@ fn logs_rows(app: &App, txn: TxnIdx, rows: &mut Vec<DocRow>) {
 }
 
 /// What a doc row is drawn as: text that wraps (with its indent, and whether its ` · ` items
-/// stay together), a body line, or something one row high.
+/// stay together), a body line, a WebSocket's message, or something one row high.
 enum RowKind {
     Text(Text<'static>, usize, bool),
     Body(usize),
+    Message(Message),
     Fixed,
 }
 
@@ -615,15 +608,7 @@ fn row_kind(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx) -> RowKind {
         }
         Some(DocRow::Hanging(l, indent)) => RowKind::Text(Text::from_line(&l), indent, false),
         Some(DocRow::Body(bi)) => RowKind::Body(bi),
-        Some(DocRow::Message(mi)) => {
-            let theme = app.theme.clone();
-            let store = app.view_store();
-            let t = store.txn(txn);
-            match t.ws.messages.get(mi) {
-                Some(m) => RowKind::Text(Text::from_line(&ws_line(&theme, store, t, m)), 2, true),
-                None => RowKind::Fixed,
-            }
-        }
+        Some(DocRow::Message(mi)) => Message::new(app, txn, mi).map_or(RowKind::Fixed, RowKind::Message),
         Some(DocRow::Frame { index }) => {
             let theme = app.theme.clone();
             let t = app.view_store().txn(txn);
@@ -649,13 +634,16 @@ fn row_kind(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx) -> RowKind {
     }
 }
 
-/// The rows doc row `i` takes in a pane `width` wide: one when nothing wraps (`[ui] wrap`).
+/// The rows doc row `i` takes in a pane `width` wide: one when nothing wraps (`[ui] wrap`), but for
+/// a message in pretty format.
 pub fn row_height(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx, width: usize) -> usize {
-    if !app.prefs.wrap {
+    let (wrapping, parsed) = (app.prefs.wrap, app.detail.parsed);
+    if !wrapping && !(doc.messages && app.detail.pretty) {
         return 1;
     }
-    let parsed = app.detail.parsed;
     match row_kind(app, doc, i, txn) {
+        RowKind::Message(m) => m.height(width, wrapping),
+        _ if !wrapping => 1,
         RowKind::Text(text, indent, items) => wrap::layout(&text.text, width, indent, items).len(),
         RowKind::Body(bi) => match doc.body_dir.and_then(|dir| app.body_view(txn, dir)) {
             Some(v) => v.breaks(bi, parsed, width).len(),
@@ -665,37 +653,31 @@ pub fn row_height(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx, width: usize)
     }
 }
 
-/// The row of doc row `i` (wrapped at `width`) that column `col` of it is on.
-pub fn row_part_at(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx, width: usize, col: usize) -> usize {
-    if !app.prefs.wrap {
-        return 0;
-    }
-    let parsed = app.detail.parsed;
+/// Where column `col` of doc row `i` is: on which of its rows (wrapped at `width`), and in which
+/// column of its line (a message in pretty format has several).
+pub fn row_part_at(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx, width: usize, col: usize) -> (usize, usize) {
+    let (wrapping, parsed) = (app.prefs.wrap, app.detail.parsed);
     let parts = match row_kind(app, doc, i, txn) {
+        RowKind::Message(m) => return m.place(width, wrapping, col),
+        _ if !wrapping => return (0, col),
         RowKind::Text(text, indent, items) => wrap::layout(&text.text, width, indent, items),
         RowKind::Body(bi) => match doc.body_dir.and_then(|dir| app.body_view(txn, dir)) {
             Some(v) => v.breaks(bi, parsed, width).to_vec(),
-            None => return 0,
+            None => return (0, col),
         },
-        RowKind::Fixed => return 0,
+        RowKind::Fixed => return (0, col),
     };
-    parts.iter().rposition(|p| p.col <= col).unwrap_or(0)
+    (parts.iter().rposition(|p| p.col <= col).unwrap_or(0), col)
 }
 
 /// Rows `from..from + n` of doc row `i`, drawn, with where each one is in the row: wrapped at
-/// `width`, or (not wrapping) the columns from the horizontal scroll `hs` on.
-fn row_parts(
-    app: &mut App,
-    doc: &Doc,
-    i: usize,
-    txn: TxnIdx,
-    width: usize,
-    from: usize,
-    n: usize,
-) -> Vec<(Line<'static>, Part)> {
+/// `width`, or (not wrapping) the columns from the horizontal scroll `hs` on. All of them are what
+/// the cursor marks, but for a message in pretty format.
+fn row_parts(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx, width: usize, from: usize, n: usize) -> Rows {
     let (wrapping, parsed, hs) = (app.prefs.wrap, app.detail.parsed, usize::from(app.detail.hscroll));
     let theme = app.theme.clone();
-    match row_kind(app, doc, i, txn) {
+    let rows = match row_kind(app, doc, i, txn) {
+        RowKind::Message(m) => return m.rows(&theme, width, wrapping, hs, from, n),
         RowKind::Text(text, indent, items) => {
             if wrapping {
                 let parts = wrap::layout(&text.text, width, indent, items);
@@ -711,7 +693,8 @@ fn row_parts(
             None => Vec::new(),
         },
         RowKind::Fixed => Vec::new(),
-    }
+    };
+    Rows { own: rows.len(), rows }
 }
 
 /// A stack frame: `at class.method(file:line)`, app frames in the accent.
@@ -725,7 +708,7 @@ fn frame_line(theme: &Theme, f: &StackFrame) -> Line<'static> {
     let style = if app_frame { theme.accent().add_modifier(Modifier::BOLD) } else { theme.dim() };
     Line::from(vec![
         Span::styled(if app_frame { "  at " } else { "    at " }, theme.faint()),
-        Span::styled(format!("{}.{}", f.c, f.m), style),
+        Span::styled(f.name(), style),
         Span::styled(loc, if app_frame { theme.text() } else { theme.faint() }),
     ])
 }
@@ -881,26 +864,23 @@ fn overview_rows(app: &mut App, txn: TxnIdx, rows: &mut Vec<DocRow>, tokens: &mu
         "—".into()
     };
     // a socket's size is what went each way, on the next row
-    if !t.is_websocket() {
+    if !t.upgraded() {
         rows.push(label_row(&theme, "Response size", plain(&theme, size)));
-    }
-    if t.is_websocket() {
+    } else {
         let ws = &t.ws;
         let state = if t.state.is_open() { "open" } else { "closed" };
-        rows.push(label_row(
-            &theme,
-            "WebSocket",
-            plain(
-                &theme,
-                format!(
-                    "{state} · {} sent ({}) · {} received ({}) · the messages are on the Response tab",
-                    ws.sent,
-                    fmt::bytes(ws.sent_bytes),
-                    ws.received,
-                    fmt::bytes(ws.received_bytes)
-                ),
-            ),
-        ));
+        let what = if handshake_only(&t) {
+            no_messages(&t).to_string()
+        } else {
+            format!(
+                "{state} · {} sent ({}) · {} received ({}) · the messages are on the Response tab",
+                ws.sent,
+                fmt::bytes(ws.sent_bytes),
+                ws.received,
+                fmt::bytes(ws.received_bytes)
+            )
+        };
+        rows.push(label_row(&theme, "WebSocket", plain(&theme, what)));
     }
     if t.req_body.total > 0 {
         rows.push(label_row(&theme, "Request size", plain(&theme, fmt::bytes(t.req_body.total))));
@@ -924,7 +904,9 @@ fn overview_rows(app: &mut App, txn: TxnIdx, rows: &mut Vec<DocRow>, tokens: &mu
             Some("call") => "call site",
             Some("interceptor") => "interceptor thread",
             Some("huc") => "HttpURLConnection",
-            _ => "",
+            Some("isolate") => "Dart code",
+            Some("page") => "web page",
+            _ => "origin unknown",
         };
         rows.push(label_row(
             &theme,
@@ -1056,7 +1038,7 @@ fn overview_rows(app: &mut App, txn: TxnIdx, rows: &mut Vec<DocRow>, tokens: &mu
         rows.push(label_row(
             &theme,
             kind,
-            vec![Span::styled(format!("{}: {}{phase}", f.class, f.message.clone().unwrap_or_default()), theme.error())],
+            vec![Span::styled(with_message(&f.class, f.message.as_deref()) + &phase, theme.error())],
         ));
     }
     if t.lossy {
@@ -1085,25 +1067,27 @@ pub fn row_text(app: &mut App, doc: &Doc, i: usize, txn: TxnIdx) -> Option<Strin
             let parsed = app.detail.parsed;
             app.body_view(txn, dir).map(|v| v.plain(bi, parsed))
         }
-        DocRow::Frame { .. } | DocRow::FrameRun { .. } | DocRow::Message(_) => match row_kind(app, doc, i, txn) {
+        DocRow::Frame { .. } | DocRow::FrameRun { .. } => match row_kind(app, doc, i, txn) {
             RowKind::Text(text, ..) => Some(text.text.into_owned()),
             _ => None,
         },
+        DocRow::Message(mi) => Message::new(app, txn, mi).map(|m| m.text()),
         DocRow::TimingBar | DocRow::Image(_) => None,
     }
 }
 
 /// What the tab's box shows on its border.
 pub struct Drawn {
-    /// The cursor line's JSON path (drawn over the last row, it would hide what is there).
-    pub path: Option<String>,
+    /// What the cursor is on: its line's JSON path, or which of a WebSocket's messages (drawn over
+    /// the last row, it would hide what is there).
+    pub place: Option<Span<'static>>,
     /// The part of the tab that shows, for the scroll bar.
     pub shown: Range<f64>,
 }
 
 /// Draws the current tab into `area`.
 pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Drawn {
-    let nothing = Drawn { path: None, shown: 0.0..1.0 };
+    let nothing = Drawn { place: None, shown: 0.0..1.0 };
     let Some(txn) = app.selected else { return nothing };
     let theme = app.theme.clone();
     let focused = app.focus == Focus::Detail;
@@ -1118,12 +1102,14 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Drawn {
     // borrowed until the end: a search can have hundreds of thousands
     let hits = std::mem::take(&mut app.search.matches);
     let current_hit = app.search.current;
-    app.detail.cursor = app.detail.cursor.min(len - 1);
+    // on a WebSocket's newest message, until it is moved off that
+    let (follows, was) = (app.detail_follows(&doc), app.detail.cursor);
+    app.detail.cursor = if follows { len - 1 } else { was.min(len - 1) };
     // the view within the rows as they are now, with the cursor's row on it
     let cursor = app.detail.cursor;
     let top = app.detail_top();
     let (top, shown) = app.with_detail_lines(&doc, txn, |l| {
-        let top = l.clamp(top);
+        let top = if follows { l.newest(top, was) } else { l.clamp(top) };
         let top = if cursor >= top.line && l.row_of(top, cursor) < l.view { top } else { l.show(top, cursor, 0) };
         (top, l.shown(top))
     });
@@ -1137,16 +1123,16 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Drawn {
     let mut skip = top.part;
     while y < view && i < len {
         let selected = focused && i == cursor;
-        let base = if selected { theme.selected() } else { Style::default() };
         let row = doc.row(i);
-        let parts = match row {
-            Some(DocRow::TimingBar | DocRow::Image(_)) | None => Vec::new(),
+        let Rows { rows: parts, own } = match row {
+            Some(DocRow::TimingBar | DocRow::Image(_)) | None => Rows { rows: Vec::new(), own: 1 },
             Some(_) => row_parts(app, &doc, i, txn, width, skip, view - y),
         };
+        let base = |k: usize| if selected && k < own { theme.selected() } else { Style::default() };
         let rows = parts.len().max(1);
         for k in 0..rows.min(view - y) {
             let ry = area.y + (y + k) as u16;
-            if selected {
+            if selected && k < own {
                 crate::ui::row_ground(buf, area, ry, theme.selected());
             }
             app.hits.add(crate::ui::whole_row(area, ry), Target::DetailLine(i));
@@ -1154,7 +1140,7 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Drawn {
         match row {
             Some(DocRow::TimingBar) => {
                 let seg = app.view_store().txn(txn).segments(now);
-                draw_timing_bar(buf, Rect { y: area.y + y as u16, height: 1, ..area }, seg, &theme, base)
+                draw_timing_bar(buf, Rect { y: area.y + y as u16, height: 1, ..area }, seg, &theme, base(0))
             }
             // fitted into its rows that show: also when the first ones are scrolled out
             Some(DocRow::Image(k)) if k == 0 || y == 0 => {
@@ -1170,7 +1156,7 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Drawn {
         let first = hits.partition_point(|m| m.row < i);
         for (k, (line, part)) in parts.iter().enumerate() {
             let ry = area.y + (y + k) as u16;
-            draw_line(buf, area.x, ry, area.width, line, base);
+            draw_line(buf, area.x, ry, area.width, line, base(k));
             let shown = line_cols(line).saturating_sub(part.lead);
             for (h, m) in hits.iter().enumerate().skip(first).take_while(|(_, m)| m.row == i) {
                 let (from, to) = (m.start.max(part.col), m.end.min(part.col + shown));
@@ -1190,12 +1176,14 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Drawn {
         i += 1;
     }
     app.search.matches = hits;
-    // the JSON path of the cursor line
-    let path = match (focused, doc.row(cursor), dir) {
-        (true, Some(DocRow::Body(bi)), Some(dir)) => app.body_view(txn, dir).and_then(|v| v.path_at(bi, parsed)),
+    let place = match (doc.row(cursor), dir) {
+        (Some(DocRow::Message(i)), _) => Some(Span::styled(format!("{}/{}", i + 1, doc.body_len), theme.dim())),
+        (Some(DocRow::Body(bi)), Some(dir)) if focused => {
+            app.body_view(txn, dir).and_then(|v| v.path_at(bi, parsed)).map(|path| Span::styled(path, theme.accent()))
+        }
         _ => None,
     };
-    Drawn { path, shown }
+    Drawn { place, shown }
 }
 
 /// The Overview's timing bar: the request's phases over the box's width, drawn as its bar in the

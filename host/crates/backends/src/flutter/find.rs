@@ -11,7 +11,7 @@ use traffic_police_adb::{Adb, AdbError, Device, StaticString};
 
 use super::reader;
 use super::vm::{Open, RpcError, Vm, ws_target};
-use crate::device::{DeviceTarget, THAW, frozen, is_frozen};
+use crate::device::{DeviceTarget, THAW, find_pid, frozen, is_frozen};
 
 /// How often a process without a log line is asked for the address.
 const ASK_AGAIN: Duration = Duration::from_secs(5);
@@ -30,11 +30,28 @@ const RESTART: &str = "if it stays so, restart the app, and the Flutter tool tha
 pub struct Trouble {
     pub what: String,
     pub fix: &'static str,
+    pub(super) why: Why,
+}
+
+/// Which kind of trouble it is, for a reader beside another capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Why {
+    /// It may be over at any time.
+    Passing,
+    /// The app runs no Flutter now, and its log says when it does.
+    NotOpen,
+    /// It does, and there is no VM service to read, as far as the app says.
+    NoService,
 }
 
 impl Trouble {
     fn new(what: String, fix: &'static str) -> Trouble {
-        Trouble { what, fix }
+        Trouble { what, fix, why: Why::Passing }
+    }
+
+    /// The app runs no Flutter now, which is no trouble where something else captures it.
+    pub fn is_not_open(&self) -> bool {
+        self.why == Why::NotOpen
     }
 }
 
@@ -66,23 +83,6 @@ pub fn vm_service_uri(log: &str) -> Option<String> {
     found
 }
 
-/// The pid of the target's process, if it runs.
-pub(super) async fn find_pid(
-    adb: &Adb,
-    device: &Device,
-    target: &DeviceTarget,
-    not: Option<u32>,
-) -> Result<Option<u32>, AdbError> {
-    if let Some(pid) = target.pid {
-        let out = adb.shell(device.transport_id, &format!("test -d /proc/{pid} && echo up")).await?;
-        return Ok(out.stdout_text().contains("up").then_some(pid));
-    }
-    let name = target.process.as_deref().unwrap_or(&target.package);
-    let out = adb.shell(device.transport_id, &format!("pidof {}", traffic_police_adb::quote(name))).await?;
-    let pids = out.stdout_text();
-    Ok(pids.split_whitespace().filter_map(|p| p.parse::<u32>().ok()).filter(|p| Some(*p) != not).max())
-}
-
 /// Where an app's VM service may be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Address {
@@ -106,9 +106,9 @@ pub(super) struct Finder {
 }
 
 impl Finder {
-    pub fn new(adb: &Adb, target: &DeviceTarget) -> Finder {
-        let name = target.process.as_ref().unwrap_or(&target.package).clone();
-        Finder { adb: adb.clone(), name, known: None, failed: None, asked: None }
+    /// For the process of this name.
+    pub fn new(adb: &Adb, name: &str) -> Finder {
+        Finder { adb: adb.clone(), name: name.to_string(), known: None, failed: None, asked: None }
     }
 
     /// The connection to the process's VM service, and whether it goes through a Flutter tool's
@@ -137,7 +137,7 @@ impl Finder {
         let log = format!("logcat -d -v brief --pid={pid} | grep -F ' listening on '");
         let log = self.adb.shell(device.transport_id, &log).await.map_err(unreachable)?;
         if is_frozen(&self.adb, device, pid).await {
-            return Err(Trouble::new(frozen(&self.name, pid), THAW));
+            return Err(Trouble::new(frozen(&self.name), THAW));
         }
         let logged = vm_service_uri(&log.stdout_text()).map(|uri| Address { uri, maybe_here: false });
         let known = self.known.as_ref().filter(|(p, _)| *p == pid).map(|(_, a)| a.clone());
@@ -149,7 +149,7 @@ impl Finder {
         if !self.asked.as_ref().is_some_and(|(p, at, _)| *p == pid && at.elapsed() < ASK_AGAIN) {
             let said = self.adb.static_string(device.transport_id, pid, ENGINE, &ADDRESS_FIELDS).await;
             let who = format!("{} (pid {pid})", self.name);
-            let (what, fix) = match said {
+            let (what, fix, why) = match said {
                 Ok(StaticString::Value(uri)) => {
                     tracing::info!(pid, "the app gave its VM service's address (its log has none that works)");
                     let trouble = Trouble::new(format!("{who} gave {uri}, which does not open"), RESTART);
@@ -159,16 +159,18 @@ impl Finder {
                 Ok(StaticString::NoClass) => (
                     "has not loaded Flutter",
                     "open its Flutter part, or use library or attach mode if it is not a Flutter app",
+                    Why::NotOpen,
                 ),
-                Ok(StaticString::Unset) => ("runs Flutter without a Dart VM service so far", BUILD),
+                Ok(StaticString::Unset) => ("runs Flutter without a Dart VM service so far", BUILD, Why::NoService),
                 Ok(StaticString::Busy) => (
                     "has no Dart VM service address left in the log, and a debugger attached to it keeps it from telling",
                     "detach the debugger, or restart the app",
+                    Why::Passing,
                 ),
-                Err(AdbError::Fail(_)) => ("is not debuggable", BUILD),
+                Err(AdbError::Fail(_)) => ("is not debuggable", BUILD, Why::NoService),
                 Err(e) => return Err(unreachable(e)),
             };
-            self.asked = Some((pid, Instant::now(), Trouble::new(format!("{who} {what}"), fix)));
+            self.asked = Some((pid, Instant::now(), Trouble { what: format!("{who} {what}"), fix, why }));
         }
         // nothing better than one that did not open: again
         logged.or(known).ok_or_else(|| self.asked.as_ref().expect("just asked").2.clone())
@@ -219,11 +221,11 @@ pub struct Service {
 /// Finds the app's VM service as a session does, and asks what it is; nothing changes in the
 /// app. `None` when the app does not run.
 pub async fn check(adb: &Adb, device: &Device, target: &DeviceTarget) -> Result<Option<Service>, Trouble> {
-    let pid = find_pid(adb, device, target, None).await;
+    let pid = find_pid(adb, device, target).await;
     let Some(pid) = pid.map_err(|e| Trouble::new(format!("{}: {e}", device.label()), CABLE))? else {
         return Ok(None);
     };
-    let mut finder = Finder::new(adb, target);
+    let mut finder = Finder::new(adb, target.process.as_ref().unwrap_or(&target.package));
     let (mut vm, through_a_tool) = match finder.connect(device, pid).await {
         Ok(found) => found,
         // the log's address may be an older process's: a session asks the app next, too

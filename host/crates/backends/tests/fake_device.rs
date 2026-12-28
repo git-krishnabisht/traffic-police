@@ -1,15 +1,19 @@
 //! The device backend against a fake adb server and fake capture runtimes (ARCHITECTURE.md §8):
-//! connecting and streaming, protocol mismatch, `--follow` across an app restart, resuming the
-//! same process after the adb server restarts, a device that hides its socket list, stale
-//! forwards, attach mode, and commands whose answers adb loses. No device or adb binary is needed.
+//! connecting and streaming, protocol mismatch, attaching again to an app that restarts (`follow`),
+//! resuming the same process after the adb server restarts, a device that hides its socket list,
+//! stale forwards, attach mode, and commands whose answers adb loses. No device or adb binary is
+//! needed.
+
+#[path = "fakes/harness.rs"]
+mod harness;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, watch};
+use harness::{Harness, live};
 use tokio::time::Instant;
-use traffic_police_backends::{AgentKit, DeviceTarget, run_device};
-use traffic_police_core::backend::{BackendCommand, ConnectionStatus};
+use traffic_police_backends::{AgentKit, DeviceTarget};
+use traffic_police_core::backend::ConnectionStatus;
 use traffic_police_core::model::SourceId;
 use traffic_police_core::store::SessionStore;
 use traffic_police_fakeadb::{FakeAdb, FakeRuntime};
@@ -17,67 +21,6 @@ use traffic_police_proto::PROTOCOL_VERSION;
 
 const SERIAL: &str = "fake-1";
 const PACKAGE: &str = "com.example.shop";
-
-struct Harness {
-    store: SessionStore,
-    events: mpsc::Receiver<Vec<traffic_police_core::SessionEvent>>,
-    status: watch::Receiver<ConnectionStatus>,
-    commands: Option<mpsc::UnboundedSender<BackendCommand>>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Harness {
-    fn start(fake: &FakeAdb, target: DeviceTarget) -> Harness {
-        let store = SessionStore::new();
-        let (event_tx, events) = mpsc::channel(256);
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (status_tx, status) = watch::channel(ConnectionStatus::Waiting(String::new()));
-        let task =
-            tokio::spawn(run_device(fake.client(), target, store.source_ids(), event_tx, cmd_rx, status_tx, None));
-        Harness { store, events, status, commands: Some(cmd_tx), task }
-    }
-
-    /// Applies events until `done` holds; fails after 10 s with the status and what arrived.
-    async fn until(&mut self, what: &str, done: impl Fn(&SessionStore, &ConnectionStatus) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if done(&self.store, &self.status.borrow()) {
-                return;
-            }
-            tokio::select! {
-                batch = self.events.recv() => match batch {
-                    Some(batch) => {
-                        for e in batch {
-                            self.store.apply(e);
-                        }
-                    }
-                    None => {
-                        assert!(done(&self.store, &self.status.borrow()), "the backend ended before {what}: {:?}", *self.status.borrow());
-                        return;
-                    }
-                },
-                _ = self.status.changed() => {}
-                _ = tokio::time::sleep_until(deadline) => {
-                    panic!("timed out waiting for {what}; status {:?}; {} requests", *self.status.borrow(), self.store.len());
-                }
-            }
-        }
-    }
-
-    /// Quits as the UI does, and waits for the backend to finish.
-    async fn quit(mut self) -> SessionStore {
-        if let Some(c) = self.commands.take() {
-            let _ = c.send(BackendCommand::Shutdown);
-        }
-        tokio::time::timeout(Duration::from_secs(5), &mut self.task).await.expect("the backend did not stop").unwrap();
-        while let Ok(batch) = self.events.try_recv() {
-            for e in batch {
-                self.store.apply(e);
-            }
-        }
-        self.store
-    }
-}
 
 fn target() -> DeviceTarget {
     DeviceTarget { serial: Some(SERIAL.into()), package: PACKAGE.into(), ..DeviceTarget::default() }
@@ -90,10 +33,6 @@ fn paths(store: &SessionStore, source: Option<SourceId>) -> Vec<String> {
 /// Every request so far has finished (its last event arrived).
 fn finished(store: &SessionStore, n: usize) -> bool {
     store.len() == n && store.txns().iter().all(|t| !t.state.is_open())
-}
-
-fn live(s: &ConnectionStatus) -> bool {
-    matches!(s, ConnectionStatus::Live(_))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -132,24 +71,162 @@ async fn a_runtime_of_another_protocol_fails_with_both_versions() {
     assert!(fake.forwards().is_empty());
 }
 
+/// The app's next process is found by its name. It may have the number of the one before: a device
+/// that is started again counts from the beginning.
 #[tokio::test(flavor = "multi_thread")]
 async fn follows_the_app_across_a_restart() {
+    for pid in [200, 100] {
+        let fake = FakeAdb::start().await;
+        fake.add_device(SERIAL, 36);
+        let first = FakeRuntime::new(PACKAGE, PACKAGE, 100);
+        first.request("GET", "http://api.example.com/one", 200);
+        fake.start_app(SERIAL, &first);
+        let mut h = Harness::start(&fake, DeviceTarget { follow: true, ..target() });
+        h.until("the first run", |s, _| s.len() == 1).await;
+        fake.kill_process(SERIAL, 100);
+        h.until("the first run to end", |s, _| s.sources().any(|x| x.pid == 100 && x.ended.is_some())).await;
+        h.until("the way to go on", |_, st| waits_for_a_start(st)).await;
+        let second = FakeRuntime::new(PACKAGE, PACKAGE, pid);
+        second.request("GET", "http://api.example.com/two", 200);
+        fake.start_app(SERIAL, &second);
+        h.until("the second run", |s, st| live(st) && s.len() == 2).await;
+        let store = h.quit().await;
+        let sources: Vec<(u32, Vec<String>)> = store.sources().map(|s| (s.pid, paths(&store, Some(s.id)))).collect();
+        assert_eq!(sources, [(100, vec!["/one".to_string()]), (pid, vec!["/two".to_string()])]);
+    }
+}
+
+/// The app exited, and the header says how to go on: open it again.
+fn waits_for_a_start(s: &ConnectionStatus) -> bool {
+    matches!(s, ConnectionStatus::Detached(m) if m.contains("open it again"))
+}
+
+/// A process picked in the list, or given with `--pid`: the pid goes with it, and the app's next
+/// process is the one of the same name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_given_by_its_pid_is_followed_by_its_name() {
     let fake = FakeAdb::start().await;
     fake.add_device(SERIAL, 36);
-    let first = FakeRuntime::new(PACKAGE, PACKAGE, 100);
-    first.request("GET", "http://api.example.com/one", 200);
-    fake.start_app(SERIAL, &first);
-    let mut h = Harness::start(&fake, DeviceTarget { follow: true, ..target() });
-    h.until("the first run", |s, _| s.len() == 1).await;
-    fake.kill_process(SERIAL, 100);
-    h.until("the first run to end", |s, _| s.sources().any(|x| x.pid == 100 && x.ended.is_some())).await;
-    let second = FakeRuntime::new(PACKAGE, PACKAGE, 200);
-    second.request("GET", "http://api.example.com/two", 200);
-    fake.start_app(SERIAL, &second);
-    h.until("the second run", |s, st| live(st) && s.len() == 2).await;
+    let sync = format!("{PACKAGE}:sync");
+    fake.start_app(SERIAL, &FakeRuntime::new(PACKAGE, PACKAGE, 90));
+    fake.start_app(SERIAL, &FakeRuntime::new(PACKAGE, &sync, 100));
+    let mut h = Harness::start(&fake, DeviceTarget { pid: Some(100), follow: true, ..target() });
+    h.until("the first run", |s, st| live(st) && s.sources().any(|x| x.pid == 100)).await;
+    for pid in [90, 100] {
+        fake.kill_process(SERIAL, pid);
+    }
+    h.until("its end", |_, st| waits_for_a_start(st)).await;
+    // the main process first, then the one that was watched
+    fake.start_app(SERIAL, &FakeRuntime::new(PACKAGE, PACKAGE, 190));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(waits_for_a_start(&h.status.borrow()), "{:?}", *h.status.borrow());
+    fake.start_app(SERIAL, &FakeRuntime::new(PACKAGE, &sync, 200));
+    h.until("the second run", |_, st| live(st)).await;
     let store = h.quit().await;
-    let sources: Vec<(u32, Vec<String>)> = store.sources().map(|s| (s.pid, paths(&store, Some(s.id)))).collect();
-    assert_eq!(sources, [(100, vec!["/one".to_string()]), (200, vec!["/two".to_string()])]);
+    let sources: Vec<(u32, &str)> = store.sources().map(|s| (s.pid, s.process.as_str())).collect();
+    assert_eq!(sources, [(100, sync.as_str()), (200, sync.as_str())]);
+}
+
+/// The app given by its package alone is its main process. When that exits, another of the app's
+/// processes may run on, with a capture runtime of its own: it does not take the main one's place,
+/// which goes on when the app is opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_process_is_not_another_one_of_the_app() {
+    let fake = FakeAdb::start().await;
+    fake.add_device(SERIAL, 36);
+    let sync = format!("{PACKAGE}:sync");
+    fake.start_app(SERIAL, &FakeRuntime::new(PACKAGE, PACKAGE, 100));
+    fake.start_app(SERIAL, &FakeRuntime::new(PACKAGE, &sync, 110));
+    let mut h = Harness::start(&fake, DeviceTarget { follow: true, ..target() });
+    h.until("the first run", |s, st| live(st) && s.sources().any(|x| x.pid == 100)).await;
+    fake.kill_process(SERIAL, 100);
+    h.until("its end", |_, st| waits_for_a_start(st)).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(waits_for_a_start(&h.status.borrow()), "{:?}", *h.status.borrow());
+    fake.start_app(SERIAL, &FakeRuntime::new(PACKAGE, PACKAGE, 200));
+    h.until("the second run", |_, st| live(st)).await;
+    let store = h.quit().await;
+    let sources: Vec<(u32, &str)> = store.sources().map(|s| (s.pid, s.process.as_str())).collect();
+    assert_eq!(sources, [(100, PACKAGE), (200, PACKAGE)]);
+}
+
+/// An app whose activities have a process of their own (`android:process`), and whose main process
+/// has no capture runtime, or never runs: what was captured is waited for, or the main process.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_without_a_main_process_is_followed_too() {
+    let (ui, sync) = (format!("{PACKAGE}:ui"), format!("{PACKAGE}:sync"));
+    for next in [ui.as_str(), PACKAGE] {
+        let fake = FakeAdb::start().await;
+        fake.add_device(SERIAL, 36);
+        fake.start_app(SERIAL, &FakeRuntime::new(PACKAGE, &sync, 100));
+        fake.start_app(SERIAL, &FakeRuntime::new(PACKAGE, &ui, 110));
+        let mut h = Harness::start(&fake, DeviceTarget { follow: true, ..target() });
+        h.until("the first run", |s, st| live(st) && s.sources().any(|x| x.pid == 110)).await;
+        fake.kill_process(SERIAL, 110);
+        h.until("its end", |_, st| waits_for_a_start(st)).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(waits_for_a_start(&h.status.borrow()), "{:?}", *h.status.borrow());
+        fake.start_app(SERIAL, &FakeRuntime::new(PACKAGE, next, 200));
+        h.until("the second run", |_, st| live(st)).await;
+        let store = h.quit().await;
+        let sources: Vec<(u32, &str)> = store.sources().map(|s| (s.pid, s.process.as_str())).collect();
+        assert_eq!(sources, [(110, ui.as_str()), (200, next)]);
+    }
+}
+
+/// Another build of the app, without the library: opening it again would not help, so the header
+/// says what is missing. No agent goes into an app that had the library.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_comes_back_without_the_library_is_said_to() {
+    let fake = FakeAdb::start().await;
+    fake.add_device(SERIAL, 34);
+    fake.start_app(SERIAL, &FakeRuntime::new(PACKAGE, PACKAGE, 100));
+    let kit = attach_target().attach;
+    let mut h = Harness::start(&fake, DeviceTarget { follow: true, reattach: kit, ..target() });
+    h.until("the first run", |_, st| live(st)).await;
+    fake.kill_process(SERIAL, 100);
+    h.until("its end", |_, st| waits_for_a_start(st)).await;
+    fake.start_process(SERIAL, 200, PACKAGE);
+    h.until(
+        "what is missing",
+        |_, st| matches!(st, ConnectionStatus::Waiting(m) if m.contains("runs again") && m.contains("without the traffic-police library")),
+    )
+    .await;
+    assert!(sent_agents(&fake).is_empty() && fake.startup_agents(SERIAL).is_empty());
+    // the right build again
+    fake.kill_process(SERIAL, 200);
+    h.until("its end", |_, st| waits_for_a_start(st)).await;
+    fake.start_app(SERIAL, &FakeRuntime::new(PACKAGE, PACKAGE, 300));
+    h.until("the third run", |_, st| live(st)).await;
+    h.quit().await;
+}
+
+/// Android freezes an app that stays in the background: it runs no code, so it answers nothing
+/// until it is opened. The status says so, and the capture of the same process goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_app_is_said_to_be_frozen_and_its_capture_goes_on() {
+    let fake = FakeAdb::start().await;
+    fake.add_device(SERIAL, 36);
+    let app = FakeRuntime::new(PACKAGE, PACKAGE, 100);
+    fake.start_app(SERIAL, &app);
+    fake.freeze(SERIAL, 100, true);
+    let mut h = Harness::start(&fake, DeviceTarget { follow: true, ..target() });
+    let says = |st: &ConnectionStatus, text: &str| matches!(st, ConnectionStatus::Waiting(m) if m == text);
+    let before = "com.example.shop is frozen by Android in the background · open it, and capture starts";
+    h.until("frozen before it was captured", |_, st| says(st, before)).await;
+    fake.freeze(SERIAL, 100, false);
+    app.request("GET", "http://api.example.com/one", 200);
+    h.until("the first request", |s, st| live(st) && finished(s, 1)).await;
+    // its connection stays, and says nothing: two pings later the capture looks why
+    fake.freeze(SERIAL, 100, true);
+    let while_captured = "frozen by Android in the background · open it, and capture goes on";
+    h.within(20, "frozen while it is captured", |_, st| says(st, while_captured)).await;
+    fake.freeze(SERIAL, 100, false);
+    app.request("GET", "http://api.example.com/two", 200);
+    h.until("the second request", |s, st| live(st) && finished(s, 2)).await;
+    let store = h.quit().await;
+    assert_eq!((paths(&store, None), store.sources().count()), (vec!["/one".into(), "/two".into()], 1));
+    assert_eq!(app.acks().len(), 1, "one connection all the while");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -295,7 +372,141 @@ async fn attach_mode_sends_the_agent_once() {
     assert!(fake.files(SERIAL).is_empty(), "the staging copies are removed: {:?}", fake.files(SERIAL));
 }
 
-/// A start with the agent already in the app (`--follow` on Android 11 and later).
+/// The app starts as Android starts it: with our startup agent, when that is there.
+fn start_with_what_is_there(fake: &FakeAdb, app: &FakeRuntime) {
+    let loads_it = fake.startup_agents(SERIAL).iter().any(|p| p == PACKAGE);
+    fake.start_plain_app(SERIAL, app);
+    if loads_it {
+        fake.open_socket(SERIAL, app);
+    }
+}
+
+/// Attach mode on Android 11 and later: the agent goes into the app that runs, and its next start
+/// brings the agent itself, so nothing of that start is missed.
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_mode_goes_on_when_the_app_starts_again() {
+    let fake = FakeAdb::start().await;
+    fake.add_device(SERIAL, 34);
+    let app = FakeRuntime::new(PACKAGE, PACKAGE, 100);
+    app.request("GET", "http://api.example.com/one", 200);
+    fake.start_plain_app(SERIAL, &app);
+    let mut h = Harness::start(&fake, DeviceTarget { follow: true, ..attach_target() });
+    h.until("the first run", |s, st| live(st) && finished(s, 1)).await;
+    let installs = fake.commands(SERIAL).iter().filter(|c| c.contains("umask 077; pwd; ")).count();
+    assert_eq!(installs, 1, "one copy serves this process and the next");
+    fake.kill_process(SERIAL, 100);
+    h.until("its end", |_, st| waits_for_a_start(st)).await;
+    let again = FakeRuntime::new(PACKAGE, PACKAGE, 200);
+    again.request("GET", "http://api.example.com/two", 200);
+    start_with_what_is_there(&fake, &again);
+    h.until("the second run", |s, st| live(st) && finished(s, 2)).await;
+    assert_eq!(sent_agents(&fake).len(), 1, "the second start brought its own: {:?}", sent_agents(&fake));
+    let store = h.quit().await;
+    assert_eq!(paths(&store, None), ["/one", "/two"]);
+    assert!(fake.startup_agents(SERIAL).is_empty(), "the startup agent goes with the session");
+}
+
+/// The agent went into the app's main process. When that exits, another process of the app may run
+/// on, with the agent that came with its start or without one: it does not take the main one's
+/// place, and gets no agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_mode_waits_for_the_main_process_again() {
+    for loads_it in [true, false] {
+        let fake = FakeAdb::start().await;
+        fake.add_device(SERIAL, 34);
+        fake.start_plain_app(SERIAL, &FakeRuntime::new(PACKAGE, PACKAGE, 100));
+        let mut h = Harness::start(&fake, DeviceTarget { follow: true, ..attach_target() });
+        h.until("the first run", |_, st| live(st)).await;
+        let sync = FakeRuntime::new(PACKAGE, &format!("{PACKAGE}:sync"), 110);
+        fake.start_plain_app(SERIAL, &sync);
+        if loads_it {
+            fake.open_socket(SERIAL, &sync);
+        }
+        fake.kill_process(SERIAL, 100);
+        h.until("its end", |_, st| waits_for_a_start(st)).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(waits_for_a_start(&h.status.borrow()), "{:?}", *h.status.borrow());
+        start_with_what_is_there(&fake, &FakeRuntime::new(PACKAGE, PACKAGE, 200));
+        h.until("the second run", |_, st| live(st)).await;
+        assert_eq!(sent_agents(&fake).len(), 1, "{:?}", sent_agents(&fake));
+        let pids: Vec<u32> = h.quit().await.sources().map(|s| s.pid).collect();
+        assert_eq!(pids, [100, 200]);
+    }
+}
+
+/// An update of the app (Android Studio's Run) empties its `code_cache`, and the startup agent goes:
+/// the new process gets the agent at once, not after the 5 s one that loads it itself is given.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_updated_app_is_attached_to_at_once() {
+    let fake = FakeAdb::start().await;
+    fake.add_device(SERIAL, 34);
+    fake.start_plain_app(SERIAL, &FakeRuntime::new(PACKAGE, PACKAGE, 100));
+    let mut h = Harness::start(&fake, DeviceTarget { follow: true, ..attach_target() });
+    h.until("the first run", |_, st| live(st)).await;
+    fake.kill_process(SERIAL, 100);
+    fake.update_app(SERIAL, PACKAGE);
+    h.until("its end", |_, st| waits_for_a_start(st)).await;
+    let started = Instant::now();
+    start_with_what_is_there(&fake, &FakeRuntime::new(PACKAGE, PACKAGE, 200));
+    h.until("the second run", |s, st| live(st) && s.sources().any(|x| x.pid == 200)).await;
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert_eq!(sent_agents(&fake).len(), 2, "{:?}", sent_agents(&fake));
+    assert_eq!(fake.startup_agents(SERIAL), [PACKAGE], "and the start after this one brings it again");
+    h.quit().await;
+}
+
+/// The device is started again, and the app gets the number that another process had when the session
+/// began, before the startup agent was there. It loads that agent all the same, and is not sent a
+/// second one while it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_mode_forgets_the_processes_of_the_boot_before() {
+    let fake = FakeAdb::start().await;
+    fake.add_device(SERIAL, 34);
+    fake.start_process(SERIAL, 300, "com.example.other");
+    fake.start_plain_app(SERIAL, &FakeRuntime::new(PACKAGE, PACKAGE, 100));
+    let mut h = Harness::start(&fake, DeviceTarget { follow: true, ..attach_target() });
+    h.until("the first run", |_, st| live(st)).await;
+    fake.reboot(SERIAL, 20);
+    h.until("the device to be gone", |_, st| matches!(st, ConnectionStatus::Waiting(m) if m.contains("disconnected")))
+        .await;
+    fake.set_online(SERIAL, true);
+    h.until("the way to go on", |_, st| waits_for_a_start(st)).await;
+    let again = FakeRuntime::new(PACKAGE, PACKAGE, 300);
+    assert_eq!(fake.startup_agents(SERIAL), [PACKAGE]);
+    fake.start_plain_app(SERIAL, &again);
+    h.until("its agent to load", |_, st| matches!(st, ConnectionStatus::Waiting(m) if m.contains("is starting with")))
+        .await;
+    fake.open_socket(SERIAL, &again);
+    h.until("the second run", |s, st| live(st) && s.sources().any(|x| x.pid == 300)).await;
+    assert_eq!(sent_agents(&fake).len(), 1, "{:?}", sent_agents(&fake));
+    h.quit().await;
+}
+
+/// The app was captured already when the session came, by the agent of an earlier one: its next
+/// process needs the agent again, though the session began without attach mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_with_an_earlier_sessions_agent_gets_one_again() {
+    for api in [26, 34] {
+        let fake = FakeAdb::start().await;
+        fake.add_device(SERIAL, api);
+        fake.start_app(SERIAL, &FakeRuntime::new(PACKAGE, PACKAGE, 100).of_an_agent());
+        let kit = attach_target().attach;
+        let mut h = Harness::start(&fake, DeviceTarget { follow: true, reattach: kit, ..target() });
+        h.until("the first run", |_, st| live(st)).await;
+        assert!(sent_agents(&fake).is_empty());
+        fake.kill_process(SERIAL, 100);
+        h.until("its end", |_, st| waits_for_a_start(st)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        start_with_what_is_there(&fake, &FakeRuntime::new(PACKAGE, PACKAGE, 200));
+        h.until("the second run", |s, st| live(st) && s.sources().any(|x| x.pid == 200)).await;
+        // from Android 11 on the start itself brings it
+        assert_eq!(sent_agents(&fake).len(), usize::from(api < 30), "API {api}: {:?}", sent_agents(&fake));
+        h.quit().await;
+        assert!(fake.startup_agents(SERIAL).is_empty());
+    }
+}
+
+/// A start with the agent already in the app (`follow` on Android 11 and later).
 async fn starts_with_the_agent(fake: &FakeAdb, app: &FakeRuntime) -> Harness {
     fake.add_device(SERIAL, 34);
     let mut h = Harness::start(fake, DeviceTarget { follow: true, ..attach_target() });
@@ -331,7 +542,7 @@ async fn an_agent_that_starts_slowly_with_the_app_is_waited_for() {
     h.quit().await;
 }
 
-/// One that did not load (its files were cleared, say) is attached at run time, once.
+/// One that did not load though it was there is attached at run time, once.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_that_did_not_load_with_the_app_is_sent() {
     let fake = FakeAdb::start().await;
@@ -364,16 +575,24 @@ async fn an_agent_that_fails_late_is_reported() {
 }
 
 /// Attaches while the answer to one command (by its place) is lost, until the app's request is
-/// there. Returns the commands up to then.
-async fn attach_with_a_lost_answer(lost: Option<usize>) -> Vec<String> {
+/// there, and that of its next start. Returns the commands up to then.
+async fn attach_with_a_lost_answer(api: u32, lost: Option<usize>) -> Vec<String> {
     let fake = FakeAdb::start().await;
-    fake.add_device(SERIAL, 26);
+    fake.add_device(SERIAL, api);
     fake.cut_commands(SERIAL, lost.map_or(0..0, |i| i..i + 1));
-    let app = FakeRuntime::new(PACKAGE, PACKAGE, 4312);
-    app.request("GET", "http://api.example.com/found", 200);
-    fake.start_plain_app(SERIAL, &app);
-    let mut h = Harness::start(&fake, attach_target());
-    h.until(&format!("the request, with the answer to {lost:?} lost"), |s, st| live(st) && finished(s, 1)).await;
+    let start = |pid: u32| {
+        let app = FakeRuntime::new(PACKAGE, PACKAGE, pid);
+        app.request("GET", "http://api.example.com/found", 200);
+        start_with_what_is_there(&fake, &app);
+    };
+    start(4312);
+    let mut h = Harness::start(&fake, DeviceTarget { follow: true, ..attach_target() });
+    let with = format!("on API {api}, with the answer to {lost:?} lost");
+    h.until(&format!("the request {with}"), |s, st| live(st) && finished(s, 1)).await;
+    fake.kill_process(SERIAL, 4312);
+    h.until(&format!("the exit {with}"), |_, st| waits_for_a_start(st)).await;
+    start(4313);
+    h.until(&format!("the second start's request {with}"), |s, st| live(st) && finished(s, 2)).await;
     let commands = fake.commands(SERIAL);
     h.quit().await;
     commands
@@ -384,9 +603,14 @@ async fn attach_with_a_lost_answer(lost: Option<usize>) -> Vec<String> {
 /// into the app failed: (no output)").
 #[tokio::test(flavor = "multi_thread")]
 async fn attach_mode_survives_any_command_adb_loses() {
-    let commands = attach_with_a_lost_answer(None).await;
-    assert!(commands.iter().any(|c| c.starts_with("cmd activity attach-agent ")), "{commands:?}");
-    let mut runs: tokio::task::JoinSet<_> = (0..commands.len()).map(|i| attach_with_a_lost_answer(Some(i))).collect();
+    let mut runs = tokio::task::JoinSet::new();
+    for api in [26, 34] {
+        let commands = attach_with_a_lost_answer(api, None).await;
+        assert!(commands.iter().any(|c| c.starts_with("cmd activity attach-agent ")), "{commands:?}");
+        for i in 0..commands.len() {
+            runs.spawn(attach_with_a_lost_answer(api, Some(i)));
+        }
+    }
     while let Some(run) = runs.join_next().await {
         run.unwrap();
     }

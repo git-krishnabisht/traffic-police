@@ -37,6 +37,11 @@ impl Images {
         Images { picker, cache: HashMap::new(), label }
     }
 
+    /// Images drawn the same way, for another session on this terminal.
+    pub fn like(&self) -> Self {
+        Images::new(self.picker.clone())
+    }
+
     /// Half-blocks only (tests, `--dump-frame`, tmux by default).
     pub fn halfblocks() -> Self {
         Images::new(Picker::halfblocks())

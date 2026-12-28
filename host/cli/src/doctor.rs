@@ -8,7 +8,8 @@ use std::sync::Arc;
 use traffic_police_adb::{Adb, AdbError, AppProcess, Device, RuntimeSocket, quote};
 use traffic_police_backends::attach::{self, ABIS};
 use traffic_police_backends::device::THAW;
-use traffic_police_backends::{AgentKit, DeviceTarget, flutter};
+use traffic_police_backends::webview::{self, Pages};
+use traffic_police_backends::{AgentKit, Beside, DeviceTarget, flutter};
 use traffic_police_tui::share::describe;
 use traffic_police_tui::theme::Depth;
 
@@ -472,6 +473,15 @@ pub async fn run(t: &Target, settings: &config::Loaded, adb: &Adb) -> Report {
             );
         }
     }
+    let pids: Vec<u32> = of_package.iter().map(|p| p.pid).collect();
+    let frozen = adb.frozen_pids(id, &pids).await.unwrap_or_default();
+    // what else is read of the process that would be captured
+    if let Some(p) = attach::pick_process(&procs, package, t.process.as_deref(), t.pid, None)
+        && p.debuggable
+        && !frozen.contains(&p.pid)
+    {
+        side_checks(&mut r, adb, device, package, p.pid, t.flutter, settings.beside()).await;
+    }
     if !of_package.is_empty() {
         let list: Vec<String> = of_package
             .iter()
@@ -485,8 +495,7 @@ pub async fn run(t: &Target, settings: &config::Loaded, adb: &Adb) -> Report {
             })
             .collect();
         r.check(Mark::Note, format!("app processes: {}", list.join(", ")), None);
-        let pids: Vec<u32> = of_package.iter().map(|p| p.pid).collect();
-        for pid in adb.frozen_pids(id, &pids).await.unwrap_or_default() {
+        for pid in frozen {
             let what = format!("{} (pid {pid}) is frozen by Android (a cached app)", name_of(pid));
             r.check(Mark::Warn, what, Some(THAW));
         }
@@ -519,6 +528,73 @@ async fn flutter_checks(r: &mut Report, adb: &Adb, device: &Device, package: &st
     }
 }
 
+/// The process's other sides (ARCHITECTURE.md §5.18): what is read of it beside its capture.
+async fn side_checks(
+    r: &mut Report,
+    adb: &Adb,
+    device: &Device,
+    package: &str,
+    pid: u32,
+    flutter_mode: bool,
+    which: Beside,
+) {
+    // (flutter mode's own checks have the first)
+    let is_flutter = async {
+        let found = adb.flutter_packages(device.transport_id, &[package]).await;
+        found.is_ok_and(|found| !found.is_empty())
+    };
+    if !flutter_mode && is_flutter.await {
+        let what = "its Flutter requests (dart:io)";
+        let target = DeviceTarget { package: package.to_string(), pid: Some(pid), ..DeviceTarget::default() };
+        if which.dart {
+            let found = flutter::check(adb, device, &target).await;
+            let trouble = match &found {
+                Ok(None) => None,
+                Ok(Some(s)) if s.trouble.is_none() => {
+                    r.check(Mark::Ok, format!("{what} can be read (Dart {})", s.dart), None);
+                    None
+                }
+                Ok(Some(s)) => s.trouble.as_ref(),
+                Err(why) => Some(why),
+            };
+            match trouble {
+                Some(t) if t.is_not_open() => {
+                    r.check(Mark::Note, format!("{what} are read once its Flutter part is open"), None)
+                }
+                Some(t) => r.check(Mark::Warn, format!("{what} cannot be read: {}", t.what), Some(t.fix)),
+                None => {}
+            }
+        } else {
+            r.check(Mark::Note, format!("{what} are not read: [capture] dart is off"), None);
+        }
+    }
+    if !which.webview {
+        r.check(Mark::Note, "its web pages are not read: [capture] webview is off", None);
+        return;
+    }
+    match webview::check(adb, device, pid).await {
+        Ok(Pages::Open(version)) => r.check(Mark::Ok, format!("its web pages can be read (WebView {version})"), None),
+        Ok(Pages::Closed(version)) => r.check(
+            Mark::Warn,
+            format!("its web pages cannot be read (WebView {version})"),
+            Some("call WebView.setWebContentsDebuggingEnabled(true) in the app's debug build"),
+        ),
+        Ok(Pages::TooOld(version)) => r.check(
+            Mark::Warn,
+            format!("its web pages cannot be read (WebView {version}, which is too old)"),
+            Some("update Android System WebView on the device, or use an emulator with the Play Store"),
+        ),
+        Ok(Pages::None) => {
+            r.check(Mark::Note, "it has no web page open: a WebView's requests are read once it has", None)
+        }
+        Err(why) => r.check(
+            Mark::Warn,
+            format!("its web pages did not answer: {why}"),
+            Some("open the app, and run doctor again"),
+        ),
+    }
+}
+
 /// Attach mode's checks on the device (ARCHITECTURE.md §5.12): the process's ABI, the page size,
 /// `code_cache` through `run-as`, how capture from launch works here, startup agents left
 /// behind, and the hooks of an agent that runs.
@@ -544,6 +620,7 @@ async fn attach_checks(
         package,
         t.process.as_deref(),
         t.pid,
+        None,
     )
     .cloned();
     let isa = target.as_ref().and_then(|p| p.architecture.as_deref());
@@ -586,12 +663,14 @@ async fn attach_checks(
         }
     }
     let launch = match api {
-        30.. => "--launch and --follow load the agent as the app starts (a startup agent)",
+        30.. => {
+            "the app's next starts load the agent themselves (a startup agent), so their first requests are captured"
+        }
         27..30 => {
-            "--launch starts the app with the agent (best effort on Android 8.1 and 9); --follow attaches to restarts once they run"
+            "--launch starts the app with the agent (best effort on Android 8.1 and 9); its later starts are attached to once they run"
         }
         _ => {
-            "Android 8.0 cannot load an agent as the app starts: --launch attaches right after, so the first requests may be missed"
+            "Android 8.0 cannot load an agent as the app starts: each start is attached to right after, so its first requests may be missed"
         }
     };
     r.check(Mark::Note, launch, None);
@@ -618,7 +697,7 @@ async fn attach_checks(
                 (Some(e), Some(now)) if e > now => r.check(
                     Mark::Note,
                     format!(
-                        "a startup agent is in the app for {} more minutes: a traffic-police with --launch or --follow runs (or ended moments ago)",
+                        "a startup agent is in the app for {} more minutes: a traffic-police watches it (or ended moments ago)",
                         (e - now) / 60_000 + 1
                     ),
                     None,

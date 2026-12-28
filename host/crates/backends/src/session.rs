@@ -1,8 +1,7 @@
-//! A device session's captures (ARCHITECTURE.md §5.5): the first app's, then each app picked in
-//! the session (`A`). One capture runs at a time and the UI's commands go to it; the latest pause
-//! and rules carry over to the next app's. The next capture starts once the one before has said
-//! goodbye and removed its forward, and Logdawg's reader is told the new app, whose uid is then
-//! `package:mine`.
+//! A session's capture (ARCHITECTURE.md §5.5). Each attached app has one, for as long as the UI
+//! shows its session: it takes the UI's commands, says so when a capture stops with a bug, and
+//! starts over when the app is picked once more (`A`) after its capture had ended, or did not find
+//! what captures it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,14 +13,17 @@ use traffic_police_core::backend::{BackendCommand, ConnectionStatus};
 use traffic_police_core::session::StreamSink;
 use traffic_police_core::store::SourceIds;
 
-use crate::{DeviceTarget, LogdawgTarget, run_device};
+use crate::device::{Place, end_place, run_from};
+use crate::{DeviceTarget, SessionTime};
 
-/// How long a capture has to say goodbye before the next app's starts anyway.
+/// How long a capture has to say goodbye before the next one starts anyway.
 const GOODBYE: Duration = Duration::from_secs(3);
 
-/// Runs the session's captures until the UI goes (its command sender drops) or says
-/// `Shutdown`. `switches` brings the apps picked in the session; `logdawg`, when the log is read,
-/// is told each one.
+/// Captures an app until its session goes (its command sender drops) or says `Shutdown`. `again`
+/// brings the app as it was picked once more: its capture starts over, into the same session and
+/// with the latest pause and rules, once the one before has said goodbye and removed its forward.
+/// A process that was captured before is gone on with where that ended. `time` is the session's,
+/// which the reader of the device's log has too.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session(
     adb: Adb,
@@ -29,20 +31,22 @@ pub async fn run_session(
     ids: SourceIds,
     events: mpsc::Sender<Vec<SessionEvent>>,
     mut commands: mpsc::UnboundedReceiver<BackendCommand>,
-    mut switches: mpsc::UnboundedReceiver<DeviceTarget>,
+    mut again: mpsc::UnboundedReceiver<DeviceTarget>,
     status: watch::Sender<ConnectionStatus>,
     log: Option<Arc<dyn StreamSink>>,
-    logdawg: Option<watch::Sender<LogdawgTarget>>,
+    time: SessionTime,
 ) {
-    // the latest pause and rules, for the next app's capture
+    // the latest pause and rules, for a capture that starts over
     let mut carried: Vec<BackendCommand> = Vec::new();
-    let mut switching = true;
+    let mut may_start_over = true;
+    let place = Place::new(time);
     loop {
         let (tx, rx) = mpsc::unbounded_channel();
         for c in &carried {
             let _ = tx.send(c.clone());
         }
-        let mut capture = tokio::spawn(run_device(
+        let mut capture = tokio::spawn(run_from(
+            place.clone(),
             adb.clone(),
             target.clone(),
             ids.clone(),
@@ -55,7 +59,7 @@ pub async fn run_session(
         let next = loop {
             tokio::select! {
                 cmd = commands.recv() => match cmd {
-                    // the UI went: the capture says goodbye and removes its forward
+                    // the session went: the capture says goodbye and removes its forward
                     None | Some(BackendCommand::Shutdown) => {
                         let _ = tx.send(BackendCommand::Shutdown);
                         drop(tx);
@@ -72,32 +76,27 @@ pub async fn run_session(
                         let _ = tx.send(c);
                     }
                 },
-                t = switches.recv(), if switching => match t {
+                t = again.recv(), if may_start_over => match t {
                     Some(t) => break t,
-                    None => switching = false,
+                    None => may_start_over = false,
                 },
-                // the capture ended by itself (the app exited, a failure): the UI shows why, and
-                // another app can still be picked. One that panicked (a bug) could not say why.
+                // the capture ended by itself (a failure, another traffic-police took over): the
+                // UI shows why. One that panicked (a bug) could not say why.
                 ended = &mut capture, if running => {
                     running = false;
                     if ended.is_err_and(|e| e.is_panic()) {
+                        end_place(&place, &events, &log, "the capture stopped with an internal error").await;
                         let why = "the capture stopped with an internal error (details in the log) · data kept";
                         status.send_replace(ConnectionStatus::Failed(why.into()));
                     }
                 }
             }
         };
-        tracing::info!(from = %target.package, to = %next.package, serial = ?next.serial, "another app");
+        tracing::info!(package = %next.package, serial = ?next.serial, attach = next.attach.is_some(), "capture starts over");
         let _ = tx.send(BackendCommand::Shutdown);
         drop(tx);
         if running && tokio::time::timeout(GOODBYE, &mut capture).await.is_err() {
             capture.abort();
-        }
-        if let Some(l) = &logdawg {
-            l.send_modify(|l| {
-                l.serial = next.serial.clone();
-                l.package = Some(next.package.clone());
-            });
         }
         target = next;
     }

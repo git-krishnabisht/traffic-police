@@ -1,12 +1,13 @@
 //! Enter on a header or a JSON value (ARCHITECTURE.md §5.10): a menu to copy the value, decode it
 //! (JWT, base64, URL encoding) or filter by it. Decoded values show in a popup.
 
+use bytes::Bytes;
 use crossterm::event::KeyEvent;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use traffic_police_core::decode::doc::{StyledLine, Tok};
-use traffic_police_core::decode::hex;
+use traffic_police_core::decode::doc::{Budget, StyledLine, Tok, cut_line, text_lines};
+use traffic_police_core::decode::{hex, message};
 use traffic_police_core::model::TxnIdx;
 use traffic_police_core::values;
 
@@ -29,12 +30,48 @@ pub struct Decoded {
     pub width: usize,
     /// The widest line's columns, measured once.
     widest: usize,
+    /// A WebSocket's message that has JSON is shown in pretty format or as it was sent: `p` goes to
+    /// the other one.
+    pub other: Option<Other>,
+}
+
+/// What a popup shows in place of its lines when `p` is pressed.
+#[derive(Debug, Clone)]
+pub struct Other {
+    lines: Vec<StyledLine>,
+    /// These are in pretty format; else as they were sent.
+    pub pretty: bool,
+    /// The message itself (its lines show a tab as spaces).
+    sent: Bytes,
 }
 
 impl Decoded {
     pub fn new(title: String, lines: Vec<StyledLine>) -> Decoded {
-        let widest = lines.iter().map(|l| cols(&l.text)).max().unwrap_or(0);
-        Decoded { title, lines, scroll: Top::default(), page: 10, width: 60, widest }
+        let mut d = Decoded { title, lines, scroll: Top::default(), page: 10, width: 60, widest: 0, other: None };
+        d.measure();
+        d
+    }
+
+    fn measure(&mut self) {
+        self.widest = self.lines.iter().map(|l| cols(&l.text)).max().unwrap_or(0);
+    }
+
+    /// `p`: the other form, from its start, when it has two.
+    fn switch(&mut self) {
+        if let Some(other) = &mut self.other {
+            std::mem::swap(&mut self.lines, &mut other.lines);
+            other.pretty = !other.pretty;
+            self.scroll = Top::default();
+            self.measure();
+        }
+    }
+
+    /// What `y` copies: the lines as they show, and what was sent to the character.
+    fn text(&self) -> String {
+        match &self.other {
+            Some(other) if other.pretty => String::from_utf8_lossy(&other.sent).into_owned(),
+            _ => values::plain_text(&self.lines),
+        }
     }
 
     /// The rows line `i` takes at `width`: later rows start two columns past its indent.
@@ -64,7 +101,7 @@ pub(crate) fn byte_lines(bytes: &[u8]) -> Vec<StyledLine> {
         return doc.lines.into_iter().map(|l| l.line).collect();
     }
     match std::str::from_utf8(bytes) {
-        Ok(s) => traffic_police_core::decode::doc::text_lines(s),
+        Ok(s) => text_lines(s),
         Err(_) => (0..hex::line_count(bytes.len())).map(|r| StyledLine::plain(hex::line(bytes, r))).collect(),
     }
 }
@@ -149,32 +186,41 @@ impl App {
         true
     }
 
-    /// A WebSocket message's whole payload (as captured): JSON pretty-printed, text, or hex.
+    /// A WebSocket message's whole payload (as captured): in pretty format when it has JSON (`p`
+    /// goes to what was sent, and back), else text, or hex.
     pub fn open_ws_message(&mut self, txn: TxnIdx, i: usize) {
         let store = self.view_store();
         let t = store.txn(txn);
         let Some(m) = t.ws.messages.get(i).cloned() else { return };
         let data = store.ws_payload(t, &m);
         let dir = if m.out { "sent" } else { "received" };
-        let mut lines = Vec::new();
-        if m.op == "close" {
-            lines.push(StyledLine::plain(format!(
-                "close {} {}",
-                m.code.map(|c| c.to_string()).unwrap_or_default(),
-                m.reason.unwrap_or_default()
-            )));
-        } else {
-            if m.truncated {
-                lines.push(StyledLine::styled(
-                    format!("the first {} of {} bytes (the capture cap)", data.len(), m.size),
-                    Tok::Meta,
-                ));
-                lines.push(StyledLine::new());
-            }
-            lines.extend(byte_lines(&data));
-        }
         let title = format!("message {} · {dir} {} · {}", i + 1, m.op, traffic_police_core::fmt::bytes(m.size));
-        self.open_decoded(title, lines);
+        if m.op == "close" {
+            let (code, reason) = (m.code.map(|c| c.to_string()).unwrap_or_default(), m.reason.unwrap_or_default());
+            return self.open_decoded(title, vec![StyledLine::plain(format!("close {code} {reason}"))]);
+        }
+        let below_note = |lines: Vec<StyledLine>| {
+            if !m.truncated {
+                return lines;
+            }
+            let note = format!("the first {} of {} bytes (the capture cap)", data.len(), m.size);
+            [StyledLine::styled(note, Tok::Meta), StyledLine::new()].into_iter().chain(lines).collect()
+        };
+        let mut budget = Budget::default();
+        let Some(json) = message::pretty(&data, m.truncated, &mut budget) else {
+            return self.open_decoded(title, below_note(byte_lines(&data)));
+        };
+        let mut lines = text_lines(&json.before);
+        lines.extend(json.lines);
+        lines.extend(json.cut.then(cut_line));
+        let sent = below_note(text_lines(&String::from_utf8_lossy(&data)));
+        self.open_decoded(title, below_note(lines));
+        if let Some(d) = &mut self.decoded {
+            d.other = Some(Other { lines: sent, pretty: false, sent: data });
+            if self.detail.as_sent {
+                d.switch();
+            }
+        }
     }
 
     pub fn open_decoded(&mut self, title: String, lines: Vec<StyledLine>) {
@@ -209,8 +255,15 @@ impl App {
             Some(Action::Top) => d.scroll = Top::default(),
             Some(Action::Bottom) => d.scroll = d.with_lines(wrapping, |l| l.last_top()),
             Some(Action::Copy) => {
-                let text = values::plain_text(&d.lines);
+                let text = d.text();
                 self.copy_text(text);
+            }
+            Some(Action::Parsed) => {
+                d.switch();
+                match &d.other {
+                    Some(other) => self.detail.as_sent = other.pretty,
+                    None => self.flash("nothing to format here"),
+                }
             }
             _ => self.overlay = Overlay::None,
         }

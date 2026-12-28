@@ -70,9 +70,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         Overlay::Help => dialog::draw_help(app, area, buf),
         Overlay::Columns { cursor } => dialog::draw_columns(app, area, buf, cursor),
-        Overlay::ConfirmClear | Overlay::ConfirmDiscard | Overlay::ConfirmClearLogs => {
+        Overlay::ConfirmClear | Overlay::ConfirmDiscard | Overlay::ConfirmClearLogs | Overlay::ConfirmDetach => {
             dialog::draw_question(app, area, buf)
         }
+        Overlay::Apps => crate::apps::draw(app, area, buf),
         Overlay::Menu => dialog::draw_menu(app, area, buf),
         Overlay::Diff => crate::diffview::draw(app, area, buf),
         Overlay::Decoded => crate::values::draw(app, area, buf),
@@ -220,60 +221,84 @@ fn too_small(app: &App, area: Rect, buf: &mut Buffer) {
 
 // --- header ------------------------------------------------------------------------------------
 
+/// What a part of an app is called ([`traffic_police_core::model::SourceInfo::part_of`]).
+fn part_name(mode: &str) -> &str {
+    match mode {
+        "flutter" => "Dart",
+        "webview" => "WebView",
+        other => other,
+    }
+}
+
 fn draw_header(app: &App, r: Rect, buf: &mut Buffer) {
     let t = &app.theme;
     let store = app.view_store();
+    let width = usize::from(r.width);
+    let width_of = |v: &[Span]| v.iter().map(|s| cols(&s.content)).sum::<usize>();
     let mut spans = vec![Span::styled(" traffic-police ", t.title().add_modifier(Modifier::REVERSED))];
     if store.current_source().is_some() || app.connection.is_none() {
         spans.push(Span::raw(" "));
     }
+    // where the device's name is, which makes room for why the app is not captured
+    let mut device = None;
     match store.current_source() {
         Some(s) => {
+            device = Some(spans.len()..spans.len() + 2);
             spans.push(Span::styled(s.device_label.clone(), t.text()));
             spans.push(Span::raw("  "));
             spans.push(Span::styled(s.process.clone(), t.title()));
-            // a HAR from another tool has no process
-            if s.pid != 0 || s.mode != "har" {
+            // (a HAR from another tool has no process, and the one of an app that exited is gone)
+            let gone = app.connection.is_some() && s.ended.is_some();
+            if !gone && (s.pid != 0 || s.mode != "har") {
                 spans.push(Span::styled(format!("  pid {}", s.pid), t.dim()));
             }
-            if s.mode == "attach" {
-                spans.push(Span::styled("  attach", t.dim()));
+            // how it is captured, and what else is read of it (library mode alone says nothing)
+            let mut parts: Vec<&str> = store.parts(s).map(|p| part_name(&p.mode)).collect();
+            parts.sort_unstable();
+            if !gone && (s.mode == "attach" || !parts.is_empty()) {
+                parts.insert(0, &s.mode);
+                spans.push(Span::styled(format!("  {}", parts.join(" · ")), t.dim()));
+            }
+            // the apps attached beside this one, whose capture goes on too
+            match app.attached.len() {
+                0 | 1 => {}
+                2 => spans.push(Span::styled("  +1 app", t.accent())),
+                n => spans.push(Span::styled(format!("  +{} apps", n - 1), t.accent())),
             }
         }
         None if app.connection.is_none() => spans.push(Span::styled("waiting for the app…", t.dim())),
         None => {}
     }
     spans.push(Span::raw("  "));
-    let waiting = store.current_source().is_none();
-    let detached = store.current_source().is_some_and(|s| s.ended.is_some());
-    // a live backend's own account of the connection comes first
-    let (label, style, note) = match &app.connection {
-        _ if app.is_frozen() => ("FROZEN", t.accent(), None),
-        _ if app.replay.is_some() => ("REPLAY", t.accent(), app.replay.as_ref()),
-        Some(ConnectionStatus::Failed(m)) => ("FAILED", t.error(), Some(m)),
-        Some(ConnectionStatus::Waiting(m)) => ("WAITING", t.warn(), Some(m)),
-        Some(ConnectionStatus::Detached(m)) => ("DETACHED", t.error(), Some(m)),
-        _ if waiting => ("WAITING", t.dim(), None),
-        _ if detached => ("DETACHED", t.error(), None),
-        _ if !app.recording => ("PAUSED", t.warn(), None),
-        _ => ("LIVE", t.ok(), None),
-    };
-    spans.push(Span::styled(format!("● {label}"), style.add_modifier(Modifier::BOLD)));
+    let (state, note) = app.state();
+    spans.push(state.span(t));
     if let Some(note) = note {
-        spans.push(Span::styled(format!("  {note}"), t.dim()));
+        // two columns before it, and one at the edge
+        let room = |v: &[Span]| width.saturating_sub(width_of(v) + 3);
+        if app.replay.is_none()
+            && cols(note) > room(&spans)
+            && let Some(device) = device
+        {
+            spans.drain(device);
+        }
+        let note = truncate(note, room(&spans));
+        if note.chars().count() > 1 {
+            spans.push(Span::styled(format!("  {note}"), t.dim()));
+        }
     }
     if let Some(rules) = &app.rules {
         let n = rules.rules.iter().filter(|r| r.enabled).count();
-        if n > 0 {
-            spans.push(Span::styled(format!("  ✎ {n} rule{} active", if n == 1 { "" } else { "s" }), t.marker()));
+        let badge = format!("  ✎ {n} rule{} active", if n == 1 { "" } else { "s" });
+        if n > 0 && width_of(&spans) + cols(&badge) < width {
+            spans.push(Span::styled(badge, t.marker()));
         }
     }
-    let used: usize = spans.iter().map(|s| cols(&s.content)).sum();
+    let used = width_of(&spans);
     text(buf, r.x, r.y, r.width, spans);
     // totals, as far as they fit
     let st = store.stats();
     let mut totals = vec![
-        Span::styled(format!("{} requests", store.len()), t.text()),
+        Span::styled(crate::apps::requests(store.len()), t.text()),
         Span::styled(format!(" · {} in", fmt::bytes(st.bytes_in)), t.dim()),
         Span::styled(format!(" · {} out", fmt::bytes(st.bytes_out)), t.dim()),
     ];
@@ -283,8 +308,7 @@ fn draw_header(app: &App, r: Rect, buf: &mut Buffer) {
     if st.dropped_events > 0 {
         totals.push(Span::styled(format!(" · {} dropped", st.dropped_events), t.warn()));
     }
-    let width_of = |v: &[Span]| v.iter().map(|s| cols(&s.content)).sum::<usize>();
-    while !totals.is_empty() && used + width_of(&totals) + 3 > r.width as usize {
+    while !totals.is_empty() && used + width_of(&totals) + 3 > width {
         totals.pop();
     }
     right_text(buf, r, r.y, totals);
@@ -1143,6 +1167,9 @@ fn draw_connections(app: &mut App, r: Rect, buf: &mut Buffer) -> Range<f64> {
     app.list.shown()
 }
 
+/// So many bytes of an app that lists no request are worth a word.
+const UNSEEN: u64 = 4 << 10;
+
 /// What the list says when it is empty: the connection's story while there is one (the header may
 /// cut it short), then what the requests wait for, or what hides them.
 fn why_empty(app: &App) -> Vec<Line<'static>> {
@@ -1158,9 +1185,21 @@ fn why_empty(app: &App) -> Vec<Line<'static>> {
     if !lines.is_empty() {
         lines.push(Line::default());
     }
-    let n = app.view_store().len();
+    let store = app.view_store();
+    let n = store.len();
     if n == 0 {
         lines.push(Line::styled("No requests yet. Traffic appears here as the app makes calls.", t.dim()));
+        // the graph counts all that the app sends and receives: when that moves and nothing is
+        // listed, it is said what it can be (until 0.5.3 the list left one wondering)
+        let (rx, tx) = store.traffic().app_total();
+        if rx + tx >= UNSEEN {
+            let moved = format!("The app received {} and sent {} meanwhile, ", fmt::bytes(rx), fmt::bytes(tx));
+            let what = "outside the HTTP clients that can be read: video and audio of a call (WebRTC), Cronet or native code, for example.";
+            lines.push(Line::styled(moved + what, t.dim()));
+        }
+        for d in store.hidden_because() {
+            lines.extend([Line::default(), Line::styled(d.message.clone(), t.warn())]);
+        }
         return lines;
     }
     let in_time = ("ran in the selected time", "did not run in the selected time");
@@ -1644,10 +1683,10 @@ fn draw_tabs_box(app: &mut App, r: Rect, buf: &mut Buffer) {
     for (rect, tab) in at.iter().zip(Tab::ALL) {
         app.hits.add(*rect, Target::DetailTab(tab));
     }
-    let detail::Drawn { path, shown } = detail::draw(app, inner, buf);
+    let detail::Drawn { place, shown } = detail::draw(app, inner, buf);
     scroll_bar(buf, r, &t, focused, shown);
     // bottom border: the search and where in its matches the cursor is; on the right, the JSON
-    // path of the cursor line, its end when there is no room for all of it
+    // path of the cursor line, its end when there is no room for all of it (or which message it is)
     let bottom = r.y + r.height.saturating_sub(1);
     let mut left = Vec::new();
     if !app.search.query.is_empty() {
@@ -1658,11 +1697,11 @@ fn draw_tabs_box(app: &mut App, r: Rect, buf: &mut Buffer) {
         ];
         left = border_labels(buf, r, bottom, false, vec![label]);
     }
-    if let Some(path) = path {
+    if let Some(place) = place {
         let used: u16 = left.iter().map(|l| l.width + 1).sum();
         let room = usize::from(r.width.saturating_sub(used + 6));
-        let path = if room < 8 { String::new() } else { truncate_start(&path, room) };
-        border_note(buf, r, bottom, &left, [vec![Span::styled(path, t.accent())]]);
+        let shown = if room < 8 { String::new() } else { truncate_start(&place.content, room) };
+        border_note(buf, r, bottom, &left, [vec![Span::styled(shown, place.style)]]);
     }
 }
 
@@ -1673,15 +1712,36 @@ fn draw_tabs_box(app: &mut App, r: Rect, buf: &mut Buffer) {
 fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
     use Action as A;
     let pause: &'static str = if app.recording { "pause" } else { "resume" };
+    let pretty: &'static str = if app.detail.pretty { "one row each" } else { "pretty" };
     match (app.overlay, app.focus, app.view) {
         (Overlay::Columns { .. }, ..) => {
             vec![(&[A::Up, A::Down], "move"), (&[A::Activate], "show/hide"), (&[A::Back], "close")]
         }
         (Overlay::Menu, ..) => vec![(&[A::Up, A::Down], "move"), (&[A::Activate], "choose"), (&[A::Back], "close")],
+        (Overlay::Apps, ..) => {
+            let offered = app.on_offered();
+            let hints: [(bool, &'static [Action], &'static str); 5] = [
+                (true, &[A::Up, A::Down], "move"),
+                (true, &[A::Activate], if offered { "attach it" } else { "go to it" }),
+                (!offered && app.attached.len() > 1, &[A::RemoveItem], "detach"),
+                (app.others.is_some(), &[A::SwitchApp], "another app"),
+                (true, &[A::Back], "close"),
+            ];
+            hints.into_iter().filter(|(shows, ..)| *shows).map(|(_, keys, does)| (keys, does)).collect()
+        }
         (Overlay::Palette, ..) => {
             vec![(&[A::Up, A::Down], "move"), (&[A::Activate], "run"), (&[A::Back], "close")]
         }
-        (Overlay::Decoded, ..) => vec![(&[A::Up, A::Down], "scroll"), (&[A::Copy], "copy"), (&[A::Back], "close")],
+        (Overlay::Decoded, ..) => {
+            let other = app.decoded.as_ref().and_then(|d| d.other.as_ref());
+            let hints: [(bool, &'static [Action], &'static str); 4] = [
+                (true, &[A::Up, A::Down], "scroll"),
+                (other.is_some(), &[A::Parsed], if other.is_some_and(|o| o.pretty) { "pretty" } else { "as sent" }),
+                (true, &[A::Copy], "copy"),
+                (true, &[A::Back], "close"),
+            ];
+            hints.into_iter().filter(|(shows, ..)| *shows).map(|(_, keys, does)| (keys, does)).collect()
+        }
         (Overlay::Diff, ..) => vec![
             (&[A::Up, A::Down], "scroll"),
             (&[A::FindNext, A::FindPrev], "next/previous change"),
@@ -1702,6 +1762,19 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
             (&[A::Back], "back"),
             (&[A::Help], "help"),
         ],
+        (_, Focus::Preview, _) if app.explorer_lists_messages() => vec![
+            (&[A::Up, A::Down], "move"),
+            (&[A::Bottom], "follow"),
+            (&[A::Activate], "open"),
+            (&[A::Parsed], pretty),
+            (&[A::HalfPageDown], "half page"),
+            (&[A::Find], "search"),
+            (&[A::Copy], "copy"),
+            (&[A::FocusNext], "tabs"),
+            (&[A::BodyBox], "hide"),
+            (&[A::Back], "close"),
+            (&[A::Help], "help"),
+        ],
         (_, Focus::Preview, _) => vec![
             (&[A::Up, A::Down], "move"),
             (&[A::Left, A::Right], "the bodies"),
@@ -1715,11 +1788,15 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
             (&[A::Help], "help"),
         ],
         (_, Focus::Detail, _) => {
-            let body = matches!(app.detail.tab, Tab::Request | Tab::Response);
+            let messages = app.detail_lists_messages();
+            let body = matches!(app.detail.tab, Tab::Request | Tab::Response) && !messages;
             let searching = !app.search.query.is_empty();
-            let hints: [(bool, &'static [Action], &'static str); 12] = [
+            let hints: [(bool, &'static [Action], &'static str); 15] = [
                 (true, &[A::Left, A::Right], "tabs"),
                 (true, &[A::Up, A::Down], "move"),
+                (messages, &[A::Bottom], "follow"),
+                (messages, &[A::Activate], "open"),
+                (messages, &[A::Parsed], pretty),
                 (body, &[A::Activate], "fold/decode"),
                 (app.detail.tab == Tab::CallStack, &[A::Activate], "expand/source"),
                 (true, &[A::Find], "search"),
@@ -1767,19 +1844,23 @@ fn hints(app: &App) -> Vec<(&'static [Action], &'static str)> {
                 (&[A::Help], "help"),
             ],
         },
-        (_, Focus::List, View::Connections) => vec![
-            (&[A::Activate], "open"),
-            (&[A::Find], "filter"),
-            (&[A::Pause], pause),
-            (&[A::Pin], "pin"),
-            (&[A::Copy], "copy"),
-            (&[A::Export], "export"),
-            (&[A::Collapse], "collapse"),
-            (&[A::Sort], "sort"),
-            (&[A::FocusNext], "next panel"),
-            (&[A::Quit], "quit"),
-            (&[A::Help], "help"),
-        ],
+        (_, Focus::List, View::Connections) => {
+            let hints: [(bool, &'static [Action], &'static str); 12] = [
+                (true, &[A::Activate], "open"),
+                (true, &[A::Find], "filter"),
+                (true, &[A::Pause], pause),
+                (app.attached.len() > 1, &[A::Apps], "apps"),
+                (true, &[A::Pin], "pin"),
+                (true, &[A::Copy], "copy"),
+                (true, &[A::Export], "export"),
+                (true, &[A::Collapse], "collapse"),
+                (true, &[A::Sort], "sort"),
+                (true, &[A::FocusNext], "next panel"),
+                (true, &[A::Quit], "quit"),
+                (true, &[A::Help], "help"),
+            ];
+            hints.into_iter().filter(|(shows, ..)| *shows).map(|(_, keys, does)| (keys, does)).collect()
+        }
     }
 }
 
@@ -1818,10 +1899,19 @@ fn draw_footer(app: &App, r: Rect, buf: &mut Buffer) {
     // left: the key hints; none with `[ui] hints = false` (messages still show)
     // a field of the rule form being typed in ends as the lines typed here do
     let typing = app.form_has_keys() && app.form.as_ref().is_some_and(|f| f.editing.is_some());
-    let items = match (app.prefs.hints, typing && app.overlay == Overlay::None) {
-        (false, _) => Vec::new(),
-        (true, true) => [("Enter", "keep"), ("Tab", "next line"), ("Esc", "cancel")].map(|(k, l)| (k.into(), l)).into(),
-        (true, false) => (hints(app).into_iter())
+    let items = match (app.begun, app.prefs.hints, typing && app.overlay == Overlay::None) {
+        // the first of two keys: what the next one can be (without `hints` too: it is waited for)
+        (Some(first), ..) => {
+            let mut items = vec![(first.to_string(), "then")];
+            items.extend(app.keymap.after_labels(first));
+            items.push((app.keymap.key_label(Action::Back), "cancel"));
+            items
+        }
+        (None, false, _) => Vec::new(),
+        (None, true, true) => {
+            [("Enter", "keep"), ("Tab", "next line"), ("Esc", "cancel")].map(|(k, l)| (k.into(), l)).into()
+        }
+        (None, true, false) => (hints(app).into_iter())
             .map(|(actions, label)| (actions.iter().map(|&a| app.keymap.key_label(a)).collect(), label))
             .collect(),
     };

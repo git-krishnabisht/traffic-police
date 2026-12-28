@@ -1,0 +1,44 @@
+---
+source: crates/tui/tests/snapshots.rs
+expression: "press(&mut app, MEDIUM, \"\")"
+---
+ traffic-police  Pixel 8 [emulator-5554]  com.example.app  pid 4242  attach  ● LIVE                           0 requests · 0 B in · 0 B out
+╭─ Network · all app traffic ──────────────────────────────────────────────────────────────────────── ━ Receiving 0 B/s   ━ Sending 0 B/s ─╮
+│ 128 KB/s     ┊                                                                                                                           │
+│              ┊    ▂▆████████████▆▁                                                                                                       │
+│  64 KB/s     ┊   ▄████████████████▄                                                                                                      │
+│              ┊▁▃▇██████████████████▆▂▁                                                                                                   │
+│        0 ┄┄┄┄┊┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │
+│              ┊▔🮂🮅██████████████████🮅🮂▔                                                                                                   │
+│  12 KB/s     ┊   ▀████████████████🮃                                                                                                      │
+│              ┊    ▔🮄🮅🮆🮆🮆🮆🮆🮆🮆🮆🮆🮆🮅▀                                                                                                        │
+│  24 KB/s     ┊                                                                                                                           │
+│              00:00.000            00:05.000            00:10.000            00:15.000            00:20.000             00:25.000         │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Requests 0 ─ Connection ─ Thread ─ Rules ─ Logdawg ─────────────────────────────────────────────────────────────────────────────────────╮
+│ Name                                                     Size  Type      Status         Time   Timeline                                  │
+│                                                                                                                                          │
+│ No requests yet. Traffic appears here as the app makes calls.                                                                            │
+│ The app received 391 KB and sent 68 KB meanwhile, outside the HTTP clients that can be read: video and audio of a call (WebRTC), Cronet  │
+│ or native code, for example.                                                                                                             │
+│                                                                                                                                          │
+│ The app's web pages (WebView 151.0.7922.199) cannot be read, so their requests are not listed: it has to call                            │
+│ WebView.setWebContentsDebuggingEnabled(true).                                                                                            │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter open   / filter   Space pause   m pin   y copy   e export   c collapse   s sort   ? help                  ⚠ studio inspector present

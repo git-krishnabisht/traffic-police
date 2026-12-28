@@ -354,6 +354,17 @@ mod tests {
         assert_eq!(line, None);
     }
 
+    /// What the guide says to type for the attached apps and for another one (docs/guide).
+    #[test]
+    fn the_commands_for_apps() {
+        let app = App::new(Default::default(), Default::default());
+        for (typed, action) in [("app", Action::SwitchApp), ("apps", Action::Apps), ("attached", Action::Apps)] {
+            let mut p = Palette::new(&app);
+            p.insert(typed);
+            assert_eq!(p.shown.first().map(|&i| p.items[i].command), Some(Command::Action(action)), "{typed}");
+        }
+    }
+
     #[test]
     fn words_match_anywhere_and_word_starts_rank_first() {
         assert!(score("", "anything").is_some());

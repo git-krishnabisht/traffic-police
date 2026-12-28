@@ -1,9 +1,13 @@
 # Flutter mode
 
 A Flutter app's own HTTP traffic (dart:io: package:http, dio, `NetworkImage`, …) does not go through
-OkHttp or HttpURLConnection, so library and attach mode do not see it. Flutter mode reads it from
-the app's Dart VM service, the way DevTools' Network page does: no library, no agent, any debug or
-profile build of Flutter 3.22 (Dart 3.4) or newer.
+OkHttp or HttpURLConnection. Flutter mode reads it from the app's Dart VM service, the way DevTools'
+Network page does: no library, no agent, any debug or profile build of Flutter 3.22 (Dart 3.4) or
+newer.
+
+[Attach](attach-mode.md#flutter-apps-and-web-pages) and [library mode](library-mode.md) list these
+requests too, beside those of the app's Java side (its plugins, say). Use Flutter mode when nothing
+is to be put into the app.
 
 ```sh
 traffic-police --mode flutter -p com.example.app            # the running app
@@ -27,8 +31,11 @@ runs (`flutter run`, an IDE) works too: traffic-police connects through the tool
   them (decompressed, while the headers still say `gzip`).
 - Each row's thread is its isolate.
 - dart:io records only after it is asked to, so requests made before traffic-police connected are
-  missing. It keeps what it recorded in the app's memory, and a second session shows those again.
+  missing, also when the app exits and is [opened again](commands.md#when-the-app-exits). It keeps
+  what it recorded in the app's memory, and a second session shows those again.
 - When traffic-police quits, logging is turned off again where it was off.
+- The requests of the app's web pages (WebView) are listed too, [as in attach
+  mode](attach-mode.md#flutter-apps-and-web-pages).
 
 `Space` turns dart:io's recording off: requests made meanwhile are not recorded.
 
@@ -36,10 +43,12 @@ runs (`flutter run`, an IDE) works too: traffic-police connects through the tool
 
 - **[Rules](rules.md):** the VM service cannot change a response.
 - **gRPC and dio's HTTP/2 adapter:** they use sockets directly, so they are not captured.
+- **The messages of a WebSocket:** dart:io tells only of its handshake, which is listed. (Those of a
+  web page's WebSocket are listed, each message.)
 - **Some details:** the call stack (Dart does not report it), TLS details, and the order of headers
   with different names (dart:io keeps them in a hash map).
-- **Anything on the Java side:** watch that with [library](library-mode.md) or
-  [attach mode](attach-mode.md).
+- **Anything on the Java side:** [attach](attach-mode.md) and [library mode](library-mode.md) have
+  that, and the Flutter requests with it.
 
 ## When something is wrong
 
