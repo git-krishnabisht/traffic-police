@@ -8,6 +8,8 @@ name: advisories
 # found before it shipped).
 on:
   push:
+    # (not on a tag, for which GitHub does not look at the paths: release.yml runs this itself)
+    branches: ["**"]
     paths: ["host/Cargo.lock", "host/**/Cargo.toml", ".github/workflows/advisories.yml"]
   pull_request:
     paths: ["host/Cargo.lock", "host/**/Cargo.toml", ".github/workflows/advisories.yml"]

@@ -2,6 +2,8 @@ name: android
 
 on:
   push:
+    # (not on a tag, for which GitHub does not look at the paths: release.yml runs this itself)
+    branches: ["**"]
     paths: ["android/**", "testdata/**", ".github/workflows/android.yml"]
   pull_request:
     paths: ["android/**", "testdata/**", ".github/workflows/android.yml"]

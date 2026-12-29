@@ -8,6 +8,8 @@ name: install
 # that come and go.
 on:
   push:
+    # (not on a tag, for which GitHub does not look at the paths: release.yml runs this itself)
+    branches: ["**"]
     paths: ["install.sh", "install.ps1", "tests/install_progress.sh", ".github/workflows/install.yml"]
   pull_request:
     paths: ["install.sh", "install.ps1", "tests/install_progress.sh", ".github/workflows/install.yml"]

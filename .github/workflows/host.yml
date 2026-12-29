@@ -2,6 +2,8 @@ name: host
 
 on:
   push:
+    # (not on a tag, for which GitHub does not look at the paths: release.yml runs this itself)
+    branches: ["**"]
     paths: ["host/**", "testdata/**", ".github/workflows/host.yml"]
   pull_request:
     paths: ["host/**", "testdata/**", ".github/workflows/host.yml"]
