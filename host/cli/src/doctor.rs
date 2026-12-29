@@ -15,6 +15,14 @@ use traffic_police_tui::theme::Depth;
 
 use crate::config;
 
+/// A page of the guide, for a fix that takes more than a line. (Its address: most people have no copy
+/// of the repository. Until 0.5.3 all of it was in the README.)
+macro_rules! guide {
+    ($page:literal) => {
+        concat!("https://github.com/git-krishnabisht/traffic-police/blob/master/docs/guide/", $page)
+    };
+}
+
 /// What doctor looks at: the same flags as capture.
 pub struct Target {
     /// `--project`: where `.traffic-police/` is (else found from the working directory).
@@ -111,7 +119,7 @@ fn config_check(r: &mut Report, settings: &config::Loaded) {
                     settings.problems.len(),
                     plural(settings.problems.len())
                 ),
-                Some("fix the lines below (README: Config has every setting and what it takes)"),
+                Some(concat!("fix the lines below; every setting, and what it takes: ", guide!("config.md"))),
             );
             for p in &settings.problems {
                 let _ = writeln!(r.text, "      {p}");
@@ -195,7 +203,7 @@ pub async fn run(t: &Target, settings: &config::Loaded, adb: &Adb) -> Report {
         Ok(Err(e)) => r.check(
             Mark::Fail,
             format!("project config: {e}"),
-            Some("correct the file at the place named (README: Project config), or remove it"),
+            Some(concat!("correct the file at the place named, or remove it: ", guide!("config.md#project-config"))),
         ),
         _ => {}
     }
@@ -467,9 +475,15 @@ pub async fn run(t: &Target, settings: &config::Loaded, adb: &Adb) -> Report {
         flutter_checks(&mut r, adb, device, package, t).await;
     } else if mine.is_empty() {
         let fix = if of_package.is_empty() {
-            "start the app (or use --launch); its debug build needs the traffic-police library (README: Library mode)"
+            concat!(
+                "start the app (or use --launch); its debug build needs the traffic-police library: ",
+                guide!("library-mode.md")
+            )
         } else {
-            "the app runs, but no capture runtime answers: add the traffic-police library to its debug build (README: Library mode)"
+            concat!(
+                "the app runs, but no capture runtime answers: add the traffic-police library to its debug build: ",
+                guide!("library-mode.md")
+            )
         };
         r.check(Mark::Fail, "no capture runtime is listening", Some(fix));
     } else {
@@ -860,7 +874,8 @@ mod tests {
         assert_eq!((r.failures, settings.problems.len()), (1, 1));
         let lines: Vec<&str> = r.text.lines().collect();
         assert_eq!(lines[0], "  ✗ /home/me/.config/traffic-police/config.toml: 1 problem; defaults apply to them");
-        assert_eq!(lines[1], "      fix: fix the lines below (README: Config has every setting and what it takes)");
+        let page = "https://github.com/git-krishnabisht/traffic-police/blob/master/docs/guide/config.md";
+        assert_eq!(lines[1], format!("      fix: fix the lines below; every setting, and what it takes: {page}"));
         assert_eq!(lines[2], format!("      {}", settings.problems[0]));
         assert_eq!(lines.len(), 3);
     }
