@@ -629,6 +629,7 @@ mod tests {
         shelf.tidy(0);
         assert_eq!(shelf.size().0, 2, "nobody takes one away that is open");
         drop(first);
+        std::thread::sleep(Duration::from_millis(5)); // when it was used is told in milliseconds
         assert_eq!(open(&shelf).store.len(), 3, "free again");
         assert_eq!(shelf.last_device(APP).as_deref(), Some("emulator-5554"));
         assert_eq!(shelf.last_device("com.example"), None);
