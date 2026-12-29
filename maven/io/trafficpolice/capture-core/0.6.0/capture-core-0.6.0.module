@@ -1,0 +1,80 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "io.trafficpolice",
+    "module": "capture-core",
+    "version": "0.6.0",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.6.0"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 8,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api"
+      },
+      "files": [
+        {
+          "name": "capture-core-0.6.0.jar",
+          "url": "capture-core-0.6.0.jar",
+          "size": 193179,
+          "sha512": "822470caa0be732d3aafd59c193614ebd4719f0cf3c6a64ae9a89280481d32ea051cb83253b802d3efde28d41a135b920d29c74f14105f1981e3751a93d9da6b",
+          "sha256": "35a2517c6d98b95aad9b34c823bdc2d584e906cc53bcb77a0379a4eba8cff34d",
+          "sha1": "fd8a122a62ec44a33c705dbafc0855d594129da3",
+          "md5": "c66d20ad46186802e4f097431a5f7aed"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 8,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "capture-core-0.6.0.jar",
+          "url": "capture-core-0.6.0.jar",
+          "size": 193179,
+          "sha512": "822470caa0be732d3aafd59c193614ebd4719f0cf3c6a64ae9a89280481d32ea051cb83253b802d3efde28d41a135b920d29c74f14105f1981e3751a93d9da6b",
+          "sha256": "35a2517c6d98b95aad9b34c823bdc2d584e906cc53bcb77a0379a4eba8cff34d",
+          "sha1": "fd8a122a62ec44a33c705dbafc0855d594129da3",
+          "md5": "c66d20ad46186802e4f097431a5f7aed"
+        }
+      ]
+    },
+    {
+      "name": "sourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "capture-core-0.6.0-sources.jar",
+          "url": "capture-core-0.6.0-sources.jar",
+          "size": 96215,
+          "sha512": "8e720844b36e8846fdb689bd2779ff2e85a3f363f7b9c0ac9e417d2d0372753c647fac7bdeb52f08ee36d9550e6be51e8120f1962c93415bb01a7b0c81778b61",
+          "sha256": "54ab60606281f4dc39c59ff43fbab0f39436accfe262bb54f8ed38b530975abc",
+          "sha1": "b8a8711245cecc2ab346f2d9806f91ecc7f9ef02",
+          "md5": "ed27922737e052ab3b247f42a61c9958"
+        }
+      ]
+    }
+  ]
+}
